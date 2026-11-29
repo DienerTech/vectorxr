@@ -14502,13 +14502,16 @@ void TestAutoLowestRate() {
     }
 }
 
-// A game hovering at the threshold (89% and 92% of the refresh rate by
+// A game hovering at the threshold (87.5% and 92% of the refresh rate by
 // turns at full rate; held at 2x it has room to spare and runs evenly)
 // engages once and stays engaged: a probe at full rate holds only
 // above 95%, so each fails and the next waits longer. Without that margin a
 // probe would hold through a 92% turn, the back-off would start over, and
-// the next 89% turn would engage again (Star Citizen, 2026-11-21, 07:57 to
+// the next 87.5% turn would engage again (Star Citizen, 2026-11-21, 07:57 to
 // 08:03: 2x for 10 to 80 s at a time with 6 to 21 s standing by between).
+// (Turns at 89% measured 80.9 fps against the 81.0 threshold, and on a
+// hosted CI runner neither turn before 8 s stayed below it for long enough
+// to engage.)
 //
 // With the game's measured work taken into account as well, the first
 // engagement already shows full rate does not hold at that work: it is not
@@ -14541,11 +14544,11 @@ void AutoHovers(bool reach) {
     };
     const auto started = std::chrono::steady_clock::now();
     for (int turn = 0; turn < 6; ++turn) {
-        RunTicksAtFullRate(game, 1500ms, {1, 1, 1, 1, 1, 1, 1, 2}, 4ms, each);             // 89%
+        RunTicksAtFullRate(game, 1500ms, {1, 1, 1, 1, 1, 1, 2}, 4ms, each);                // 87.5%
         RunTicksAtFullRate(game, 1500ms, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2}, 4ms, each); // 92%
     }
     // A probe under way as the turns end fails as the others did.
-    RunTicksAtFullRate(game, 3000ms, {1, 1, 1, 1, 1, 1, 1, 2}, 4ms, [&](const XrFrameState& state) {
+    RunTicksAtFullRate(game, 3000ms, {1, 1, 1, 1, 1, 1, 2}, 4ms, [&](const XrFrameState& state) {
         each(state);
         return game.Multiplier() == 2;
     });

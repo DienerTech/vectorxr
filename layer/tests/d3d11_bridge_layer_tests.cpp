@@ -7327,7 +7327,13 @@ void TestQuitWhilePresenterHeld(Game& game, bool ends_session) {
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::cout << "  quitting with the presenter thread held took " << std::fixed << std::setprecision(2) << took
               << " s" << std::endl;
-    Check(took < 2.0, "the game's teardown is held at most about the teardown wait (" + std::to_string(took) + " s)");
+    // On a software adapter the teardown also waits for Frame Generation's
+    // GPU work to drain, which the teardown wait does not bound (a hosted
+    // runner's WARP, 2026-11-29: xrDestroySwapchain 1.6 s right after its
+    // work did not finish in time, 2.08 s in all). On a GPU that takes
+    // milliseconds.
+    const double most = SoftwareAdapter(game) ? 4.0 : 2.0;
+    Check(took < most, "the game's teardown is held at most about the teardown wait (" + std::to_string(took) + " s)");
     Check(g_waits_held.load() == 0 && !Peer::FrameGenPresenterAbandoned(),
           "the presenter thread was let go, not left behind");
     {
