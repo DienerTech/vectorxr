@@ -20,6 +20,7 @@
 #include <openxr/openxr.h>
 
 #include "depthxr/engine_motion.h"
+#include "depthxr/framegen_auto.h"
 #include "depthxr/framegen_gpu.h"
 #include "depthxr/framegen_trace.h"
 #include "depthxr/settings.h"
@@ -300,90 +301,6 @@ struct FrameGenQuadFrame {
     // submitted them) and their space, so the views are set up.
     std::array<XrCompositionLayerProjectionView, 4> source_views{};
     XrSpace source_space{XR_NULL_HANDLE};
-};
-
-// Dynamic multiplier policy (tests shorten the times).
-struct FrameGenDynamicPolicy {
-    double engage_below{0.90};                    // standing by: engage once the game runs below this share of the refresh rate...
-    std::chrono::milliseconds engage_after{2000}; // ...this long without a break
-    double stay_above{0.95};                      // a probe stays standing by only if the game holds this share
-    std::chrono::milliseconds settle{2000};       // after any switch, nothing is judged (allocation, first write)
-    std::chrono::milliseconds guard_window{2500}; // engaged: the benefit guard's window
-    std::chrono::milliseconds hold{10000};        // after a stand-down: no engagement for this long, doubling...
-    std::chrono::milliseconds hold_max{160000};   // ...up to this
-    std::chrono::milliseconds probe_after{30000}; // engaged without a guard trigger this long: probe standing by, doubling...
-    std::chrono::milliseconds probe_max{240000};  // ...up to this after each failed probe
-    // Benefit guard: each stands down after two failing windows in a row.
-    double distinct_margin_fps{2.0}; // (a) distinct frames per second over the game's own rate before engaging
-    double generated_share{0.2};     // (b) generated frames per second over the refreshes the game misses
-    double unready_share{0.05};      // (c) refreshes whose real frame was not on the GPU yet, at most
-    double late_analyses_share{0.5}; // (d) analyses ending after their frames were needed, at most
-    double game_rate_share{0.75};    // (e) the game's own rate engaged, at least this share of its rate before
-};
-
-// Auto's rules beyond its late share (0.22; a user's Star Citizen and
-// Starfield sessions on Frame rate "Auto", 2026-11-21). Each is a research
-// switch read at Start, on unless its switch says 0, so a flight can turn
-// one off to compare (FrameGenPresenter::Start names them); with all of them
-// off Auto judges as it did before them. Tests set them and shorten the
-// times.
-struct FrameGenAutoRules {
-    // VECTORXR_FRAMEGEN_AUTO_CADENCE_FILTER: frames that say nothing about
-    // the game's load stay out of Auto's cadence (no projection layer, late
-    // around a swapchain being made or destroyed, the first after a pause).
-    bool cadence_filter{true};
-    // A late frame this soon after the game made or destroyed a swapchain
-    // carries that cost. Two seconds: Star Citizen makes its theater mode's
-    // two swapchains two seconds apart, and its VR mode's six over three.
-    std::chrono::milliseconds swapchain_settle{2000};
-    // ...and only while the game has been making or destroying them for no
-    // longer than this without a break of swapchain_settle: one that does so
-    // every second or two (an overlay's quad, a resize) would otherwise have
-    // its late frames left out for as long as it does.
-    std::chrono::milliseconds swapchain_churn_max{8000};
-    // VECTORXR_FRAMEGEN_AUTO_ENGAGE_BELOW: at full rate Auto also engages
-    // once the game runs below Dynamic's share of the refresh rate for
-    // Dynamic's time (FrameGenDynamicPolicy::engage_below, engage_after), not
-    // only once its frames take over 1.25 refreshes; a probe at full rate
-    // holds only above Dynamic's stay_above.
-    bool engage_below{true};
-    // VECTORXR_FRAMEGEN_AUTO_REACH: the game's measured work per frame (its
-    // own time, and how long its GPU work was still pending when a frame
-    // ended: FrameGenPresenter::AutoLoadLocked) decides two things. Full
-    // rate is not probed while neither measure has come down since full rate
-    // last failed; and from 3x or more a probe comes without waiting out the
-    // back-off once both are well inside the lower step.
-    bool reach{true};
-    // Full rate that failed is not probed again while both measures stay at
-    // or above this share of what they were then...
-    double reach_drop{0.90};
-    // ...for at most this long, doubling with each further failure up to
-    // reach_memory_max: then a probe tells again.
-    std::chrono::milliseconds reach_memory{300000};
-    std::chrono::milliseconds reach_memory_max{1200000};
-    // Full rate that failed as Auto engaged is remembered at the load
-    // measured once the game is held: with both measures, or after this long
-    // with the game's own time alone (a backend that reports no capture
-    // times).
-    std::chrono::milliseconds reach_measure_wait{3000};
-    // The early probe: the larger measure within this share of the lower
-    // step's frame time (and the two together within a probe's reach).
-    double early_inside{0.65};
-    // A step up's cause, for its log line and its back-off: transient or a
-    // mode switch when a hitch (a pause, or a frame of over long_frame times
-    // its expected time), a frame late around a swapchain change, or a frame
-    // without a projection layer ended within transient_window before it;
-    // sustained otherwise.
-    std::chrono::milliseconds transient_window{1000};
-    double long_frame{4.0};
-    // VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF: a step up put down to a hitch
-    // or a mode switch is checked again after transient_recheck instead of
-    // the back-off (which a failed probe does not double then); another such
-    // step within transient_spacing of the last backs off as sustained
-    // lateness does.
-    bool cause_backoff{true};
-    std::chrono::milliseconds transient_recheck{3000};
-    std::chrono::milliseconds transient_spacing{30000};
 };
 
 // Interpolate's hardware-flow fallback. Tests shorten these times; the
@@ -1018,28 +935,14 @@ class FrameGenPresenter {
     std::uint32_t DynamicSlotsLocked() const;
     // Dynamic: generated frames (sets of output images) one real frame may use.
     std::uint32_t DynamicSetCapLocked() const;
-    // `renderable`: the frame ended with a projection layer.
+    // A game frame ended at `now`: Dynamic's and Auto's judgement of it (Auto's
+    // decided by auto_). `renderable`: the frame ended with a projection layer.
     void UpdateAutoLocked(std::chrono::steady_clock::time_point now, const std::optional<PendingFrame>& frame,
                           bool started_late = false, bool renderable = true);
-    // Auto, presenting from its own thread: whether the game's own time per
-    // frame (auto_busy_) is within reach of `slots` periods a frame (`period`:
-    // the grid the game's frames are timed by, GameGridLocked).
-    bool AutoProbeInReachLocked(std::uint32_t slots, XrDuration period) const;
     // Auto, presenting from its own thread: the game's work per frame as
-    // measured while it is held at the multiplier (medians; a measure is
-    // absent until `samples` of it exist).
-    struct AutoLoad {
-        bool busy{false};       // own_ms is measured
-        bool pending{false};    // pending_ms is measured
-        double own_ms{0.0};     // from one wait to the next, the cadence's holds left out
-        double pending_ms{0.0}; // from a frame's end to its views' capture having run on the GPU
-    };
+    // measured while it is held at the multiplier (FrameGenAutoLoad::Of).
+    using AutoLoad = FrameGenAutoLoad;
     AutoLoad AutoLoadLocked(std::size_t samples = 8) const;
-    // Full rate did not hold at `load` (FrameGenAutoRules::reach).
-    void NoteFullRateFailureLocked(const AutoLoad& load, std::chrono::steady_clock::time_point now);
-    // Whether full rate is not to be probed at `load`: it failed at a load
-    // no heavier in either measure, within the memory. `text`: for the log.
-    bool AutoFullRateVetoLocked(const AutoLoad& load, std::chrono::steady_clock::time_point now, std::string* text);
     // Dynamic: standing by, engages once the game runs below the refresh
     // rate; engaged, the game keeps its own rate (generated frames fill the
     // refreshes it misses) and Dynamic stands down when Frame Generation
@@ -1506,10 +1409,6 @@ class FrameGenPresenter {
     std::uint32_t healthy_streak_{0};
     std::uint32_t engage_streak_frames_{45};
     std::chrono::milliseconds engage_min_age_{3000};
-    std::chrono::milliseconds auto_settle_{2000};
-    std::chrono::milliseconds auto_steady_{5000};
-    std::chrono::milliseconds auto_probe_confirm_{15000};
-    std::chrono::milliseconds auto_initial_backoff_{10000};
     std::chrono::milliseconds retry_delay_{10000};
     std::uint32_t retry_attempts_{3};
     std::optional<std::chrono::steady_clock::time_point> paused_at_;
@@ -1604,12 +1503,6 @@ class FrameGenPresenter {
     bool halving_push_logged_{false}; // this engagement's push is logged
     std::uint64_t halving_pushes_{0}; // engagements that pushed through a halving report
     std::uint64_t halving_push_recoveries_{0}; // ...and saw it clear within the push
-    // Auto back at full rate for one shown while it is engaged (where the
-    // runtime reports the refresh period, UpdateAutoLocked): it stays
-    // there until this while the runtime still halves, the hold doubling
-    // from FrameGenDynamicPolicy::hold up to its hold_max each time.
-    std::optional<std::chrono::steady_clock::time_point> auto_halving_hold_until_;
-    std::chrono::milliseconds auto_halving_hold_{10000};
     // The runtime's own cadence: when a runtime wait blocked and returned for
     // display time phase_xr_ at phase_wall_, the wait for display time t
     // would return at phase_wall_ + (t - phase_xr_).
@@ -1661,33 +1554,19 @@ class FrameGenPresenter {
     std::uint32_t logged_clock_displacements_{0}; // logged one by one up to a few, then only in summaries
     bool clock_displacement_logged_{false};       // this one was: so is its end
 
-    // Automatic multiplier: steps up while the app misses its cadence, probes
-    // one step down after a steady stretch, backing off when a probe fails.
-    std::uint32_t auto_multiplier_{1}; // 1 = full rate, no generation; Auto starts there
+    // Automatic multiplier (FrameGenAutoController): steps up while the app
+    // misses its cadence, probes one step down after a steady stretch,
+    // backing off when a probe fails. Its cadence's settle (OnChange) and the
+    // last frame's end are Dynamic's too.
+    FrameGenAutoController auto_;
     bool full_rate_{false};
-    struct Cadence {
-        std::chrono::steady_clock::time_point time;
-        bool late{false};
-        bool started_late{false}; // inline: the cycle's first slot was already past due
-    };
-    std::deque<Cadence> cadence_;
-    std::optional<std::chrono::steady_clock::time_point> last_app_end_;
     // The game's real frames: the last one's end and the smoothed interval
     // between their ends, nanoseconds (0 until measured; PauseLimitLocked).
     std::optional<std::chrono::steady_clock::time_point> real_end_;
     double real_interval_ns_{0.0};
-    std::chrono::steady_clock::time_point multiplier_changed_at_{};
-    std::chrono::steady_clock::time_point probe_not_before_{};
-    std::chrono::milliseconds probe_backoff_{10000};
-    bool probing_{false};
-    std::chrono::steady_clock::time_point probe_started_at_{}; // the probe's own switch
-    std::uint32_t probe_from_{0};
-    // Since when every judgement found the game late with no higher
-    // multiplier to step to (UpdateAutoLocked); before the last change, none.
-    std::optional<std::chrono::steady_clock::time_point> late_at_ceiling_since_;
     // Presenting from its own thread: the game's last frames' own time per
     // frame (from one wait to the next, the cadence's hold left out), ms,
-    // and when the last wait's hold ended (AutoProbeInReachLocked). Not just
+    // and when the last wait's hold ended (FrameGenAutoLoad). Not just
     // in time, the game's xrEndFrame is held for its frame's slot too
     // (ThreadedEnd): the last such hold, left out of the time it falls in.
     std::array<double, 32> auto_busy_{};
@@ -1701,45 +1580,6 @@ class FrameGenPresenter {
     std::chrono::steady_clock::time_point auto_end_held_from_{};
     std::chrono::steady_clock::time_point auto_end_held_to_{};
     std::uint64_t auto_end_held_frame_{0}; // the frame whose end was held then
-    std::size_t auto_late_percent_{0}; // for the log
-    FrameGenAutoRules auto_rules_;
-    // Auto at full rate (engage_below): since when the game has run below
-    // the share of the refresh rate it engages under, without a break.
-    std::optional<std::chrono::steady_clock::time_point> auto_below_since_;
-    // What last disturbed the game's frames (FrameGenAutoRules::
-    // transient_window): when, what, and for a hitch its length.
-    enum class AutoCause { kSustained, kTransient, kModeSwitch };
-    std::chrono::steady_clock::time_point auto_disturbed_at_{};
-    AutoCause auto_disturbance_{AutoCause::kSustained};
-    std::string auto_disturbance_text_;
-    // When Auto last stepped up for a hitch or a mode switch (cause_backoff).
-    std::chrono::steady_clock::time_point auto_transient_step_at_{};
-    // The loads full rate failed at (a few, the newest last), how many
-    // failures since a probe at full rate last held, and a failure whose
-    // load is still to be measured (a step up from full rate: measured once
-    // the game is held at the multiplier).
-    struct AutoFailure {
-        AutoLoad load;
-        std::chrono::steady_clock::time_point at{};
-    };
-    std::vector<AutoFailure> auto_full_rate_failures_;
-    std::uint32_t auto_full_rate_failed_{0};
-    std::optional<std::chrono::steady_clock::time_point> auto_full_rate_unmeasured_;
-    bool auto_veto_logged_{false}; // this stretch of refused probes is in the log
-    // The probe under way: the load it started from, and whether it came
-    // early; an early probe that failed, none again until a probe holds.
-    AutoLoad probe_load_;
-    bool probe_early_{false};
-    bool auto_early_blocked_{false};
-    // The last frame Auto saw had no projection layer (cadence_filter): the
-    // next one with one starts its cadence afresh.
-    bool auto_no_projection_{false};
-    // When the game last made or destroyed a swapchain (TrackSwapchain,
-    // ForgetSwapchain).
-    std::chrono::steady_clock::time_point swapchain_changed_at_{};
-    // ...and since when it has done so without a break of
-    // FrameGenAutoRules::swapchain_settle (swapchain_churn_max).
-    std::chrono::steady_clock::time_point swapchain_churn_since_{};
     // Auto never steps above this again in the session once video memory
     // ran near its budget: each step up allocates more output images.
     std::uint32_t auto_memory_ceiling_{4};
@@ -1925,7 +1765,6 @@ class FrameGenPresenter {
     std::uint64_t cycles_{0};
     std::uint64_t late_cycles_{0};
     bool last_cycle_started_late_{false};
-    std::optional<std::chrono::steady_clock::time_point> inline_hold_until_; // auto stays at full rate
     bool logged_first_generation_{false};
     bool logged_depth_{false};
     std::uint32_t logged_depth_decisions_{0};

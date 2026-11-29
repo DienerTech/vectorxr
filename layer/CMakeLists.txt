@@ -349,6 +349,7 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         VERBATIM)
     add_library(depthxr_framegen STATIC
         src/framegen/framegen_gpu.cpp
+        src/framegen/framegen_auto.cpp
         src/framegen/framegen_presenter.cpp
         src/framegen/framegen_runtime_queue.cpp
         src/framegen/framegen_trace.cpp
@@ -733,6 +734,13 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
                              depthxr_framegen_presenter_tests_lifecycle
                              depthxr_framegen_presenter_tests_clocks
                              depthxr_framegen_presenter_tests_auto PROPERTIES RUN_SERIAL TRUE)
+        # Auto's rules on synthetic time (FrameGenAutoController): exact timestamps, no clock read, no waiting. Well
+        # under a second, the same result beside any load.
+        add_executable(depthxr_framegen_auto_tests tests/framegen_auto_tests.cpp src/framegen/framegen_auto.cpp)
+        target_include_directories(depthxr_framegen_auto_tests PRIVATE include)
+        target_compile_features(depthxr_framegen_auto_tests PRIVATE cxx_std_20)
+        add_test(NAME depthxr_framegen_auto_tests COMMAND depthxr_framegen_auto_tests)
+        set_tests_properties(depthxr_framegen_auto_tests PROPERTIES TIMEOUT 60)
         # The submitted-image module and screenshots: the CPU half with no
         # argument, readback on the software adapter (WARP) with d3d11 or d3d12.
         add_executable(depthxr_imaging_tests tests/imaging_tests.cpp)
@@ -1061,6 +1069,7 @@ if(DEPTHXR_BUILD_TESTS)
         depthxr_crt_failure_report_tests
         depthxr_test_adapter_tests
         ${_presenter_tests}
+        depthxr_framegen_auto_tests
         depthxr_turbo_frame_tests
         depthxr_pivot_pose_tests
         depthxr_pivot_snap_tests

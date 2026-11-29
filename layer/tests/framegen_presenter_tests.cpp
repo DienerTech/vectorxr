@@ -14173,7 +14173,8 @@ int RunGame(App& app, std::chrono::milliseconds duration, const std::vector<std:
 // stretch of frames without a projection layer, late at 2x, does not step
 // Auto up, and the game returning from it keeps the multiplier it had. Nor
 // do the first frame after a pause, or frames late while the game makes
-// swapchains. With the rule off each steps up as before.
+// swapchains. (With the rule off each steps up as before: framegen_auto_tests,
+// TestCadenceFilter, which asserts the rule itself on exact frame times.)
 void TestAutoCadenceLeavesOutUnrelatedFrames() {
     const XrSwapchain extra = reinterpret_cast<XrSwapchain>(0x7717);
     struct Scenario {
@@ -14192,78 +14193,67 @@ void TestAutoCadenceLeavesOutUnrelatedFrames() {
         {"swapchains", {150ms, 150ms, 2ms, 2ms}, true, 4},
     };
     for (const Scenario& scenario : scenarios) {
-        for (const bool filter : {true, false}) {
-            const std::string name =
-                std::string("auto cadence, ") + scenario.name + (filter ? "" : ", rule off");
-            FrameGenAutoRules rules = AutoRulesOff();
-            rules.cadence_filter = filter;
-            AutoGame game("auto-cadence", rules);
-            // No probe down by itself within the test.
-            game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 30s);
-            game.presenter.SetSummaryInterval(500ms);
-            const auto holds_2x = PeriodsOfWork(kPeriod, 1.6);
-            RunWork(*game.app, 5000ms, holds_2x);
-            const std::uint32_t engaged = game.Multiplier();
-            std::uint32_t highest = engaged;
-            int frames = 0;
-            RunGame(*game.app, 3000ms, scenario.work, scenario.layers, [&](const XrFrameState&) {
-                highest = std::max(highest, game.Multiplier());
-                if (scenario.swapchain_every && ++frames % scenario.swapchain_every == 0) {
-                    game.presenter.TrackSwapchain(extra, kFormat, 1, kAppUsage);
-                }
-                return false;
-            });
-            // Back in the scene it left.
-            std::uint32_t highest_after = game.Multiplier();
-            RunWork(*game.app, 1500ms, holds_2x, [&](const XrFrameState&) {
-                highest_after = std::max(highest_after, game.Multiplier());
-                return false;
-            });
-            const FrameGenStatus status = game.presenter.Status();
-            game.presenter.Stop();
-            const std::string said = AutoLines(game.log);
-            const std::string left = std::to_string(status.auto_left_no_projection) + "/" +
-                                     std::to_string(status.auto_left_pause) + "/" +
-                                     std::to_string(status.auto_left_swapchain);
-            if (std::getenv("FG_TEST_STATS")) {
-                std::cerr << name << ": highest " << highest << "x, then " << highest_after << "x, left out " << left
-                          << said << "\n";
+        const std::string name = std::string("auto cadence, ") + scenario.name;
+        FrameGenAutoRules rules = AutoRulesOff();
+        rules.cadence_filter = true;
+        AutoGame game("auto-cadence", rules);
+        // No probe down by itself within the test.
+        game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 30s);
+        game.presenter.SetSummaryInterval(500ms);
+        const auto holds_2x = PeriodsOfWork(kPeriod, 1.6);
+        RunWork(*game.app, 5000ms, holds_2x);
+        const std::uint32_t engaged = game.Multiplier();
+        std::uint32_t highest = engaged;
+        int frames = 0;
+        RunGame(*game.app, 3000ms, scenario.work, scenario.layers, [&](const XrFrameState&) {
+            highest = std::max(highest, game.Multiplier());
+            if (scenario.swapchain_every && ++frames % scenario.swapchain_every == 0) {
+                game.presenter.TrackSwapchain(extra, kFormat, 1, kAppUsage);
             }
-            Check(engaged == 2, name + ": the game engages at 2x (" + std::to_string(engaged) + "x" + said + ")");
-            if (filter) {
-                Check(highest == 2 && highest_after == 2,
-                      name + ": the stretch does not step Auto up, and it resumes at the multiplier it had (" +
-                          std::to_string(highest) + "x, then " + std::to_string(highest_after) + "x" + said + ")");
-                const std::uint64_t counted = !scenario.layers          ? status.auto_left_no_projection
-                                              : scenario.swapchain_every ? status.auto_left_swapchain
-                                                                         : status.auto_left_pause;
-                Check(counted >= 5, name + ": its frames are counted as left out (" + left + ")");
-                // The 30 s line says how many, by reason.
-                bool summarized = false;
-                for (const std::string& line : game.log.Lines("Frame Generation: multiplier=")) {
-                    const std::size_t at = line.find(", autoLeftOut=");
-                    if (at == std::string::npos) continue;
-                    const std::string counts = line.substr(at + 14, line.find_first_of(",.", at + 14) - at - 14);
-                    summarized = summarized || counts != "0/0/0";
-                }
-                Check(summarized, name + ": the summary counts them");
-                if (!scenario.layers) {
-                    Check(!game.log.Lines(", noProjection=").empty() &&
-                              std::any_of(game.log.Lines(", noProjection=").begin(), game.log.Lines(", noProjection=").end(),
-                                          [](const std::string& line) {
-                                              return line.find(", noProjection=0,") == std::string::npos;
-                                          }),
-                          name + ": and the frames without a projection layer");
-                }
-            } else {
-                Check(highest >= 3,
-                      name + ": every frame counted, the stretch steps Auto up (" + std::to_string(highest) + "x" +
-                          said + ")");
-                Check(status.auto_left_no_projection + status.auto_left_pause + status.auto_left_swapchain == 0,
-                      name + ": nothing is left out (" + left + ")");
-            }
-            Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+            return false;
+        });
+        // Back in the scene it left.
+        std::uint32_t highest_after = game.Multiplier();
+        RunWork(*game.app, 1500ms, holds_2x, [&](const XrFrameState&) {
+            highest_after = std::max(highest_after, game.Multiplier());
+            return false;
+        });
+        const FrameGenStatus status = game.presenter.Status();
+        game.presenter.Stop();
+        const std::string said = AutoLines(game.log);
+        const std::string left = std::to_string(status.auto_left_no_projection) + "/" +
+                                 std::to_string(status.auto_left_pause) + "/" +
+                                 std::to_string(status.auto_left_swapchain);
+        if (std::getenv("FG_TEST_STATS")) {
+            std::cerr << name << ": highest " << highest << "x, then " << highest_after << "x, left out " << left
+                      << said << "\n";
         }
+        Check(engaged == 2, name + ": the game engages at 2x (" + std::to_string(engaged) + "x" + said + ")");
+        Check(highest == 2 && highest_after == 2,
+              name + ": the stretch does not step Auto up, and it resumes at the multiplier it had (" +
+                  std::to_string(highest) + "x, then " + std::to_string(highest_after) + "x" + said + ")");
+        const std::uint64_t counted = !scenario.layers          ? status.auto_left_no_projection
+                                      : scenario.swapchain_every ? status.auto_left_swapchain
+                                                                 : status.auto_left_pause;
+        Check(counted >= 5, name + ": its frames are counted as left out (" + left + ")");
+        // The 30 s line says how many, by reason.
+        bool summarized = false;
+        for (const std::string& line : game.log.Lines("Frame Generation: multiplier=")) {
+            const std::size_t at = line.find(", autoLeftOut=");
+            if (at == std::string::npos) continue;
+            const std::string counts = line.substr(at + 14, line.find_first_of(",.", at + 14) - at - 14);
+            summarized = summarized || counts != "0/0/0";
+        }
+        Check(summarized, name + ": the summary counts them");
+        if (!scenario.layers) {
+            Check(!game.log.Lines(", noProjection=").empty() &&
+                      std::any_of(game.log.Lines(", noProjection=").begin(), game.log.Lines(", noProjection=").end(),
+                                  [](const std::string& line) {
+                                      return line.find(", noProjection=0,") == std::string::npos;
+                                  }),
+                  name + ": and the frames without a projection layer");
+        }
+        Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
     }
 }
 
@@ -14281,8 +14271,12 @@ FrameGenDynamicPolicy QuickAutoRate() {
 // headset, 2026-11-21: six minutes with 30 s of generated frames, the log
 // saying "the application holds full refresh"). It engages below 90% of the
 // refresh rate as Dynamic does: a game at 86% (one frame in six takes two
-// refreshes, 17% late) gets 2x. With the rule off it stands by as before,
-// and the log no longer says it holds full refresh.
+// refreshes, 17% late) gets 2x, and the log no longer says it holds full
+// refresh. End to end through the presenter, with room for a busy machine:
+// which rule engaged it (the rate, or a late share a slipped frame pushed
+// over 30% on a hosted CI runner), and that it stands by with the rule off,
+// are asserted on exact frame times (framegen_auto_tests:
+// TestEngagesBelowRefresh, TestTwoRefreshFrameSlips, TestRateAtThreshold).
 void TestAutoEngagesBelowRefresh() {
     struct Scenario {
         const char* name;
@@ -14348,9 +14342,9 @@ void TestAutoEngagesBelowRefresh() {
         if (slow && scenario.engage_below) {
             Check(highest == 2 && status.multiplier == 2 && status.threaded,
                   name + ": Auto engages at 2x and stays (" + std::to_string(highest) + "x" + said + ")");
-            Check(game.log.Lines("the game ran at").size() == 1 && game.log.Lines("% of frames late").empty(),
-                  name + ": the log says the game's rate was why" + said);
-        } else {
+            Check(game.log.Lines("automatic multiplier full rate -> 2x").size() == 1,
+                  name + ": the log says once why it engaged" + said);
+        } else if (!slow) {
             Check(highest == 1, name + ": Auto stands by (" + std::to_string(highest) + "x" + said + ")");
         }
         // "holds full refresh" only for a game that does.
@@ -14391,208 +14385,69 @@ int RunTicksAtFullRate(AutoGame& game, std::chrono::milliseconds duration, const
     return frames;
 }
 
-// Frames stalled around a swapchain change are not the game's rate either: a
-// game below the refresh rate while it makes a swapchain every second (a
-// switch of modes, its swapchains made over a few seconds) is not engaged for
-// while that lasts. One that keeps at it past swapchain_churn_max is judged as
-// any game: making swapchains is then how it runs, not a switch.
-void TestAutoRateWaitsForSwapchains() {
-    const std::string name = "auto below refresh, swapchains being made";
-    const XrSwapchain extra = reinterpret_cast<XrSwapchain>(0x7718);
-    FrameGenAutoRules rules = AutoRulesOff();
-    rules.cadence_filter = true;
-    rules.engage_below = true;
-    rules.swapchain_churn_max = 6000ms;
-    AutoGame game("auto-below-swapchains", rules);
-    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 30s);
-    game.presenter.SetDynamicPolicy(QuickAutoRate());
-    const auto started = std::chrono::steady_clock::now();
-    auto made = started;
-    std::optional<TimePoint> engaged;
-    // 86% of the refresh rate throughout, a swapchain every 900 ms.
-    RunTicks(*game.app, 11000ms, {1, 1, 1, 1, 1, 2}, [&](const XrFrameState&) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - made >= 900ms) {
-            made = now;
-            game.presenter.TrackSwapchain(extra, kFormat, 1, kAppUsage);
-        }
-        if (!engaged && game.Multiplier() >= 2) engaged = now;
-        return engaged.has_value();
-    });
-    game.presenter.Stop();
-    const std::string said = AutoLines(game.log);
-    const std::string when = engaged ? std::to_string(Seconds(*engaged - started)) + " s" : std::string("never");
-    if (std::getenv("FG_TEST_STATS")) std::cerr << name << ": engaged after " << when << said << std::endl;
-    Check(engaged && Seconds(*engaged - started) > 5.0,
-          name + ": not engaged while the swapchains are a switch of modes (" + when + said + ")");
-    Check(engaged && Seconds(*engaged - started) < 10.5,
-          name + ": engaged once making them is how the game runs (" + when + said + ")");
-    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
-}
-
 // A profile's lowest rate for Auto (autoLowestRate "2x"; spinfusor_,
 // 2026-11-21: "FG turns off too soon (when the game frame rate is 65) but it
 // causes stutter"): a game that holds the refresh rate by itself is engaged
 // at 2x all the same, at once, and never probed back to full rate, with every
-// rule on and probes due within the second. Without it the same game stands
-// by. Turned off while it runs, Auto probes full rate as before and holds.
+// rule on and probes due within the second. Turned off while it runs, Auto
+// probes full rate as before and holds. (Without it the same game stands by:
+// framegen_auto_tests, TestEngagesBelowRefresh and TestLowestRate.)
 void TestAutoLowestRate() {
-    for (const bool lowest : {true, false}) {
-        const std::string name = std::string("auto lowest rate") + (lowest ? "" : ", off");
-        AutoGame game("auto-lowest", FrameGenAutoRules{});
-        game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 800ms);
-        game.presenter.SetDynamicPolicy(QuickAutoRate());
-        FrameGenResolvedSettings settings;
-        settings.enabled = true;
-        settings.synthesis_mode = FrameGenSynthesisMode::kInterpolate;
-        settings.multiplier = FrameGenMultiplier::kAuto;
-        settings.auto_lowest_multiplier = lowest ? 2 : 1;
-        game.presenter.Configure(settings);
-        std::uint32_t highest = 0;
-        std::optional<TimePoint> engaged;
-        int at_full_rate_after = 0;
-        const auto started = std::chrono::steady_clock::now();
-        RunTicksAtFullRate(game, 7000ms, {1}, 4ms, [&](const XrFrameState&) {
-            const std::uint32_t multiplier = game.Multiplier();
-            highest = std::max(highest, multiplier);
-            if (!engaged && multiplier >= 2) engaged = std::chrono::steady_clock::now();
-            if (engaged && multiplier < 2) ++at_full_rate_after;
-            return false;
-        });
-        const FrameGenStatus status = game.presenter.Status();
-        const std::string ran = std::to_string(highest) + "x" +
-                                (engaged ? " after " + std::to_string(Seconds(*engaged - started)) + " s" : std::string()) +
-                                ", " + std::to_string(at_full_rate_after) + " frames at full rate after";
-        if (!lowest) {
-            game.presenter.Stop();
-            if (std::getenv("FG_TEST_STATS")) std::cerr << name << ": " << ran << AutoLines(game.log) << std::endl;
-            Check(highest == 1, name + ": a game holding the refresh rate stands by (" + ran + AutoLines(game.log) + ")");
-            continue;
-        }
-        // Turned off in the app while the game runs: full rate is probed, and
-        // holds (a second and a half there is past a probe's confirmation).
-        settings.auto_lowest_multiplier = 1;
-        game.presenter.Configure(settings);
-        std::optional<TimePoint> at_full_rate;
-        bool full_rate = false;
-        RunTicksAtFullRate(game, 12000ms, {1}, 4ms, [&](const XrFrameState&) {
-            const auto now = std::chrono::steady_clock::now();
-            if (game.Multiplier() >= 2) {
-                at_full_rate.reset();
-            } else if (!at_full_rate) {
-                at_full_rate = now;
-            }
-            full_rate = at_full_rate && Seconds(now - *at_full_rate) >= 1.5;
-            return full_rate;
-        });
-        game.presenter.Stop();
-        const std::string said = AutoLines(game.log);
-        if (std::getenv("FG_TEST_STATS")) std::cerr << name << ": " << ran << said << std::endl;
-        Check(engaged && Seconds(*engaged - started) < 5.0 && highest == 2 && status.multiplier == 2,
-              name + ": a game holding the refresh rate is engaged at 2x (" + ran + said + ")");
-        Check(at_full_rate_after == 0, name + ": and never goes back to full rate (" + ran + said + ")");
-        Check(game.log.Lines("(the profile's lowest rate)").size() == 1, name + ": the log says why" + said);
-        Check(status.auto_step_down_above_fps == 0.0,
-              name + ": the status gives no rate to step down above (" +
-                  std::to_string(status.auto_step_down_above_fps) + ")");
-        Check(full_rate && !game.log.Lines("stays at full rate: the probe held").empty(),
-              name + ": turned off, Auto probes full rate and stays" + said);
-        Check(!game.log.Lines("lowest rate off").empty(), name + ": and the log says it was turned off" + said);
-        Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
-    }
-}
-
-// A game hovering at the threshold (87.5% and 92% of the refresh rate by
-// turns at full rate; held at 2x it has room to spare and runs evenly)
-// engages once and stays engaged: a probe at full rate holds only
-// above 95%, so each fails and the next waits longer. Without that margin a
-// probe would hold through a 92% turn, the back-off would start over, and
-// the next 87.5% turn would engage again (Star Citizen, 2026-11-21, 07:57 to
-// 08:03: 2x for 10 to 80 s at a time with 6 to 21 s standing by between).
-// (Turns at 89% measured 80.9 fps against the 81.0 threshold, and on a
-// hosted CI runner neither turn before 8 s stayed below it for long enough
-// to engage.)
-//
-// With the game's measured work taken into account as well, the first
-// engagement already shows full rate does not hold at that work: it is not
-// probed at all while the work stays what it was.
-void AutoHovers(bool reach) {
-    const std::string name = std::string("auto hovering at the threshold") + (reach ? "" : ", by the margin alone");
-    FrameGenAutoRules rules;
-    rules.reach = reach;
-    AutoGame game("auto-hover", rules);
-    game.presenter.SetAutoPolicy(300ms, 500ms, 1500ms, 1500ms);
+    const std::string name = "auto lowest rate";
+    AutoGame game("auto-lowest", FrameGenAutoRules{});
+    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 800ms);
     game.presenter.SetDynamicPolicy(QuickAutoRate());
+    FrameGenResolvedSettings settings;
+    settings.enabled = true;
+    settings.synthesis_mode = FrameGenSynthesisMode::kInterpolate;
+    settings.multiplier = FrameGenMultiplier::kAuto;
+    settings.auto_lowest_multiplier = 2;
+    game.presenter.Configure(settings);
+    std::uint32_t highest = 0;
     std::optional<TimePoint> engaged;
-    std::uint32_t last = 1;
-    int probes = 0;
-    TimePoint at_full_rate_since{};
-    double full_rate_s = 0.0;
-    const auto each = [&](const XrFrameState&) {
-        const auto now = std::chrono::steady_clock::now();
-        const std::uint32_t multiplier = game.Multiplier();
-        if (!engaged && multiplier >= 2) engaged = now;
-        if (engaged && multiplier == 1 && last >= 2) {
-            ++probes;
-            at_full_rate_since = now;
-        }
-        if (engaged && multiplier >= 2 && last == 1 && at_full_rate_since != TimePoint{}) {
-            full_rate_s += Seconds(now - at_full_rate_since);
-        }
-        last = multiplier;
-        return false;
-    };
+    int at_full_rate_after = 0;
     const auto started = std::chrono::steady_clock::now();
-    for (int turn = 0; turn < 6; ++turn) {
-        RunTicksAtFullRate(game, 1500ms, {1, 1, 1, 1, 1, 1, 2}, 4ms, each);                // 87.5%
-        RunTicksAtFullRate(game, 1500ms, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2}, 4ms, each); // 92%
-    }
-    // A probe under way as the turns end fails as the others did.
-    RunTicksAtFullRate(game, 3000ms, {1, 1, 1, 1, 1, 1, 2}, 4ms, [&](const XrFrameState& state) {
-        each(state);
-        return game.Multiplier() == 2;
+    RunTicksAtFullRate(game, 7000ms, {1}, 4ms, [&](const XrFrameState&) {
+        const std::uint32_t multiplier = game.Multiplier();
+        highest = std::max(highest, multiplier);
+        if (!engaged && multiplier >= 2) engaged = std::chrono::steady_clock::now();
+        if (engaged && multiplier < 2) ++at_full_rate_after;
+        return false;
     });
-    const double ran = Seconds(std::chrono::steady_clock::now() - started);
-    const std::uint32_t ended = game.Multiplier();
+    const FrameGenStatus status = game.presenter.Status();
+    const std::string ran = std::to_string(highest) + "x" +
+                            (engaged ? " after " + std::to_string(Seconds(*engaged - started)) + " s" : std::string()) +
+                            ", " + std::to_string(at_full_rate_after) + " frames at full rate after";
+    // Turned off in the app while the game runs: full rate is probed, and
+    // holds (a second and a half there is past a probe's confirmation).
+    settings.auto_lowest_multiplier = 1;
+    game.presenter.Configure(settings);
+    std::optional<TimePoint> at_full_rate;
+    bool full_rate = false;
+    RunTicksAtFullRate(game, 12000ms, {1}, 4ms, [&](const XrFrameState&) {
+        const auto now = std::chrono::steady_clock::now();
+        if (game.Multiplier() >= 2) {
+            at_full_rate.reset();
+        } else if (!at_full_rate) {
+            at_full_rate = now;
+        }
+        full_rate = at_full_rate && Seconds(now - *at_full_rate) >= 1.5;
+        return full_rate;
+    });
     game.presenter.Stop();
     const std::string said = AutoLines(game.log);
-    if (std::getenv("FG_TEST_STATS")) {
-        std::cerr << name << ": " << probes << " probes, " << full_rate_s << " s of " << ran
-                  << " s at full rate after engaging" << said << "\n";
-    }
-    Check(engaged && Seconds(*engaged - started) < 8.0 && ended == 2,
-          name + ": it engages at 2x (" + std::to_string(ended) + "x" + said + ")");
-    // Every return to 2x after the first is a failed probe's (its line names
-    // the longer wait): none held, so the back-off never started over.
-    const std::vector<std::string> ups = game.log.Lines("automatic multiplier full rate -> 2x");
-    const auto failed = std::count_if(ups.begin(), ups.end(), [](const std::string& line) {
-        return line.find("next probe in") != std::string::npos;
-    });
-    Check(!ups.empty() && failed == static_cast<std::ptrdiff_t>(ups.size()) - 1 &&
-              game.log.Lines("stays at full rate").empty(),
-          name + ": no probe at full rate holds (" + std::to_string(ups.size()) + " engagements, " +
-              std::to_string(failed) + " of them failed probes" + said + ")");
-    if (reach) {
-        // No probe after the engagement showed it; one at most where a frame
-        // of the test's own (a busy machine) had the engagement put down to
-        // a hitch, and the probe then showed it.
-        Check(probes <= 1 && game.log.Lines("stays at 2x: full rate did not hold").size() == 1,
-              name + ": full rate is not probed while the game's work is what it engaged at (" +
-                  std::to_string(probes) + " probes" + said + ")");
-    } else {
-        Check(probes >= 1 && probes <= 4 && full_rate_s < 0.3 * ran,
-              name + ": it stays engaged (" + std::to_string(probes) + " probes, " + std::to_string(full_rate_s) +
-                  " s at full rate" + said + ")");
-    }
+    if (std::getenv("FG_TEST_STATS")) std::cerr << name << ": " << ran << said << std::endl;
+    Check(engaged && Seconds(*engaged - started) < 5.0 && highest == 2 && status.multiplier == 2,
+          name + ": a game holding the refresh rate is engaged at 2x (" + ran + said + ")");
+    Check(at_full_rate_after == 0, name + ": and never goes back to full rate (" + ran + said + ")");
+    Check(game.log.Lines("(the profile's lowest rate)").size() == 1, name + ": the log says why" + said);
+    Check(status.auto_step_down_above_fps == 0.0,
+          name + ": the status gives no rate to step down above (" +
+              std::to_string(status.auto_step_down_above_fps) + ")");
+    Check(full_rate && !game.log.Lines("stays at full rate: the probe held").empty(),
+          name + ": turned off, Auto probes full rate and stays" + said);
+    Check(!game.log.Lines("lowest rate off").empty(), name + ": and the log says it was turned off" + said);
     Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
-}
-
-void TestAutoHoversByMarginAlone() {
-    AutoHovers(false);
-}
-
-void TestAutoHoversWithoutFlapping() {
-    AutoHovers(true);
 }
 
 // A game its GPU holds to about 83% of the refresh rate (60 fps on a 72 Hz
@@ -14602,144 +14457,106 @@ void TestAutoHoversWithoutFlapping() {
 // not keep up (Star Citizen, 2026-11-21: 36 of 42 probes failed, each a
 // presenter stop and start; GTAVXR: 22 of 22): the engagement showed full
 // rate does not hold at this work, and neither measure of it has come down.
-// A lighter scene is probed and held. Without the reach rule it probes at
-// every back-off; without the rate rule it never engages.
+// A lighter scene is probed and held. End to end: both measures come from
+// the presenter's own timing of the game and its GPU work. (Without the
+// reach rule it probes at every back-off, without the rate rule it never
+// engages: framegen_auto_tests, TestReachVeto.)
 void TestAutoGpuBoundNotProbedToFullRate() {
-    struct Scenario {
-        const char* name;
-        bool engage_below;
-        bool reach;
+    const std::string name = "auto GPU-bound below refresh";
+    AutoGame game("auto-gpu-bound", FrameGenAutoRules{});
+    game.presenter.SetAutoPolicy(300ms, 500ms, 1500ms, 500ms);
+    game.presenter.SetDynamicPolicy(QuickAutoRate());
+    game.gpu.game_gpu = std::chrono::microseconds(static_cast<long long>(static_cast<double>(kPeriod) / 1e3 / 0.83));
+    game.gpu.frames_ahead = 2;
+    game.app->before_release = [&] { game.gpu.GameFrame(); };
+    std::uint32_t last = 1;
+    std::uint32_t highest = 1;
+    int probes = 0;
+    const auto count = [&](const XrFrameState&) {
+        const std::uint32_t multiplier = game.Multiplier();
+        probes += multiplier == 1 && last >= 2 ? 1 : 0;
+        last = multiplier;
+        highest = std::max(highest, multiplier);
+        return false;
     };
-    const std::vector<Scenario> scenarios = {
-        {"all rules", true, true},
-        {"reach rule off", true, false},
-        {"rate rule off", false, true},
-    };
-    for (const Scenario& scenario : scenarios) {
-        const std::string name = std::string("auto GPU-bound below refresh, ") + scenario.name;
-        FrameGenAutoRules rules;
-        rules.engage_below = scenario.engage_below;
-        rules.reach = scenario.reach;
-        AutoGame game("auto-gpu-bound", rules);
-        game.presenter.SetAutoPolicy(300ms, 500ms, 1500ms, 500ms);
-        game.presenter.SetDynamicPolicy(QuickAutoRate());
-        game.gpu.game_gpu = std::chrono::microseconds(static_cast<long long>(static_cast<double>(kPeriod) / 1e3 / 0.83));
-        game.gpu.frames_ahead = 2;
-        game.app->before_release = [&] { game.gpu.GameFrame(); };
-        std::uint32_t last = 1;
-        std::uint32_t highest = 1;
-        int probes = 0;
-        const auto count = [&](const XrFrameState&) {
-            const std::uint32_t multiplier = game.Multiplier();
-            probes += multiplier == 1 && last >= 2 ? 1 : 0;
-            last = multiplier;
-            highest = std::max(highest, multiplier);
-            return false;
-        };
-        RunWork(*game.app, 5000ms, {2ms}, count);
-        // The highest it reached: without the reach rule a probe at full rate
-        // may be under way at this moment.
-        const std::uint32_t engaged = highest;
-        RunWork(*game.app, 7000ms, {2ms}, count);
-        const int heavy_probes = probes;
-        // A lighter scene: its GPU work a third.
-        {
-            std::scoped_lock lock(game.gpu.timeline_mutex);
-            game.gpu.game_gpu = 4ms;
-        }
-        RunWork(*game.app, 5000ms, {2ms}, [&](const XrFrameState& state) {
-            count(state);
-            return false;
-        });
-        const std::uint32_t lighter = game.Multiplier();
-        game.presenter.Stop();
-        const std::string said = AutoLines(game.log);
-        if (std::getenv("FG_TEST_STATS")) {
-            std::cerr << name << ": " << heavy_probes << " probes, then " << lighter << "x" << said << "\n";
-            for (const std::string& line : game.log.Lines("stays at")) std::cerr << "  " << line << "\n";
-        }
-        if (!scenario.engage_below) {
-            Check(engaged == 1 && heavy_probes == 0,
-                  name + ": Auto stands by at 83% of the refresh rate as before (" + std::to_string(engaged) + "x" +
-                      said + ")");
-            continue;
-        }
-        Check(engaged == 2, name + ": Auto engages at 2x (" + std::to_string(engaged) + "x" + said + ")");
-        if (scenario.reach) {
-            Check(heavy_probes == 0,
-                  name + ": full rate is not probed while the GPU could not hold it (" +
-                      std::to_string(heavy_probes) + " probes" + said + ")");
-            Check(game.log.Lines("stays at 2x: full rate did not hold").size() == 1 &&
-                      game.log.Lines("GPU pending a frame").size() >= 1,
-                  name + ": the log says once why no probe comes, with both measures" + said);
-            Check(lighter == 1 && game.log.Lines("stays at full rate: the probe held").size() == 1,
-                  name + ": a lighter scene is probed and holds full rate (" + std::to_string(lighter) + "x" + said +
-                      ")");
-        } else {
-            Check(heavy_probes >= 2,
-                  name + ": full rate is probed at every back-off (" + std::to_string(heavy_probes) + " probes" +
-                      said + ")");
-        }
-        Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+    RunWork(*game.app, 5000ms, {2ms}, count);
+    const std::uint32_t engaged = highest;
+    RunWork(*game.app, 7000ms, {2ms}, count);
+    const int heavy_probes = probes;
+    // A lighter scene: its GPU work a third.
+    {
+        std::scoped_lock lock(game.gpu.timeline_mutex);
+        game.gpu.game_gpu = 4ms;
     }
+    RunWork(*game.app, 5000ms, {2ms}, count);
+    const std::uint32_t lighter = game.Multiplier();
+    game.presenter.Stop();
+    const std::string said = AutoLines(game.log);
+    if (std::getenv("FG_TEST_STATS")) {
+        std::cerr << name << ": " << heavy_probes << " probes, then " << lighter << "x" << said << "\n";
+        for (const std::string& line : game.log.Lines("stays at")) std::cerr << "  " << line << "\n";
+    }
+    Check(engaged == 2, name + ": Auto engages at 2x (" + std::to_string(engaged) + "x" + said + ")");
+    Check(heavy_probes == 0,
+          name + ": full rate is not probed while the GPU could not hold it (" + std::to_string(heavy_probes) +
+              " probes" + said + ")");
+    Check(game.log.Lines("stays at 2x: full rate did not hold").size() == 1 &&
+              game.log.Lines("GPU pending a frame").size() >= 1,
+          name + ": the log says once why no probe comes, with both measures" + said);
+    Check(lighter == 1 && game.log.Lines("stays at full rate: the probe held").size() == 1,
+          name + ": a lighter scene is probed and holds full rate (" + std::to_string(lighter) + "x" + said + ")");
+    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
 }
 
 // Auto at 3x behind a long back-off, the game's work far inside 2x (Star
 // Citizen, 2026-11-21, 07:53:41: 80 s at 24 fps with 12 ms of own time a
 // frame and the GPU at 44%, after a step up for a hitch): once its frames
 // run steady it probes 2x without waiting the back-off out, and holds it.
-// Without the reach rule it stays at 3x for the back-off.
+// (Without the reach rule it stays at 3x for the back-off: framegen_auto_tests,
+// TestEarlyProbe.)
 void TestAutoProbesDownEarly() {
-    for (const bool reach : {true, false}) {
-        const std::string name = std::string("auto early probe") + (reach ? "" : ", rule off");
-        FrameGenAutoRules rules;
-        rules.reach = reach;
-        AutoGame game("auto-early", rules);
-        // A back-off far longer than the test.
-        game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 60s);
-        game.presenter.SetDynamicPolicy(QuickAutoRate());
-        game.gpu.game_gpu = 8ms;
-        game.gpu.frames_ahead = 4;
-        game.app->before_release = [&] { game.gpu.GameFrame(); };
-        // 2.6 refreshes of work a frame: late at 2x, held at 3x.
-        RunWork(*game.app, 8000ms, PeriodsOfWork(kPeriod, 2.6), [&](const XrFrameState&) {
-            return game.Multiplier() == 3 && game.presenter.Status().threaded;
-        });
-        const std::uint32_t climbed = game.Multiplier();
-        // The scene gets light: 6 ms of own time and 8 ms on the GPU a
-        // frame, where 2x allows 22.2 ms.
-        const auto lightened = std::chrono::steady_clock::now();
-        double down_after = -1.0;
-        std::uint32_t lowest = climbed, highest_after = 0;
-        RunWork(*game.app, 5000ms, {6ms}, [&](const XrFrameState&) {
-            const std::uint32_t multiplier = game.Multiplier();
-            if (down_after < 0.0 && multiplier < 3) {
-                down_after = Seconds(std::chrono::steady_clock::now() - lightened);
-            }
-            lowest = std::min(lowest, multiplier);
-            if (down_after >= 0.0) highest_after = std::max(highest_after, multiplier);
-            return false;
-        });
-        const std::uint32_t ended = game.Multiplier();
-        game.presenter.Stop();
-        const std::string said = AutoLines(game.log);
-        if (std::getenv("FG_TEST_STATS")) {
-            std::cerr << name << ": down after " << down_after << " s, lowest " << lowest << "x" << said << "\n";
+    const std::string name = "auto early probe";
+    FrameGenAutoRules rules;
+    AutoGame game("auto-early", rules);
+    // A back-off far longer than the test.
+    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 60s);
+    game.presenter.SetDynamicPolicy(QuickAutoRate());
+    game.gpu.game_gpu = 8ms;
+    game.gpu.frames_ahead = 4;
+    game.app->before_release = [&] { game.gpu.GameFrame(); };
+    // 2.6 refreshes of work a frame: late at 2x, held at 3x.
+    RunWork(*game.app, 8000ms, PeriodsOfWork(kPeriod, 2.6), [&](const XrFrameState&) {
+        return game.Multiplier() == 3 && game.presenter.Status().threaded;
+    });
+    const std::uint32_t climbed = game.Multiplier();
+    // The scene gets light: 6 ms of own time and 8 ms on the GPU a
+    // frame, where 2x allows 22.2 ms.
+    const auto lightened = std::chrono::steady_clock::now();
+    double down_after = -1.0;
+    std::uint32_t lowest = climbed, highest_after = 0;
+    RunWork(*game.app, 5000ms, {6ms}, [&](const XrFrameState&) {
+        const std::uint32_t multiplier = game.Multiplier();
+        if (down_after < 0.0 && multiplier < 3) {
+            down_after = Seconds(std::chrono::steady_clock::now() - lightened);
         }
-        Check(climbed == 3, name + ": a heavy scene takes it to 3x (" + std::to_string(climbed) + "x" + said + ")");
-        if (reach) {
-            Check(down_after > 0.0 && down_after < 3.0 && ended == 2 && highest_after == 2,
-                  name + ": with its work far inside 2x it probes 2x within seconds and holds it (" +
-                      std::to_string(down_after) + " s, " + std::to_string(ended) + "x" + said + ")");
-            Check(game.log.Lines("probing a lower multiplier early:").size() == 1 &&
-                      game.log.Lines("stays at 2x: the probe held").size() == 1,
-                  name + ": the log gives the estimate that allowed the probe" + said);
-        } else {
-            Check(lowest == 3 && ended == 3,
-                  name + ": it stays at 3x for the back-off (" + std::to_string(lowest) + "x" + said + ")");
-        }
-        Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+        lowest = std::min(lowest, multiplier);
+        if (down_after >= 0.0) highest_after = std::max(highest_after, multiplier);
+        return false;
+    });
+    const std::uint32_t ended = game.Multiplier();
+    game.presenter.Stop();
+    const std::string said = AutoLines(game.log);
+    if (std::getenv("FG_TEST_STATS")) {
+        std::cerr << name << ": down after " << down_after << " s, lowest " << lowest << "x" << said << "\n";
     }
+    Check(climbed == 3, name + ": a heavy scene takes it to 3x (" + std::to_string(climbed) + "x" + said + ")");
+    Check(down_after > 0.0 && down_after < 3.0 && ended == 2 && highest_after == 2,
+          name + ": with its work far inside 2x it probes 2x within seconds and holds it (" +
+              std::to_string(down_after) + " s, " + std::to_string(ended) + "x" + said + ")");
+    Check(game.log.Lines("probing a lower multiplier early:").size() == 1 &&
+              game.log.Lines("stays at 2x: the probe held").size() == 1,
+          name + ": the log gives the estimate that allowed the probe" + said);
+    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
 }
 
 // One hitch at 2x: a frame of 0.7 s, then four frames of 36 ms as the game
@@ -14761,95 +14578,49 @@ void RunHitch(AutoGame& game) {
 // (Star Citizen, 2026-11-21, 07:53:41: 80 s at 24 fps after 0.5 s hitches,
 // with 12 ms of own time a frame). A step up put down to a hitch is checked
 // again after a few seconds: the game is back at 2x within seconds. A second
-// hitch soon after backs off as sustained lateness does. With the rule off
-// the step waits out the back-off.
+// hitch soon after backs off as sustained lateness does, and with the rule
+// off the step waits out the back-off (framegen_auto_tests,
+// TestHitchStepsBackSoon): here, all rules end to end.
 void TestAutoHitchStepsBackSoon() {
-    struct Scenario {
-        const char* name;
-        bool reach;
-        bool cause_backoff;
-    };
-    const std::vector<Scenario> scenarios = {
-        {"all rules", true, true},
-        {"by its cause alone", false, true},
-        {"rule off", false, false},
-    };
-    for (const Scenario& scenario : scenarios) {
-        const std::string name = std::string("auto hitch, ") + scenario.name;
-        FrameGenAutoRules rules;
-        rules.reach = scenario.reach;
-        rules.cause_backoff = scenario.cause_backoff;
-        rules.transient_recheck = 500ms;
-        rules.transient_spacing = 20s;
-        AutoGame game("auto-hitch", rules);
-        // A back-off far longer than the test, as failed probes leave it.
-        game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 60s);
-        game.presenter.SetDynamicPolicy(QuickAutoRate());
-        RunWork(*game.app, 7000ms, PeriodsOfWork(kPeriod, 1.6),
-                [&](const XrFrameState&) { return game.Multiplier() == 2 && game.presenter.Status().threaded; });
-        RunWork(*game.app, 1500ms, {6ms});
-        const std::uint32_t steady = game.Multiplier();
-        RunHitch(game);
-        const auto hitched = std::chrono::steady_clock::now();
-        std::uint32_t highest = game.Multiplier();
-        double back_after = -1.0;
-        RunWork(*game.app, 5000ms, {6ms}, [&](const XrFrameState&) {
-            const std::uint32_t multiplier = game.Multiplier();
-            highest = std::max(highest, multiplier);
-            if (back_after < 0.0 && highest >= 3 && multiplier == 2) {
-                back_after = Seconds(std::chrono::steady_clock::now() - hitched);
-            }
-            return false;
-        });
-        const std::uint32_t settled = game.Multiplier();
-        // A second hitch within the spacing.
-        std::uint32_t second_lowest = 0;
-        double second_back_after = -1.0;
-        if (scenario.cause_backoff && !scenario.reach) {
-            RunHitch(game);
-            const auto again = std::chrono::steady_clock::now();
-            std::uint32_t second_highest = game.Multiplier();
-            RunWork(*game.app, 4000ms, {6ms}, [&](const XrFrameState&) {
-                const std::uint32_t multiplier = game.Multiplier();
-                second_highest = std::max(second_highest, multiplier);
-                if (second_highest >= 3) {
-                    second_lowest = second_lowest ? std::min(second_lowest, multiplier) : multiplier;
-                    if (second_back_after < 0.0 && multiplier == 2) {
-                        second_back_after = Seconds(std::chrono::steady_clock::now() - again);
-                    }
-                }
-                return false;
-            });
+    const std::string name = "auto hitch";
+    FrameGenAutoRules rules;
+    rules.transient_recheck = 500ms;
+    rules.transient_spacing = 20s;
+    AutoGame game("auto-hitch", rules);
+    // A back-off far longer than the test, as failed probes leave it.
+    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 60s);
+    game.presenter.SetDynamicPolicy(QuickAutoRate());
+    RunWork(*game.app, 7000ms, PeriodsOfWork(kPeriod, 1.6),
+            [&](const XrFrameState&) { return game.Multiplier() == 2 && game.presenter.Status().threaded; });
+    RunWork(*game.app, 1500ms, {6ms});
+    const std::uint32_t steady = game.Multiplier();
+    RunHitch(game);
+    const auto hitched = std::chrono::steady_clock::now();
+    std::uint32_t highest = game.Multiplier();
+    double back_after = -1.0;
+    RunWork(*game.app, 5000ms, {6ms}, [&](const XrFrameState&) {
+        const std::uint32_t multiplier = game.Multiplier();
+        highest = std::max(highest, multiplier);
+        if (back_after < 0.0 && highest >= 3 && multiplier == 2) {
+            back_after = Seconds(std::chrono::steady_clock::now() - hitched);
         }
-        game.presenter.Stop();
-        const std::string said = AutoLines(game.log);
-        if (std::getenv("FG_TEST_STATS")) {
-            std::cerr << name << ": up to " << highest << "x, back after " << back_after << " s; second hitch lowest "
-                      << second_lowest << "x" << said << "\n";
-        }
-        Check(steady == 2, name + ": the game holds 2x (" + std::to_string(steady) + "x" + said + ")");
-        Check(highest == 3, name + ": the hitch steps Auto up to 3x (" + std::to_string(highest) + "x" + said + ")");
-        Check(game.log.Lines("cause: transient, a frame of 0.").size() >= 1,
-              name + ": the log puts the step down to the hitch" + said);
-        if (scenario.cause_backoff || scenario.reach) {
-            Check(back_after > 0.0 && back_after < 3.5 && settled == 2,
-                  name + ": it is back at 2x within seconds and stays (" + std::to_string(back_after) + " s, " +
-                      std::to_string(settled) + "x" + said + ")");
-        } else {
-            Check(back_after < 0.0 && settled == 3,
-                  name + ": it stays at 3x for the back-off (" + std::to_string(settled) + "x" + said + ")");
-        }
-        if (scenario.cause_backoff) {
-            Check(game.log.Lines("checked again in").size() == 1,
-                  name + ": the log names the short check, once" + said);
-        }
-        if (scenario.cause_backoff && !scenario.reach) {
-            Check(second_lowest == 3 && second_back_after < 0.0 && game.log.Lines("the second within").size() == 1,
-                  name + ": a second hitch soon after backs off as sustained lateness does (" +
-                      std::to_string(second_lowest) + "x at the lowest" + said + ")");
-        }
-        Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+        return false;
+    });
+    const std::uint32_t settled = game.Multiplier();
+    game.presenter.Stop();
+    const std::string said = AutoLines(game.log);
+    if (std::getenv("FG_TEST_STATS")) {
+        std::cerr << name << ": up to " << highest << "x, back after " << back_after << " s" << said << "\n";
     }
+    Check(steady == 2, name + ": the game holds 2x (" + std::to_string(steady) + "x" + said + ")");
+    Check(highest == 3, name + ": the hitch steps Auto up to 3x (" + std::to_string(highest) + "x" + said + ")");
+    Check(game.log.Lines("cause: transient, a frame of 0.").size() >= 1,
+          name + ": the log puts the step down to the hitch" + said);
+    Check(back_after > 0.0 && back_after < 3.5 && settled == 2,
+          name + ": it is back at 2x within seconds and stays (" + std::to_string(back_after) + " s, " +
+              std::to_string(settled) + "x" + said + ")");
+    Check(game.log.Lines("checked again in").size() == 1, name + ": the log names the short check, once" + said);
+    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
 }
 
 // A probe's settle is 250 ms since b2ef6a8, tested with one late frame. A
@@ -16935,7 +16706,7 @@ class FrameGenFlowTestPeer {
         // Late hardware analyses are the flow's own unless told otherwise.
         p.totals_.hardware_late_own += late_own.value_or(late);
         p.totals_.hardware_lag_own_ns += late_own.value_or(late) * 2'000'000;
-        p.probing_ = auto_probe;
+        p.auto_.probing_ = auto_probe;
         p.dynamic_probing_ = dynamic_probe;
         return p.UpdateInterpolateFlowLocked(now, FrameGenSynthesisMode::kInterpolate, true);
     }
@@ -17709,15 +17480,14 @@ int main(int argc, char** argv) {
     GROUP("probe_burst");
     RUN(TestAutoProbeSurvivesTransitionBurst);
     // Auto's rules against a user's sessions (Star Citizen and Starfield,
-    // 2026-11-21): scenarios of several seconds each.
+    // 2026-11-21), end to end through the presenter: scenarios of several
+    // seconds each. The rules themselves, every variant and edge, are
+    // asserted on exact frame times in framegen_auto_tests.
     GROUP("auto");
     RUN(TestAutoToggleStartsFresh);
     RUN(TestAutoCadenceLeavesOutUnrelatedFrames);
     RUN(TestAutoEngagesBelowRefresh);
     RUN(TestAutoLowestRate);
-    RUN(TestAutoRateWaitsForSwapchains);
-    RUN(TestAutoHoversByMarginAlone);
-    RUN(TestAutoHoversWithoutFlapping);
     RUN(TestAutoGpuBoundNotProbedToFullRate);
     RUN(TestAutoProbesDownEarly);
     RUN(TestAutoHitchStepsBackSoon);
