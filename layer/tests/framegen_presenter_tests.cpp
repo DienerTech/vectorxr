@@ -14314,17 +14314,20 @@ void TestAutoEngagesBelowRefresh() {
         Check(std::abs(first.auto_step_up_below_fps - grid_hz * (scenario.engage_below ? 0.9 : 0.8)) < 0.01,
               name + ": at full rate the status says it steps up below " +
                   std::to_string(first.auto_step_up_below_fps) + " fps");
-        // A frame of one refresh does 4 ms of work, not the refresh less
-        // 3 ms (RunTicks): on a loaded machine (a CI runner) those came in
-        // late too, over 30% of frames in all, and Auto engaged for lateness
-        // before the game's rate was judged. Only the frame of two refreshes
-        // is late.
+        // A frame of one refresh does 4 ms of work, and one of n refreshes
+        // n - 0.5 refreshes of it, not each its refreshes less 3 ms
+        // (RunTicks): on a hosted CI runner over 3 ms went to the calls
+        // around the work, the frame of two refreshes asked for its next
+        // frame a refresh later, and the frame after it read as late too
+        // (37% of frames, over Auto's 30%, in three runs): Auto engaged for
+        // lateness, before the game's rate was judged or with the rule off.
+        // Half a refresh to spare either way, only the frame of two
+        // refreshes is late.
         std::vector<std::chrono::microseconds> work;
         for (const int tick : scenario.ticks) {
             work.push_back(tick == 1 ? std::chrono::microseconds(4ms)
-                                     : std::chrono::duration_cast<std::chrono::microseconds>(
-                                           std::chrono::nanoseconds(tick * game.app->runtime.period)) -
-                                           3ms);
+                                     : std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::nanoseconds(
+                                           (2 * tick - 1) * game.app->runtime.period / 2)));
         }
         RunWork(*game.app, 6000ms, work, [&](const XrFrameState&) {
             const std::uint32_t multiplier = game.Multiplier();
