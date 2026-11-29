@@ -5,11 +5,11 @@
     "branch": "supporters",
     "path": "supporters.json"
   },
-  "sections": ["Sponsors", "Backers"],
+  "sections": ["Ultra Sponsors", "Sponsors", "Backers"],
   "tiers": [
     { "title": "Supporter", "section": null },
     { "title": "Backer", "section": "Backers" },
     { "title": "Sponsor", "section": "Sponsors" },
-    { "title": "Ultra Sponsor", "section": "Sponsors" }
+    { "title": "Ultra Sponsor", "section": "Ultra Sponsors" }
   ]
 }

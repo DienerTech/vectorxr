@@ -716,6 +716,35 @@ textarea {
   color: var(--app-accent);
 }
 
+.supporter-tier-high {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--app-accent) 10%, var(--app-surface-strong)) 0%,
+    var(--app-surface-strong) 72%
+  );
+  border: 1px solid color-mix(in srgb, var(--app-accent) 36%, var(--app-border));
+  border-left: 3px solid var(--app-accent);
+}
+
+.supporter-tier-mark {
+  display: inline-block;
+  width: 0.42rem;
+  height: 0.42rem;
+  flex: 0 0 auto;
+  border-radius: 2px;
+  background: var(--app-accent);
+  transform: rotate(45deg);
+}
+
+.supporter-tier-medium {
+  background: var(--app-surface-strong);
+  border: 1px solid color-mix(in srgb, var(--app-accent) 20%, var(--app-border));
+}
+
+.supporter-tier-base {
+  border-top: 1px solid var(--app-border);
+}
+
 /* Panels nested inside another panel sit flat so only top-level cards float.
    Sticky headers and dialogs keep their elevation to separate from content. */
 :is(.surface-panel, .surface-panel-strong, .surface-panel-soft, .surface-panel-muted)

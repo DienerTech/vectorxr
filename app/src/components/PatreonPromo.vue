@@ -40,7 +40,7 @@ onMounted(() => { void community.load() })
 
 <template>
   <div v-if="promo" data-patreon-promo :class="variant === 'column' ? 'flex flex-col' : ''">
-    <h3 v-if="variant === 'column'" class="font-semibold">{{ t('app.patreon.title') }}</h3>
+    <h3 v-if="variant === 'column'" class="font-semibold" :class="message ? '' : 'mb-2'">{{ t('app.patreon.title') }}</h3>
     <p v-if="message" :class="[messageClass, variant === 'column' ? 'mb-2 mt-1' : '']">{{ message }}</p>
     <button class="button-accent" :class="[buttonClass, variant === 'column' ? 'mt-auto self-start' : 'mt-2']" type="button" :disabled="opening" @click="openPatreon">{{ t('app.patreon.join') }}</button>
     <p v-if="openError" role="status" class="mt-2 text-xs text-muted">{{ openError }}</p>

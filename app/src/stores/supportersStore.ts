@@ -19,6 +19,62 @@ export interface SupporterTier {
   names: string[]
 }
 
+export type SupporterTierEmphasis = 'high' | 'medium' | 'base'
+
+export interface DisplaySupporterTier extends SupporterTier {
+  emphasis: SupporterTierEmphasis
+}
+
+type CreditsOrderConfig = {
+  sections: readonly string[]
+  tiers?: ReadonlyArray<{ title: string; section: string | null }>
+}
+
+function tierRankMap(credits: CreditsOrderConfig): Map<string, number> {
+  const ranks = new Map<string, number>()
+  credits.sections.forEach((section, index) => {
+    ranks.set(section.trim().toLowerCase(), index)
+  })
+  for (const tier of credits.tiers ?? []) {
+    if (!tier.section) continue
+    const rank = ranks.get(tier.section.trim().toLowerCase())
+    if (rank !== undefined) ranks.set(tier.title.trim().toLowerCase(), rank)
+  }
+  return ranks
+}
+
+function emphasisForRank(rank: number | undefined): SupporterTierEmphasis {
+  if (rank === 0) return 'high'
+  if (rank === 1) return 'medium'
+  return 'base'
+}
+
+// Orders non-empty tiers by the configured section priority (highest first:
+// Ultra Sponsors, Sponsors, Backers) and assigns a subtle emphasis level by
+// tier rank so lower tiers keep their own styling even when higher ones are empty.
+export function displaySupporterTiers(
+  tiers: ReadonlyArray<{ readonly label: string; readonly names: readonly string[] }>,
+  credits: CreditsOrderConfig = supporterCredits,
+): DisplaySupporterTier[] {
+  const ranks = tierRankMap(credits)
+  return tiers
+    .map((tier, index) => {
+      const rank = ranks.get(tier.label.trim().toLowerCase())
+      return { tier, index, rank }
+    })
+    .filter(({ tier }) => tier.names.length > 0)
+    .sort((a, b) => {
+      const rankA = a.rank ?? Number.MAX_SAFE_INTEGER
+      const rankB = b.rank ?? Number.MAX_SAFE_INTEGER
+      return rankA - rankB || a.index - b.index
+    })
+    .map(({ tier, rank }) => ({
+      label: tier.label,
+      names: [...tier.names],
+      emphasis: emphasisForRank(rank),
+    }))
+}
+
 // 'unpublished': GitHub answered, but no supporter list is published at the
 // feed's address (HTTP 404 or 410): nothing to credit yet, not a failure.
 type Status = 'idle' | 'loading' | 'ready' | 'cached' | 'unavailable' | 'unpublished'

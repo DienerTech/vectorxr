@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import supporterCredits from '../../config/supporter-credits.json' with { type: 'json' }
-import { createSupportersStore, supportersFeedUrl, supportersUrl } from '../src/stores/supportersStore.ts'
+import { createSupportersStore, displaySupporterTiers, supportersFeedUrl, supportersUrl } from '../src/stores/supportersStore.ts'
 
 const week = 7 * 24 * 60 * 60 * 1000
 const feed = tiers => ({ version: 1, tiers })
@@ -200,4 +200,62 @@ test('a slow request times out, then a retry works when cache storage throws', a
   await store.load(true)
   assert.equal(store.state.status, 'ready')
   assert.deepEqual(store.state.tiers, original.tiers)
+})
+
+test('supporter credits config orders Ultra Sponsors, Sponsors, and Backers with Supporter uncredited', () => {
+  assert.deepEqual(supporterCredits.sections, ['Ultra Sponsors', 'Sponsors', 'Backers'])
+  assert.deepEqual(supporterCredits.tiers, [
+    { title: 'Supporter', section: null },
+    { title: 'Backer', section: 'Backers' },
+    { title: 'Sponsor', section: 'Sponsors' },
+    { title: 'Ultra Sponsor', section: 'Ultra Sponsors' },
+  ])
+})
+
+test('display tiers sort highest tier first and assign emphasis by configured tier rank', () => {
+  assert.deepEqual(
+    displaySupporterTiers([
+      { label: 'Backers', names: ['Charlie'] },
+      { label: 'Empty', names: [] },
+      { label: 'Sponsors', names: ['Bob'] },
+      { label: 'Ultra Sponsors', names: ['Alice'] },
+    ]),
+    [
+      { label: 'Ultra Sponsors', names: ['Alice'], emphasis: 'high' },
+      { label: 'Sponsors', names: ['Bob'], emphasis: 'medium' },
+      { label: 'Backers', names: ['Charlie'], emphasis: 'base' },
+    ],
+  )
+
+  // Missing higher tiers must not promote lower tiers into a higher emphasis.
+  assert.deepEqual(
+    displaySupporterTiers([{ label: 'Backers', names: ['Charlie'] }]),
+    [{ label: 'Backers', names: ['Charlie'], emphasis: 'base' }],
+  )
+  assert.deepEqual(
+    displaySupporterTiers([
+      { label: 'Backers', names: ['Charlie'] },
+      { label: 'Sponsors', names: ['Bob'] },
+    ]),
+    [
+      { label: 'Sponsors', names: ['Bob'], emphasis: 'medium' },
+      { label: 'Backers', names: ['Charlie'], emphasis: 'base' },
+    ],
+  )
+
+  // Singular tier titles and unknown sections are handled cleanly without losing feed order.
+  assert.deepEqual(
+    displaySupporterTiers([
+      { label: 'Special Thanks', names: ['Echo'] },
+      { label: 'backer', names: ['Dana'] },
+      { label: 'Ultra Sponsor', names: ['Ada'] },
+      { label: 'Founders', names: ['Fox'] },
+    ]),
+    [
+      { label: 'Ultra Sponsor', names: ['Ada'], emphasis: 'high' },
+      { label: 'backer', names: ['Dana'], emphasis: 'base' },
+      { label: 'Special Thanks', names: ['Echo'], emphasis: 'base' },
+      { label: 'Founders', names: ['Fox'], emphasis: 'base' },
+    ],
+  )
 })
