@@ -6549,16 +6549,25 @@ void TestSideBySideFrameGen(Game& game, const std::string& mode, bool shown_lazy
     // back on the runtime's queue, can also keep the presenter thread in that xrEndFrame past its
     // 2 s watchdog (a hosted runner's WARP, 2026-11-26: 2 s for the first, 260-350 ms for the next).
     // Only there: a presenter held in the layer's own code is still an error. On a GPU each is an
-    // error here too.
-    const std::size_t software_waits =
-        SoftwareAdapter(game)
-            ? Count(log, "[error] Frame Generation could not generate a frame: D3D12 Frame Generation GPU work did "
-                         "not finish in time") +
-                  Count(log, "[error] Frame Generation could not generate a frame: D3D12 Frame Generation synthesis "
-                             "did not finish in time") +
-                  Count(log, "[error] Frame Generation: the presenter thread has published no refresh for 2 s "
-                             "(presenter thread submitting a generated frame, in the runtime's xrEndFrame")
-            : 0;
+    // error here too. The logger folds a repeat into one line of its own ("Previous error message
+    // repeated N additional times over ...: " and the message), excused as the message is (a hosted
+    // runner's WARP, 2026-11-29).
+    std::size_t software_waits = 0;
+    if (SoftwareAdapter(game)) {
+        const std::array<std::string, 3> excused = {
+            "Frame Generation could not generate a frame: D3D12 Frame Generation GPU work did not finish in time",
+            "Frame Generation could not generate a frame: D3D12 Frame Generation synthesis did not finish in time",
+            "Frame Generation: the presenter thread has published no refresh for 2 s (presenter thread submitting a "
+            "generated frame, in the runtime's xrEndFrame",
+        };
+        std::istringstream lines(log);
+        for (std::string line; std::getline(lines, line);) {
+            const bool repeat = Contains(line, "[error] Previous error message repeated ");
+            software_waits += std::any_of(excused.begin(), excused.end(), [&](const std::string& message) {
+                return Contains(line, repeat ? ": " + message : "[error] " + message);
+            });
+        }
+    }
     Check(Count(log, "[error]") == Count(log, "[error] D3D11 bridge layer tests: log read") + software_waits,
           "the layer logged no error" + LayerErrors(log));
     CheckValidation(game, "depth");
