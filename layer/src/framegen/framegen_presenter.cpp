@@ -27,22 +27,12 @@ constexpr std::chrono::seconds kClaimedFrameWait{5};
 constexpr XrDuration kOutputWaitTimeout = 100'000'000; // 100 ms
 constexpr std::uint32_t kFailuresBeforePause = 3;
 constexpr std::uint32_t kDemotionsBeforePause = 3;
-constexpr std::uint32_t kMaxMultiplier = 4;
+constexpr std::uint32_t kMaxMultiplier = framegen_auto::kMaxMultiplier;
 // Times a session the video memory ceiling may rise again (see UpdateAutoLocked).
 constexpr std::uint32_t kMemoryRecoveries = 2;
 constexpr std::chrono::seconds kPhaseLifetime{2};
-constexpr int kAutoMaxBackoffDoublings = 3; // 10 s, 20 s, 40 s, 80 s
-// A lower-multiplier probe starts from a steady game. Let its one-off
-// transition settle briefly, then judge its actual cadence rather than
-// spending the full engagement warmup on an unsustainable rate.
-constexpr std::chrono::milliseconds kAutoProbeSettle{250};
-// ...and judges it on this many frames at least (a slow game's half second
-// holds few: a 4x -> 3x probe at 90 Hz about fifteen).
-constexpr std::size_t kAutoProbeJudgedFrames = 16;
 // Auto counts a frame late once it takes this much longer than its refreshes.
-constexpr double kAutoLateFactor = 1.25;
-// Auto stays at full rate this long after inline cycles kept starting late.
-constexpr std::chrono::seconds kInlineHold{60};
+constexpr double kAutoLateFactor = framegen_auto::kLateFactor;
 // The presenter thread waits this long for frames in flight when it stops.
 constexpr std::chrono::seconds kThreadedDrain{2};
 // Dynamic: a stand-down this soon after engaging doubles the next hold; this
@@ -60,7 +50,7 @@ constexpr std::chrono::milliseconds kPauseCeiling{1000};
 // Dynamic probes standing by only for a game whose engaged rate is within
 // this share of the refresh rate of stay_above (what it runs at standing by
 // is not much faster: the generated frames' own cost is about that).
-constexpr double kProbeReach = 0.10;
+constexpr double kProbeReach = framegen_auto::kProbeReach;
 // A runtime whose xrEndFrame calls made at once take at least this share of
 // a refresh (smoothed, after kEndPacedSamples of them) holds frames there
 // until its slot; frames then go kEndMarginMs before the slot (RuntimeEnd),
@@ -96,7 +86,7 @@ constexpr std::uint32_t kLoggedQuadWriteFailures = 3;
 // less (FrameGenStatus::runtime_halving), and why Dynamic stands down then.
 constexpr const char* kHalvingDetail = "Runtime holds frames to half rate: check its smoothing";
 constexpr const char* kHalvingReason = "the runtime holds frames to half rate: check its smoothing";
-constexpr const char* kHalvingStandDown = "the runtime holds frames to half rate";
+constexpr const char* kHalvingStandDown = framegen_auto::kHalvingStandDown;
 // ...and while the runtime's display times do not advance with the time
 // (FrameGenStatus::runtime_clock_displaced).
 constexpr const char* kClockDetail = "Waiting for the runtime's frame timing to recover";
@@ -301,6 +291,10 @@ bool SameFov(const XrCompositionLayerProjectionView& a, const XrCompositionLayer
            a.fov.angleUp == b.fov.angleUp && a.fov.angleDown == b.fov.angleDown;
 }
 
+std::string OutputReleaseError(XrResult result) {
+    return "output image release failed (" + std::to_string(result) + ")";
+}
+
 // Edge fill: output images whose margins are this many pixels wider than a
 // frame asks for at most are kept (EnsureOutputs).
 constexpr std::uint32_t kEdgeFillSlack = 64;
@@ -423,30 +417,8 @@ double PerSecond(std::uint64_t count, double seconds) {
     return seconds > 0.05 ? static_cast<double>(count) / seconds : 0.0;
 }
 
-double RatePerSecond(std::deque<Clock::time_point>& stamps, Clock::time_point now) {
-    while (!stamps.empty() && now - stamps.front() > std::chrono::seconds(1)) {
-        stamps.pop_front();
-    }
-    if (stamps.size() < 2) {
-        return 0.0;
-    }
-    const double span = std::chrono::duration<double>(stamps.back() - stamps.front()).count();
-    return span > 0.0 ? static_cast<double>(stamps.size() - 1) / span : 0.0;
-}
-
-// As RatePerSecond, counting only the stamps after `since` (frames up to a
-// switch, the one whose end made it included, say nothing about the frames
-// after it, nor does the gap the switch itself takes).
-double RateSince(std::deque<Clock::time_point>& stamps, Clock::time_point now, Clock::time_point since) {
-    RatePerSecond(stamps, now);
-    const auto first = std::upper_bound(stamps.begin(), stamps.end(), since);
-    const auto count = stamps.end() - first;
-    if (count < 2) {
-        return 0.0;
-    }
-    const double span = std::chrono::duration<double>(stamps.back() - *first).count();
-    return span > 0.0 ? static_cast<double>(count - 1) / span : 0.0;
-}
+using framegen_auto::RatePerSecond;
+using framegen_auto::RateSince;
 
 // Sleeps with sub-millisecond precision; condition variables and plain
 // sleeps round to the 15.6 ms system tick on Windows.
@@ -555,10 +527,6 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     gpu_stalled_ = false; // the last session's stalled work went with its swapchains
     started_at_ = Clock::now();
     interpolate_flow_env_.reset();
-    if (const char* hardware = std::getenv("VECTORXR_FRAMEGEN_INTERPOLATE_HARDWARE");
-        hardware && std::string(hardware) == "1") {
-        interpolate_flow_env_ = FrameGenInterpolateFlow::kHardware;
-    }
     interpolate_flow_selected_.reset();
     interpolate_flow_hardware_selected_ = false;
     interpolate_flow_hardware_ = true;
@@ -588,16 +556,16 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // (0) or one or two game frames before it, or always (from the start).
     gpu_gate_enabled_ = true;
     gpu_gate_armed_ = false;
-    {
-        const char* stale = std::getenv("VECTORXR_FRAMEGEN_STALE_MOTION");
-        stale_motion_enabled_ = !(stale && std::string(stale) == "0");
-    }
     // Engine motion vectors (research, stage 0): their census while the
     // space-warp probe takes the game's structures over. The research
     // switches may come from framegen-research.txt too (ReadResearchSwitch),
     // the backend's among them: this session's are told from here.
     ResetResearchFileSwitches();
     const std::uint64_t research_reads = ResearchFileReads();
+    if (ReadResearchSwitch("VECTORXR_FRAMEGEN_INTERPOLATE_HARDWARE") == "1") {
+        interpolate_flow_env_ = FrameGenInterpolateFlow::kHardware;
+    }
+    stale_motion_enabled_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_STALE_MOTION") != "0";
     // A positive-control experiment: accept completed hardware vectors late
     // for a finite period, then normally again. GPU work and its fences run
     // unchanged. Inert unless explicitly set; never a GPU stall experiment.
@@ -607,6 +575,62 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
         const long long parsed = std::strtoll(value->c_str(), &end, 10);
         return std::chrono::milliseconds(end && !*end && parsed >= 0 ? std::min(parsed, most) : fallback);
     };
+    // Auto's fallback from hardware flow judges the flow's own lateness: a
+    // refresh whose real frame was not captured yet, or a hardware analysis
+    // of a frame captured too late for any flow, is the game's frame time
+    // and not hardware flow's fault (DCS, 2026-11-20: 949 such refreshes and
+    // 3 of motion not measured over 119 windows, as many on shader flow as on
+    // hardware at the same frame rate; six fallbacks in 13 minutes).
+    // VECTORXR_FRAMEGEN_FLOW_FALLBACK=legacy restores the earlier rule.
+    interpolate_flow_legacy_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_FLOW_FALLBACK") == "legacy";
+    // Auto's further rules (FrameGenAutoRules), each on unless its switch
+    // says 0, from the environment or framegen-research.txt:
+    //   VECTORXR_FRAMEGEN_AUTO_CADENCE_FILTER=0  every frame feeds Auto's
+    //     cadence again: those without a projection layer, those late around
+    //     a swapchain being made or destroyed, the first after a pause.
+    //   VECTORXR_FRAMEGEN_AUTO_ENGAGE_BELOW=0  at full rate Auto engages only
+    //     once over 30% of frames take more than 1.25 refreshes, not below
+    //     90% of the refresh rate as Dynamic does, and a probe at full rate
+    //     holds on the same terms.
+    //   VECTORXR_FRAMEGEN_AUTO_REACH=0  the game's measured work per frame
+    //     neither holds back a probe to full rate after one failed nor brings
+    //     a probe down from 3x or 4x early: probes follow the back-off alone.
+    //   VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF=0  a step up for a hitch or a
+    //     mode switch waits the back-off before its probe, and a probe that
+    //     fails for one doubles it, as a step up for sustained lateness does.
+    {
+        FrameGenAutoRules rules = auto_.Rules();
+        const auto rule = [&](const char* name, bool& value, const char* off) {
+            value = ReadResearchSwitch(name) != "0";
+            if (!value && logger_) {
+                logger_->Info(std::string("Frame Generation research: Auto ") + off + " (" + name + "=0).");
+            }
+        };
+        rule("VECTORXR_FRAMEGEN_AUTO_CADENCE_FILTER", rules.cadence_filter,
+             "counts every frame in its cadence, as before 0.22");
+        rule("VECTORXR_FRAMEGEN_AUTO_ENGAGE_BELOW", rules.engage_below,
+             "engages from full rate only once frames take over 1.25 refreshes, as before 0.22");
+        rule("VECTORXR_FRAMEGEN_AUTO_REACH", rules.reach,
+             "probes by its back-off alone, without the game's measured work, as before 0.22");
+        rule("VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF", rules.cause_backoff,
+             "backs off the same after a hitch or a mode switch as after sustained lateness, as before 0.22");
+        auto_.SetRules(rules);
+    }
+    // VECTORXR_FRAMEGEN_HALVING_PUSH=<seconds>, 0 to 120: Dynamic keeps
+    // presenting that long into an engagement that finds the runtime holding
+    // frames to half rate, before standing down for it (UpdateDynamicLocked).
+    // Off (0) by default until flown.
+    halving_push_ = std::chrono::seconds(std::clamp<long long>(
+        std::strtoll(ReadResearchSwitch("VECTORXR_FRAMEGEN_HALVING_PUSH").value_or("0").c_str(), nullptr, 10), 0, 120));
+    if (logger_ && halving_push_.count()) {
+        logger_->Info("Frame Generation research: Dynamic keeps presenting " +
+                      std::to_string(halving_push_.count() / 1000) +
+                      " s into an engagement that finds the runtime at half rate (VECTORXR_FRAMEGEN_HALVING_PUSH).");
+    }
+    if (logger_ && interpolate_flow_legacy_) {
+        logger_->Info("Frame Generation Interpolate flow research: Auto falls back from hardware flow on uncaptured "
+                      "real frames too (VECTORXR_FRAMEGEN_FLOW_FALLBACK=legacy).");
+    }
     interpolate_flow_delay_ = delay_ms(ReadResearchSwitch("VECTORXR_FRAMEGEN_INTERPOLATE_DELAY_MS"), 0, 1000);
     interpolate_flow_delay_for_ =
         delay_ms(ReadResearchSwitch("VECTORXR_FRAMEGEN_INTERPOLATE_DELAY_FOR_MS"), 25000, 600000);
@@ -754,8 +778,8 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // VECTORXR_FRAMEGEN_LEAD=events: the lead steps by hitch events
     // (FrameGenLeadPolicy::hitch_events), for comparisons in flight; off by
     // default until flown.
-    const char* lead_setting = std::getenv("VECTORXR_FRAMEGEN_LEAD");
-    const bool event_lead = lead_setting && std::string(lead_setting) == "events";
+    const std::optional<std::string> lead_setting = ReadResearchSwitch("VECTORXR_FRAMEGEN_LEAD");
+    const bool event_lead = lead_setting == "events";
     if (event_lead) {
         lead_policy_.hitch_events = true;
     }
@@ -763,21 +787,20 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // follows the history ring or not (FrameGenLeadPolicy::ring_ceiling,
     // whose default this outranks), for comparisons in flight.
     ring_ceiling_env_.reset();
-    if (const char* ceiling = std::getenv("VECTORXR_FRAMEGEN_LEAD_CEILING"); ceiling) {
-        const std::string setting = ceiling;
-        if (setting == "ring" || setting == "on") {
+    if (const std::optional<std::string> ceiling = ReadResearchSwitch("VECTORXR_FRAMEGEN_LEAD_CEILING")) {
+        if (*ceiling == "ring" || *ceiling == "on") {
             ring_ceiling_env_ = true;
-        } else if (setting == "off") {
+        } else if (*ceiling == "off") {
             ring_ceiling_env_ = false;
         }
     }
     // VECTORXR_FRAMEGEN_END_HOLD=off: frames go to a runtime that holds them
     // in xrEndFrame as soon as they are written (RuntimeEnd).
-    const char* end_hold = std::getenv("VECTORXR_FRAMEGEN_END_HOLD");
-    runtime_end_hold_ = !(end_hold && std::string(end_hold) == "off");
+    runtime_end_hold_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_END_HOLD") != "off";
     std::string gpu_gate_setting;
-    if (const char* ahead = std::getenv("VECTORXR_FRAMEGEN_GPU_AHEAD"); ahead && *ahead) {
-        gpu_gate_setting = ahead;
+    if (const std::optional<std::string> ahead = ReadResearchSwitch("VECTORXR_FRAMEGEN_GPU_AHEAD");
+        ahead && !ahead->empty()) {
+        gpu_gate_setting = *ahead;
         if (gpu_gate_setting == "off") {
             gpu_gate_enabled_ = false;
         } else if (gpu_gate_setting == "always") {
@@ -1103,7 +1126,7 @@ void FrameGenPresenter::Stop() {
     clock_steady_waits_ = 0;
     logged_clock_displacements_ = 0;
     clock_displacement_logged_ = false;
-    auto_multiplier_ = 1;
+    auto_.ResetSession();
     auto_memory_ceiling_ = kMaxMultiplier;
     memory_budget_.reset();
     // The OSD's PERFORMANCE row shows these as Frame Generation's video
@@ -1119,15 +1142,8 @@ void FrameGenPresenter::Stop() {
     held_slot_bytes_ = 0;
     logged_canvas_ring_ = 0;
     full_rate_ = false;
-    cadence_.clear();
-    last_app_end_.reset();
     real_end_.reset();
     real_interval_ns_ = 0.0;
-    multiplier_changed_at_ = {};
-    probe_not_before_ = {};
-    probe_backoff_ = auto_initial_backoff_;
-    probing_ = false;
-    late_at_ceiling_since_.reset();
     runtime_formats_.clear();
     frames_.clear();
     capture_targets_.clear();
@@ -1136,6 +1152,7 @@ void FrameGenPresenter::Stop() {
     last_real_ = {};
     extrapolated_ = {};
     consecutive_failures_ = consecutive_demotions_ = 0;
+    jit_output_failed_ = false;
     // A claimed quad frame ending after this is swallowed (EndFrame).
     quad_offered_ = quad_mode_ = quad_switch_pending_ = false;
     quad_claim_id_.reset();
@@ -1230,9 +1247,6 @@ void FrameGenPresenter::Stop() {
     last_offer_slot_.reset();
     dropped_unbegun_ = 0;
     gpu_ms_ = -1.0;
-    inline_hold_until_.reset();
-    auto_halving_hold_until_.reset();
-    auto_halving_hold_ = dynamic_policy_.hold;
     last_cycle_started_late_ = false;
     app_frames_.clear();
     submissions_.clear();
@@ -1309,6 +1323,12 @@ void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
                       ").");
     }
     edge_fill_degrees_ = edge_fill_degrees;
+    if (started_ && logger_ && settings.auto_lowest_multiplier != settings_.auto_lowest_multiplier) {
+        logger_->Info(std::string("Frame Generation automatic multiplier's lowest rate ") +
+                      (settings.auto_lowest_multiplier >= 2 ? "2x: frames are generated even where the game holds the "
+                                                              "refresh rate."
+                                                            : "off: nothing is generated while the game keeps up."));
+    }
     // Just in time, the presenter thread keeps the mode it started with
     // (StayThreadedLocked): another one starts it again, after a fresh run of
     // steady frames, as turning Frame Generation off and on does. Frames
@@ -1337,8 +1357,7 @@ void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
         // judge it afresh. Only Dynamic stands by: time at a fixed multiplier
         // is not standing by, and standing by up to the switch stays counted.
         const auto now = Clock::now();
-        multiplier_changed_at_ = now;
-        cadence_.clear();
+        auto_.OnChange(now);
         dynamic_below_since_.reset();
         // The ring's ceilings are keyed by multiplier, and their floors
         // follow the mode (a refresh per real frame for Dynamic): one learned
@@ -1404,6 +1423,7 @@ void FrameGenPresenter::SetConfigured(bool enabled) {
     healthy_streak_ = 0;
     if (enabled) {
         DynamicReenableLocked(Clock::now());
+        AutoReenableLocked();
     }
     if (started_ && state_ != FrameGenState::kUnavailable && state_ != FrameGenState::kPaused) {
         SetStateLocked(enabled && user_enabled_ ? FrameGenState::kWaiting : FrameGenState::kOff, "");
@@ -1413,11 +1433,12 @@ void FrameGenPresenter::SetConfigured(bool enabled) {
 void FrameGenPresenter::SetAutoPolicy(std::chrono::milliseconds settle, std::chrono::milliseconds steady,
                                       std::chrono::milliseconds probe_confirm, std::chrono::milliseconds probe_backoff) {
     std::scoped_lock lock(mutex_);
-    auto_settle_ = settle;
-    auto_steady_ = steady;
-    auto_probe_confirm_ = probe_confirm;
-    auto_initial_backoff_ = probe_backoff;
-    probe_backoff_ = probe_backoff;
+    auto_.SetPolicy({settle, steady, probe_confirm, probe_backoff});
+}
+
+void FrameGenPresenter::SetAutoRules(const FrameGenAutoRules& rules) {
+    std::scoped_lock lock(mutex_);
+    auto_.SetRules(rules);
 }
 
 void FrameGenPresenter::SetLeadPolicy(const FrameGenLeadPolicy& policy) {
@@ -1677,7 +1698,7 @@ void FrameGenPresenter::SetDynamicPolicy(const FrameGenDynamicPolicy& policy) {
     std::scoped_lock lock(mutex_);
     dynamic_policy_ = policy;
     dynamic_hold_ = policy.hold;
-    auto_halving_hold_ = policy.hold;
+    auto_.SetDynamicPolicy(policy);
     dynamic_probe_after_ = policy.probe_after;
 }
 
@@ -1689,6 +1710,16 @@ void FrameGenPresenter::SetSummaryInterval(std::chrono::milliseconds interval) {
 void FrameGenPresenter::SetHalvingWindow(std::chrono::milliseconds window) {
     std::scoped_lock lock(mutex_);
     halving_window_ = window;
+}
+
+void FrameGenPresenter::SetHalvingPush(std::chrono::milliseconds push) {
+    std::scoped_lock lock(mutex_);
+    halving_push_ = push;
+}
+
+void FrameGenPresenter::SetRuntimeName(std::string name) {
+    std::scoped_lock lock(mutex_);
+    runtime_name_ = std::move(name);
 }
 
 void FrameGenPresenter::SetQuadDecline(std::chrono::milliseconds first, std::chrono::milliseconds longest) {
@@ -1786,7 +1817,7 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     // Never perturb a multiplier probe, including a live user selection.
     // Its measurements must all use one motion source. Afterwards the next
     // real frame applies the setting and starts a fresh evidence window.
-    if (probing_ || dynamic_probing_) {
+    if (auto_.Probing() || dynamic_probing_) {
         interpolate_flow_window_.reset();
         interpolate_flow_bad_windows_ = 0;
         return interpolate_flow_selected_ ? interpolate_flow_hardware_ : hardware_selected;
@@ -1849,12 +1880,20 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     const auto generated = delta(&Totals::generated_distinct);
     const auto stale = delta(&Totals::stale_motion);
     const auto motion_outputs = delta(&Totals::motion_outputs);
-    // Both parts of the summary's unready=a/b matter: a real frame not
-    // captured yet, and a moved frame shown as a copy without ready motion.
-    const auto unready = delta(&Totals::unready) + delta(&Totals::unmeasured);
+    // The summary's unready=a/b: a real frame not captured yet, and a moved
+    // frame shown as a copy without ready motion. Only the second is the
+    // flow's: the first is the game's frame still on the GPU, as often on
+    // shader flow as on hardware at the same frame rate, and rising below
+    // about 44 fps with either (DCS, 2026-11-20). Judged on both (legacy), a
+    // GPU-bound game left hardware flow over and over for shader flow's
+    // specks. Hardware analyses late likewise: only those of frames captured
+    // in time (hardware_late_own).
+    const bool legacy = interpolate_flow_legacy_;
+    const auto unready = legacy ? delta(&Totals::unready) + delta(&Totals::unmeasured) : delta(&Totals::unmeasured);
     const auto timed = delta(&Totals::hardware_timed);
-    const auto late = delta(&Totals::hardware_late);
-    const double lag_ms = static_cast<double>(delta(&Totals::hardware_lag_ns)) / 1e6;
+    const auto late = legacy ? delta(&Totals::hardware_late) : delta(&Totals::hardware_late_own);
+    const double lag_ms =
+        static_cast<double>(legacy ? delta(&Totals::hardware_lag_ns) : delta(&Totals::hardware_lag_own_ns)) / 1e6;
     const bool stale_bad = motion_outputs >= policy.min_generated &&
                            static_cast<double>(stale) > policy.stale_share * motion_outputs;
     const bool unready_bad = seconds > 0.0 && static_cast<double>(unready) * 30.0 > policy.unready_per_30s * seconds;
@@ -1866,7 +1905,8 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
                                            Number(100.0 * stale / std::max<std::uint64_t>(1, motion_outputs), 1) +
                                            "% of motion outputs (" + std::to_string(stale) + "/" +
                                            std::to_string(motion_outputs) + ")"
-                            : unready_bad ? "unready " + Number(30.0 * unready / seconds, 1) + " per 30 s"
+                            : unready_bad ? (legacy ? "unready " : "motion not measured in time ") +
+                                                Number(30.0 * unready / seconds, 1) + " per 30 s"
                             : "hardware late " + Number(100.0 * late / std::max<std::uint64_t>(1, timed), 1) +
                                   "% (" + Number(late ? lag_ms / late : 0.0, 1) + " ms past first in-between deadline)";
     if (!evidence) {
@@ -1933,19 +1973,20 @@ bool FrameGenPresenter::Toggle() {
         // back only once it has run that long again (MaybeRetryLocked).
         user_enabled_ = true;
         consecutive_failures_ = consecutive_demotions_ = 0;
+        jit_output_failed_ = false;
         paused_at_.reset();
         last_pause_at_ = Clock::now();
         DynamicReenableLocked(Clock::now());
+        AutoReenableLocked();
         SetStateLocked(configured_enabled_ ? FrameGenState::kWaiting : FrameGenState::kOff, "");
     } else {
         user_enabled_ = !user_enabled_;
         if (user_enabled_) {
-            // Turned back on: Auto gets a fresh look, not the rest of a
-            // full-rate hold from before, and Dynamic judges the game's rate
-            // again before engaging.
-            inline_hold_until_.reset();
-            auto_halving_hold_until_.reset();
+            // Turned back on: Auto gets a fresh look, not the multiplier,
+            // back-off or full-rate hold from before, and Dynamic judges the
+            // game's rate again before engaging.
             DynamicReenableLocked(Clock::now());
+            AutoReenableLocked();
         }
         if (state_ != FrameGenState::kUnavailable) {
             SetStateLocked(user_enabled_ && configured_enabled_ ? FrameGenState::kWaiting : FrameGenState::kOff, "");
@@ -2145,6 +2186,7 @@ void FrameGenPresenter::TrackSwapchain(XrSwapchain swapchain, std::int64_t forma
     // A game's vectors settle after it made a swapchain (G8).
     swapchain_created_at_ = Clock::now();
     swapchain_created_frame_ = totals_.app_frames;
+    auto_.OnSwapchainChange(*swapchain_created_at_);
 }
 
 bool FrameGenPresenter::ForgetSwapchain(XrSwapchain swapchain) {
@@ -2157,7 +2199,9 @@ bool FrameGenPresenter::ForgetSwapchain(XrSwapchain swapchain) {
     const bool submit_held = LockForTeardown(submit, "a swapchain being destroyed");
     {
         std::scoped_lock lock(mutex_);
-        swapchains_.erase(swapchain);
+        if (swapchains_.erase(swapchain)) {
+            auto_.OnSwapchainChange(Clock::now());
+        }
         capture_targets_.erase(std::remove_if(capture_targets_.begin(), capture_targets_.end(),
                                               [&](const CaptureTarget& target) { return target.swapchain == swapchain; }),
                                capture_targets_.end());
@@ -3416,9 +3460,9 @@ std::uint32_t FrameGenPresenter::EffectiveMultiplierLocked() const {
         return 4;
     case FrameGenMultiplier::kDynamic:
         // Standing by is full rate: frames pass straight through.
-        return DynamicLocked() ? (dynamic_standby_ ? 1 : DynamicSlotsLocked()) : auto_multiplier_;
+        return DynamicLocked() ? (dynamic_standby_ ? 1 : DynamicSlotsLocked()) : auto_.Multiplier();
     default:
-        return auto_multiplier_;
+        return auto_.Multiplier();
     }
 }
 
@@ -3460,6 +3504,28 @@ std::string FrameGenPresenter::ClockSummaryLocked(const Totals& start) const {
     }
     return ", runtimeClock=" + std::to_string(displaced) + "/" + std::to_string(unsteady) +
            (clock_displaced_ ? " (displaced)" : "");
+}
+
+std::string FrameGenPresenter::AutoSummaryLocked(const Totals& start) const {
+    // noProjection: the game's frames without a projection layer in the
+    // window (any frame rate mode). autoLeftOut (Auto): of the game's frames,
+    // those left out of Auto's cadence because they had no projection layer /
+    // were the first after a pause / were late around a swapchain being made
+    // or destroyed.
+    std::string text = ", noProjection=" + std::to_string(totals_.non_renderable - start.non_renderable);
+    if (settings_.multiplier == FrameGenMultiplier::kAuto) {
+        // autoOwnMs (while presenting from its own thread): the game's own
+        // time per frame as Auto takes it (AutoLoadLocked; its GPU measure
+        // is autoCapturePendingMs).
+        const AutoLoad load = AutoLoadLocked();
+        if (load.busy) {
+            text += ", autoOwnMs=" + Number(load.own_ms, 1);
+        }
+        text += ", autoLeftOut=" + std::to_string(totals_.auto_left_no_projection - start.auto_left_no_projection) + "/" +
+                std::to_string(totals_.auto_left_pause - start.auto_left_pause) + "/" +
+                std::to_string(totals_.auto_left_swapchain - start.auto_left_swapchain);
+    }
+    return text;
 }
 
 std::string FrameGenPresenter::DynamicSummaryLocked() const {
@@ -3509,7 +3575,7 @@ std::uint32_t FrameGenPresenter::DynamicSetCapLocked() const {
 }
 
 void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optional<PendingFrame>& frame,
-                                         bool started_late) {
+                                         bool started_late, bool renderable) {
     const bool dynamic = DynamicLocked();
     // Dynamic where the presenter thread cannot extrapolate is Auto.
     const bool automatic = settings_.multiplier == FrameGenMultiplier::kAuto ||
@@ -3519,8 +3585,7 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     // frames pass straight through then, and judged against one refresh each
     // they would step the multiplier up for nothing.
     if (!(automatic || dynamic) || period <= 0 || !RunnableLocked() || clock_displaced_) {
-        last_app_end_ = now;
-        cadence_.clear();
+        auto_.OnFrameUnjudged(now, true);
         dynamic_below_since_.reset(); // standing by, the game's rate is measured afresh
         if (clock_displaced_ && dynamic && dynamic_standby_) {
             dynamic_reason_ = RuntimeClockTextLocked();
@@ -3580,230 +3645,60 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
         // The game's rate is judged against the refresh rate, not half of it
         // where the runtime halves the frame rate and reports that period.
         UpdateDynamicLocked(now, refresh_period_ > 0 ? refresh_period_ : period);
-        last_app_end_ = now;
-        cadence_.clear();
+        auto_.OnFrameUnjudged(now, false);
         return;
     }
-    if (memory_pressure) {
-        if (sampled_memory) {
-            auto_memory_ceiling_ = std::min(auto_memory_ceiling_, auto_multiplier_ > 2 ? auto_multiplier_ - 1 : 2u);
+    // Near the budget Auto stays at most a step below where it is (2x at the
+    // least) for the rest of the session: it steps down to that at once.
+    if (memory_pressure && sampled_memory) {
+        const std::uint32_t multiplier = auto_.Multiplier();
+        auto_memory_ceiling_ = std::min(auto_memory_ceiling_, multiplier > 2 ? multiplier - 1 : 2u);
+    }
+    // Everything else Auto decides from this frame and what it was handed
+    // before (FrameGenAutoController), at the time the frame ended.
+    FrameGenAutoController::Frame input;
+    input.now = now;
+    input.engaged = frame && frame->engaged;
+    input.multiplier = frame ? frame->multiplier : 1;
+    input.period_echoed = frame && frame->period_echoed;
+    input.started_late = started_late;
+    input.renderable = renderable;
+    input.period = period;
+    input.refresh_period = refresh_period_;
+    input.game_grid = GameGridLocked();
+    input.pause_limit = PauseLimitLocked();
+    input.threaded = compositor_running_;
+    input.memory_pressure = memory_pressure;
+    input.memory_ceiling = auto_memory_ceiling_;
+    input.runtime_halving = runtime_halving_;
+    input.halving_confirmed_at = halving_confirmed_at_;
+    input.lowest_setting = settings_.multiplier == FrameGenMultiplier::kAuto && settings_.auto_lowest_multiplier >= 2
+                               ? static_cast<std::uint32_t>(settings_.auto_lowest_multiplier)
+                               : 0u;
+    input.app_frames = &app_frames_;
+    input.own_ms = std::span<const double>(auto_busy_.data(), std::min(auto_busy_count_, auto_busy_.size()));
+    input.pending_ms = std::span<const double>(auto_capture_pending_ms_.data(),
+                                               std::min(auto_capture_pending_count_, auto_capture_pending_ms_.size()));
+    const FrameGenAutoController::Decision decision = auto_.OnFrame(input);
+    totals_.auto_left_no_projection += decision.left_no_projection ? 1 : 0;
+    totals_.auto_left_pause += decision.left_pause ? 1 : 0;
+    totals_.auto_left_swapchain += decision.left_swapchain ? 1 : 0;
+    if (logger_) {
+        for (const std::string& line : decision.log) {
+            logger_->Info(line);
         }
-        if (auto_multiplier_ > auto_memory_ceiling_) {
-            const std::uint32_t before = auto_multiplier_;
-            auto_multiplier_ = auto_memory_ceiling_;
-            probing_ = false;
-            multiplier_changed_at_ = now;
-            last_app_end_ = now;
-            cadence_.clear();
-            if (logger_) {
-                logger_->Info("Frame Generation automatic multiplier " + MultiplierText(before) + " -> " +
-                              MultiplierText(auto_multiplier_) +
-                              ": process video memory is near its budget; it stays at most this until video memory "
-                              "frees up.");
-                LogMemoryBudgetLocked();
-            }
-            return;
-        }
-    }
-    // The runtime holds the frames presented to half its refresh rate (or
-    // less), shown by the presenter thread's waits at this multiplier, and
-    // reports the refresh period: every engaged frame then takes twice its
-    // refreshes and reads as late, and stepping up only slows the game more
-    // (Pimax Play's smoothing held a game it let run at 36 fps to 9 at 4x,
-    // the output still 36). Engaged gains nothing while that lasts: back to
-    // full rate, frames pass straight through as Dynamic stands down, and
-    // stay so while the runtime halves. One reporting the period it holds
-    // frames to times the game's frames by it (GameGridLocked): they read as
-    // late only where the game misses that rate, and the generated frames
-    // between still fill every refresh the runtime takes.
-    if (runtime_halving_ && halving_confirmed_at_ && *halving_confirmed_at_ > multiplier_changed_at_ &&
-        auto_multiplier_ > 1 && GameGridLocked() < refresh_period_ + refresh_period_ / 2) {
-        const std::uint32_t before = auto_multiplier_;
-        const std::chrono::milliseconds hold = auto_halving_hold_;
-        auto_multiplier_ = 1;
-        probing_ = false;
-        auto_halving_hold_until_ = now + hold;
-        auto_halving_hold_ = std::min(auto_halving_hold_ * 2, dynamic_policy_.hold_max);
-        multiplier_changed_at_ = now;
-        last_app_end_ = now;
-        cadence_.clear();
-        if (logger_) {
-            logger_->Info("Frame Generation automatic multiplier " + MultiplierText(before) + " -> full rate: " +
-                          kHalvingStandDown + "; frames pass straight through, retrying in " +
-                          Number(std::chrono::duration<double>(hold).count(), 0) + " s.");
-        }
-        return;
-    }
-    // Frames right after a change (a new multiplier, engaging, new output
-    // images) carry its one-off cost and say nothing about the app. Probes
-    // start from an already steady game: after a shorter transition, eight
-    // actual frames still have to establish persistent lateness before the
-    // old multiplier is restored. Capture latency alone cannot tell whether
-    // the game has the throughput for the lower multiplier.
-    // Only the probe's own switch: a change since (new settings, the
-    // runtime's clock recovering, new output images) settles in full.
-    const bool probe_switch = probing_ && multiplier_changed_at_ == probe_started_at_;
-    const auto settle = probe_switch ? std::min(auto_settle_, kAutoProbeSettle) : auto_settle_;
-    if (last_app_end_ && now - multiplier_changed_at_ >= settle) {
-        // An engaged frame should take N refreshes; a passed-through one, one.
-        const double multiplier = frame && frame->engaged ? static_cast<double>(frame->multiplier) : 1.0;
-        const auto expected = std::chrono::nanoseconds(static_cast<std::int64_t>(period * multiplier * kAutoLateFactor));
-        const bool late = now - *last_app_end_ > expected;
-        cadence_.push_back({now, late, late && started_late});
-    }
-    last_app_end_ = now;
-    while (!cadence_.empty() && (now - cadence_.front().time > std::chrono::seconds(6) || cadence_.size() > 4096)) {
-        cadence_.pop_front();
-    }
-    if (now - multiplier_changed_at_ < settle) {
-        return;
-    }
-    std::size_t recent = 0, recent_late = 0, recent_started_late = 0, steady = 0, steady_late = 0;
-    for (const Cadence& entry : cadence_) {
-        if (now - entry.time <= std::chrono::seconds(1)) {
-            ++recent;
-            recent_late += entry.late ? 1 : 0;
-            recent_started_late += entry.started_late ? 1 : 0;
-        }
-        if (now - entry.time <= auto_steady_) {
-            ++steady;
-            steady_late += entry.late ? 1 : 0;
-        }
-    }
-    // ...and the probe is judged once it has a quarter of the configured
-    // settle's frames past that (500 ms by default) and kAutoProbeJudgedFrames
-    // of them, or the configured settle has passed (a slow game), never on
-    // the first eight: a few late frames in a row as the short settle ends
-    // (a transition not quite over) made half of those late and failed a
-    // probe the game then held.
-    const auto since_switch = now - multiplier_changed_at_;
-    const bool judged = !probe_switch || (since_switch >= settle + auto_settle_ / 4 &&
-                                          (cadence_.size() >= kAutoProbeJudgedFrames || since_switch >= auto_settle_));
-    const std::uint32_t before = auto_multiplier_;
-    // A halving hold ends early where the game's own waits clear the report.
-    // Only waits asked for well within a refresh, or released at the next
-    // one, can (NoteRuntimeHalvingLocked): a game taking longer than a
-    // refresh for every frame, the kind Auto engages for, gives none that
-    // do, and its hold runs out before the presenter thread's waits judge
-    // the runtime again.
-    const bool held = (inline_hold_until_ && now < *inline_hold_until_) ||
-                      (runtime_halving_ && auto_halving_hold_until_ && now < *auto_halving_hold_until_);
-    bool gave_up_inline = false;
-    bool late_at_ceiling = false;
-    std::chrono::duration<double> left_ceiling_after{}; // for the log: a probe down from there
-    // More than 30% of the last second's frames missed the cadence: step up.
-    if (judged && recent >= 8 && recent_late * 10 > recent * 3) {
-        auto_late_percent_ = recent_late * 100 / recent;
-        if (!compositor_running_ && auto_multiplier_ > 1 && recent_started_late * 2 >= recent_late) {
-            // Inline cycles that start late hold the game's frame thread for
-            // the generated slots, so a higher multiplier only slows it more.
-            auto_multiplier_ = 1;
-            probing_ = false;
-            inline_hold_until_ = now + kInlineHold;
-            gave_up_inline = true;
-        } else if (held && auto_multiplier_ == 1) {
-            // Stay at full rate until the hold ends.
-        } else if (probing_) {
-            // The lower multiplier could not keep up: go back and wait longer
-            // before probing again.
-            auto_multiplier_ = std::min(probe_from_, auto_memory_ceiling_);
-            probing_ = false;
-            probe_backoff_ = std::min(probe_backoff_ * 2, auto_initial_backoff_ * (1 << kAutoMaxBackoffDoublings));
-        } else if (!memory_pressure && auto_multiplier_ < auto_memory_ceiling_) {
-            ++auto_multiplier_;
-        } else if (auto_multiplier_ > 1) {
-            // Nothing higher to step to, and no probe down from a game that
-            // stays late. A game late here as long as a probe backs off,
-            // though its own time per frame is within reach of a step down,
-            // is held back by the multiplier, not by its own work: probe that
-            // step (velocity7 in Star Citizen on Virtual Desktop at 144 Hz,
-            // 2026-10-14: 22-24 fps at 4x for 16 s with about 16 ms of its own
-            // work a frame, where it had held 48 at 3x). A probe that cannot
-            // keep up goes back and doubles the wait, as any probe. Only where
-            // the game's own time is measured: inline, its waits say nothing
-            // of it.
-            late_at_ceiling = true;
-            if (!late_at_ceiling_since_ || *late_at_ceiling_since_ < multiplier_changed_at_) {
-                late_at_ceiling_since_ = now;
-            } else if (now - *late_at_ceiling_since_ >= probe_backoff_ && compositor_running_ &&
-                       auto_busy_count_ >= 8 && AutoProbeInReachLocked(auto_multiplier_ - 1, GameGridLocked())) {
-                left_ceiling_after = now - *late_at_ceiling_since_;
-                probe_from_ = auto_multiplier_;
-                --auto_multiplier_;
-                probing_ = true;
-            }
-        }
-        probe_not_before_ = now + probe_backoff_;
-    } else if (probing_ && judged && now - multiplier_changed_at_ >= auto_probe_confirm_) {
-        // Not before it was judged: a probe still too short of frames to
-        // fail is not confirmed.
-        probing_ = false;
-        probe_backoff_ = auto_initial_backoff_;
-        probe_not_before_ = now + probe_backoff_;
-    } else if (!probing_ && auto_multiplier_ > 1 && now >= probe_not_before_ && !cadence_.empty() &&
-               now - cadence_.front().time >= auto_steady_ && steady >= 8 && steady_late * 50 <= steady &&
-               AutoProbeInReachLocked(auto_multiplier_ - 1, GameGridLocked())) {
-        // Five steady seconds with at most 2% of frames late, and a game
-        // whose own time per frame is within reach of one step down: try it.
-        // Within reach on the grid the step's frames are timed by
-        // (GameGridLocked): where the runtime holds frames to twice its
-        // refresh period and reports that, a 2x frame has two such periods,
-        // and judged on the refresh period Auto would stay a step higher.
-        probe_from_ = auto_multiplier_;
-        --auto_multiplier_;
-        probing_ = true;
-    }
-    if (!late_at_ceiling) {
-        late_at_ceiling_since_.reset();
-    }
-    if (auto_multiplier_ != before) {
-        multiplier_changed_at_ = now;
-        if (probing_) {
-            probe_started_at_ = now;
-        }
-        cadence_.clear();
-        if (logger_ && gave_up_inline) {
-            logger_->Info("Frame Generation automatic multiplier " + MultiplierText(before) +
-                          " -> full rate: generated cycles kept starting late (" + std::to_string(auto_late_percent_) +
-                          "% of frames late), so the game's frame takes longer than the runtime allows before the "
-                          "first generated slot and Frame Generation would only slow it. Retrying in " +
-                          std::to_string(kInlineHold.count()) + " s. Extrapolate on Direct3D 12 presents from its "
-                          "own thread and avoids this.");
-        } else if (logger_) {
-            const bool up = auto_multiplier_ > before;
-            logger_->Info("Frame Generation automatic multiplier " +
-                          (before == 1 ? std::string("full rate") : MultiplierText(before)) + " -> " +
-                          (auto_multiplier_ == 1 ? std::string("full rate") : MultiplierText(auto_multiplier_)) +
-                          (up ? " (" + std::to_string(auto_late_percent_) + "% of frames late" +
-                                    (probe_backoff_ > auto_initial_backoff_
-                                         ? ", next probe in " + std::to_string(probe_backoff_.count() / 1000) + " s"
-                                         : std::string()) +
-                                    ")."
-                              : left_ceiling_after.count() > 0.0
-                                    ? " (probing a lower multiplier: " + std::to_string(auto_late_percent_) +
-                                          "% of frames late for " + Number(left_ceiling_after.count(), 1) +
-                                          " s with no higher one to step to, though the game's own time per frame "
-                                          "is within reach of this one)."
-                                    : " (probing a lower multiplier)."));
+        if (decision.log_memory_budget) {
+            LogMemoryBudgetLocked();
         }
     }
 }
 
-bool FrameGenPresenter::AutoProbeInReachLocked(std::uint32_t slots, XrDuration period) const {
-    // Inline, the game's frame thread is held for the generated slots, so its
-    // waits say nothing of its own time; until measured, probes go as before.
-    const std::size_t count = std::min(auto_busy_count_, auto_busy_.size());
-    if (!compositor_running_ || count < 8 || period <= 0) {
-        return true;
-    }
-    // A probe a game cannot keep up with costs seconds of late frames (each
-    // about 2 s at 37-87% late in DCS on Varjo, 2026-10-14: 17-22 ms a frame
-    // at 2x, against 11.1 ms refreshes). Within reach as Dynamic judges its
-    // probes: the game's own rate at least that share of the step's.
-    std::array<double, 32> sorted = auto_busy_;
-    std::nth_element(sorted.begin(), sorted.begin() + count / 2, sorted.begin() + count);
-    const double reach = dynamic_policy_.stay_above - kProbeReach;
-    return sorted[count / 2] * reach <= static_cast<double>(slots) * static_cast<double>(period) / 1e6;
+FrameGenPresenter::AutoLoad FrameGenPresenter::AutoLoadLocked(std::size_t samples) const {
+    return FrameGenAutoLoad::Of(
+        compositor_running_, std::span<const double>(auto_busy_.data(), std::min(auto_busy_count_, auto_busy_.size())),
+        std::span<const double>(auto_capture_pending_ms_.data(),
+                                std::min(auto_capture_pending_count_, auto_capture_pending_ms_.size())),
+        samples);
 }
 
 void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration period) {
@@ -3811,7 +3706,7 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
     const double refresh = 1e9 / static_cast<double>(period);
     if (dynamic_standby_) {
         // A gap (a pause, a loading stall) is not the game's rate; a hitch is.
-        if (last_app_end_ && now - *last_app_end_ > std::chrono::nanoseconds(PauseLimitLocked())) {
+        if (auto_.LastAppEnd() && now - *auto_.LastAppEnd() > std::chrono::nanoseconds(PauseLimitLocked())) {
             dynamic_below_since_.reset();
         }
         // Nothing engages from display times that do not advance with the
@@ -3824,17 +3719,17 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
         }
         // Right after a switch the game's frames carry its cost; after a
         // stand-down, nothing engages until the hold ends.
-        if (now - multiplier_changed_at_ < policy.settle || now < dynamic_hold_until_) {
+        if (now - auto_.ChangedAt() < policy.settle || now < dynamic_hold_until_) {
             dynamic_below_since_.reset();
             return;
         }
-        const double rate = RateSince(app_frames_, now, multiplier_changed_at_);
+        const double rate = RateSince(app_frames_, now, auto_.ChangedAt());
         if (dynamic_rate_check_fps_) {
             // (e)'s check: the game's rate standing by, against its rate
             // engaged. Clearly faster standing by, engaging slowed it: a
             // stand-down, held as any. Not, its scene slowed it: engaged
             // again at once, the guard judging from its rate now.
-            if (now - multiplier_changed_at_ < policy.settle + policy.engage_after) {
+            if (now - auto_.ChangedAt() < policy.settle + policy.engage_after) {
                 return;
             }
             const double engaged = *dynamic_rate_check_fps_;
@@ -3866,7 +3761,7 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
             return;
         }
         dynamic_below_since_.reset();
-        if (dynamic_probing_ && now - multiplier_changed_at_ >= policy.settle + policy.engage_after) {
+        if (dynamic_probing_ && now - auto_.ChangedAt() >= policy.settle + policy.engage_after) {
             // The probe held: the game keeps the rate alone.
             dynamic_probing_ = false;
             dynamic_probe_after_ = policy.probe_after;
@@ -3889,15 +3784,49 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
     // halving is still reported; re-engaged while it is, they decide within a
     // quarter of the window, so trying again costs little.
     if (runtime_halving_ && halving_confirmed_at_ && *halving_confirmed_at_ > dynamic_engaged_at_) {
+        // Pushing through (VECTORXR_FRAMEGEN_HALVING_PUSH): the runtime may
+        // have dropped to half rate while frames passed through slower than
+        // its refresh (Frame Generation turned off, DCS at 44 fps: Pimax
+        // Play's Smart Smoothing 74 s later, 2026-11-20). Standing down a
+        // second after each engagement, it never saw full-rate frames again
+        // and the retries met the same hold until the session ended. At
+        // session start, presenting from the first frames, it never dropped.
+        // The benefit guard waits meanwhile: halved, every window fails it.
+        if (halving_push_.count() > 0 && now - dynamic_engaged_at_ < halving_push_) {
+            if (!halving_push_logged_) {
+                halving_push_logged_ = true;
+                ++halving_pushes_;
+                if (logger_) {
+                    logger_->Info("Frame Generation (dynamic): the runtime holds frames to half rate; it keeps "
+                                  "presenting at full rate for up to " +
+                                  Number(std::chrono::duration<double>(halving_push_).count(), 0) +
+                                  " s of the engagement so the runtime can return to full rate.");
+                }
+            }
+            guard_.valid = false;
+            return;
+        }
         DynamicStandDownLocked(now, kHalvingStandDown, false);
         return;
+    }
+    if (halving_push_logged_) {
+        // The report cleared while pushing through: the runtime is back at
+        // full rate, and the guard judges the engagement from here.
+        halving_push_logged_ = false;
+        ++halving_push_recoveries_;
+        guard_.valid = false;
+        if (logger_) {
+            logger_->Info("Frame Generation (dynamic): the runtime returned to full rate " +
+                          Number(std::chrono::duration<double>(now - dynamic_engaged_at_).count(), 1) +
+                          " s into the engagement.");
+        }
     }
     // Engaged: the benefit guard. Windows with a pause, a frame without a
     // projection (loading), a refresh the runtime did not render (the
     // headset off), a presenter restart or a mode switch say nothing about
     // what generation adds and are left out, unless pauses are most of the
     // game's frames (a game too slow to generate for at all).
-    if (now - multiplier_changed_at_ < policy.settle) {
+    if (now - auto_.ChangedAt() < policy.settle) {
         guard_.valid = false;
         return;
     }
@@ -3922,7 +3851,7 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
     // a pause are late and captured seconds after their refresh (DCS,
     // 2026-10-22: "2444.7 ms after their refresh" armed it for the session).
     const bool paused_after =
-        last_app_end_ && now - *last_app_end_ > std::chrono::nanoseconds(PauseLimitLocked());
+        auto_.LastAppEnd() && now - *auto_.LastAppEnd() > std::chrono::nanoseconds(PauseLimitLocked());
     const bool clean = pauses == 0 && !paused_after && totals_.non_renderable == start.non_renderable &&
                        totals_.unrendered == start.unrendered && totals_.restarts == start.restarts;
     NoteGpuEvidenceLocked(nullptr, clean, {app_frames, totals_.late_gpu - start.late_gpu, std::move(capture_done)});
@@ -4022,8 +3951,7 @@ void FrameGenPresenter::DynamicEngageLocked(Clock::time_point now, double rate, 
     dynamic_below_since_.reset();
     passthrough_fps_ = rate;
     dynamic_engaged_at_ = now;
-    multiplier_changed_at_ = now;
-    cadence_.clear();
+    auto_.OnChange(now);
     if (standby_since_) {
         standby_seconds_ += std::chrono::duration<double>(now - *standby_since_).count();
         standby_since_.reset();
@@ -4031,6 +3959,7 @@ void FrameGenPresenter::DynamicEngageLocked(Clock::time_point now, double rate, 
     guard_.valid = false;
     guard_failing_ = {};
     dynamic_rate_check_fps_.reset();
+    halving_push_logged_ = false;
     ++dynamic_engagements_;
     if (probe_failed) {
         dynamic_probing_ = false;
@@ -4053,8 +3982,7 @@ void FrameGenPresenter::DynamicStandDownLocked(Clock::time_point now, const std:
     const FrameGenDynamicPolicy& policy = dynamic_policy_;
     dynamic_standby_ = true;
     dynamic_below_since_.reset();
-    multiplier_changed_at_ = now;
-    cadence_.clear();
+    auto_.OnChange(now);
     standby_since_ = now;
     guard_.valid = false;
     guard_failing_ = {};
@@ -4107,10 +4035,17 @@ void FrameGenPresenter::DynamicReenableLocked(Clock::time_point now) {
     dynamic_below_since_.reset();
     dynamic_probing_ = false;
     dynamic_rate_check_fps_.reset();
-    multiplier_changed_at_ = now;
-    cadence_.clear();
+    auto_.OnChange(now);
     guard_.valid = false;
     guard_failing_ = {};
+}
+
+void FrameGenPresenter::AutoReenableLocked() {
+    // Turned off and on: Auto starts fresh (FrameGenAutoController::
+    // Reenable). DynamicReenableLocked, called beside this, clears the
+    // cadence and lets the change settle. The video memory ceiling and its
+    // recoveries stay. An automatic retry after a pause does not come here.
+    auto_.Reenable();
 }
 
 void FrameGenPresenter::MaybeRetryLocked() {
@@ -4136,6 +4071,7 @@ void FrameGenPresenter::MaybeRetryLocked() {
     paused_at_.reset();
     last_pause_at_ = now; // the quiet stretch starts when it runs again
     consecutive_failures_ = consecutive_demotions_ = 0;
+    jit_output_failed_ = false;
     healthy_streak_ = 0;
     DynamicReenableLocked(Clock::now());
     if (logger_) {
@@ -4161,12 +4097,34 @@ void FrameGenPresenter::SetStateLocked(FrameGenState state, const std::string& r
         // The game's rate right after a switch is the engaged one's, not its own.
         const auto now = Clock::now();
         const double refresh = refresh_period_ > 0 ? 1e9 / static_cast<double>(refresh_period_) : 0.0;
-        const double rate = now - multiplier_changed_at_ >= std::chrono::seconds(1) ? RatePerSecond(app_frames_, now) : 0.0;
+        const double rate = now - auto_.ChangedAt() >= std::chrono::seconds(1) ? RatePerSecond(app_frames_, now) : 0.0;
         logger_->Info("Frame Generation (dynamic) standing by: " +
                       (rate > 0.0 ? "the game runs at " + Number(rate, 1) + " fps" : std::string("frames pass straight through")) +
                       " (engages below " + Number(dynamic_policy_.engage_below * refresh, 1) + ").");
     } else if (state == FrameGenState::kActive && full_rate_) {
-        logger_->Info("Frame Generation standing by: the application holds full refresh.");
+        // Said only where it is so: Auto also stands by for a game below the
+        // refresh rate that it has not engaged for yet (or, without
+        // FrameGenAutoRules::engage_below, never does). The game's rate right
+        // after a switch is the engaged one's, not its own, and a few frames'
+        // is none: a probe that holds says the rate it held (UpdateAutoLocked).
+        const auto now = Clock::now();
+        const XrDuration period = refresh_period_ > 0 ? refresh_period_ : last_period_;
+        const double refresh = period > 0 ? 1e9 / static_cast<double>(period) : 0.0;
+        double rate = now - auto_.ChangedAt() >= std::chrono::seconds(1) ? RatePerSecond(app_frames_, now) : 0.0;
+        if (app_frames_.size() < 2 || app_frames_.back() - app_frames_.front() < std::chrono::milliseconds(500)) {
+            rate = 0.0;
+        }
+        if (rate <= 0.0 || refresh <= 0.0) {
+            logger_->Info("Frame Generation standing by: frames pass straight through.");
+        } else if (rate >= dynamic_policy_.stay_above * refresh) {
+            logger_->Info("Frame Generation standing by: the application holds full refresh.");
+        } else {
+            logger_->Info("Frame Generation standing by: the application runs at " + Number(rate, 1) + " fps of " +
+                          Number(refresh, 1) +
+                          (auto_.Rules().engage_below
+                               ? " (engages below " + Number(dynamic_policy_.engage_below * refresh, 1) + ")."
+                               : " (engages once its frames take over " + Number(kAutoLateFactor, 2) + " refreshes)."));
+        }
     } else if (state == FrameGenState::kActive && DynamicLocked()) {
         logger_->Info(std::string("Frame Generation engaged: ") + ToString(settings_.synthesis_mode) +
                       " dynamic, the application runs at its own rate and generated frames fill the refreshes "
@@ -4641,8 +4599,9 @@ void FrameGenPresenter::LogMemoryBudgetLocked() {
     }
 }
 
-void FrameGenPresenter::NoteFailureLocked(const std::string& error) {
+void FrameGenPresenter::NoteFailureLocked(const std::string& error, bool jit_output) {
     ++failures_;
+    if (jit_output) jit_output_failed_ = true;
     if (++consecutive_failures_ >= kFailuresBeforePause) {
         PauseLocked("generation failed: " + error);
     } else if (logger_) {
@@ -4775,6 +4734,13 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
         return result;
     }
     std::scoped_lock lock(mutex_);
+    if (!started_) {
+        // Stopped during the runtime's wait (the session ended on another
+        // thread): the game gets the runtime's frame state as it is. Nothing
+        // of this frame is kept, and the state stays off: what Stop cleared
+        // would otherwise reach the next session.
+        return result;
+    }
     const auto returned = Clock::now();
     NotePhaseLocked(called, returned, state->predictedDisplayTime, state->predictedDisplayPeriod);
     NoteRuntimeClockLocked(returned, state->predictedDisplayTime, state->predictedDisplayPeriod,
@@ -4796,7 +4762,7 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
     NoteRuntimePeriodLocked(frame.period, returned);
     if (!frame.engaged && frame.should_render) {
         // Passed straight through: the game's own wait.
-        NoteRuntimeHalvingLocked(called, returned, frame.slot_time, frame.period, false);
+        frame.period_echoed = NoteRuntimeHalvingLocked(called, returned, frame.slot_time, frame.period, false);
     }
     if (frame.engaged) {
         state->predictedDisplayPeriod = frame.period * static_cast<XrDuration>(multiplier);
@@ -5063,6 +5029,7 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
                 // Shown as it is when the presenter thread starts: only while
                 // nothing newer was released into its swapchains.
                 RecordColorReleasesLocked(passthrough_copy_);
+                RecordDepthReleasesLocked(passthrough_copy_);
                 if (compositor_running_) {
                     // The presenter thread is about to start: its first
                     // slots show this frame, not the one before.
@@ -5100,7 +5067,7 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
         if (!frame || !frame->engaged) {
             NoteSubmissionLocked(true);
         }
-        UpdateAutoLocked(now, frame, frame && frame->engaged && last_cycle_started_late_);
+        UpdateAutoLocked(now, frame, frame && frame->engaged && last_cycle_started_late_, renderable);
         if (state_ == FrameGenState::kActive && now - last_summary_ >= summary_interval_) {
             const double seconds =
                 last_summary_ == Clock::time_point{} ? 0.0 : std::chrono::duration<double>(now - last_summary_).count();
@@ -5132,8 +5099,8 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
                     std::to_string(totals_.captured - start.captured) + " (" + std::to_string(captured_) + ")" +
                     ", pauses=" + std::to_string(totals_.pauses - start.pauses) + "/" + Number(pause_longest_ms_, 0) +
                     ", autoRetries=" + std::to_string(automatic_retries_) + "/" + std::to_string(retry_attempts_) +
-                    ", gpuMs=" + Number(gpu_ms_, 2) + ClockSummaryLocked(start) + DynamicSummaryLocked() +
-                    QuadSummaryLocked(start) + ".");
+                    ", gpuMs=" + Number(gpu_ms_, 2) + AutoSummaryLocked(start) + ClockSummaryLocked(start) +
+                    DynamicSummaryLocked() + QuadSummaryLocked(start) + ".");
                 LogEngineSummaryLocked(seconds);
             }
             NewSummaryWindowLocked(now, standby);
@@ -5197,7 +5164,7 @@ void FrameGenPresenter::NoteRuntimePeriodLocked(XrDuration period, Clock::time_p
     }
 }
 
-void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock::time_point returned,
+bool FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock::time_point returned,
                                                  XrTime display_time, XrDuration period, bool presenter) {
     // Each source is measured from its own waits: a switch starts over.
     const std::optional<HalvingWait> previous = halving_last_;
@@ -5205,11 +5172,11 @@ void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
     if (!previous || previous->presenter != presenter) {
         halving_samples_.clear();
         halving_since_ = returned;
-        return;
+        return false;
     }
     const XrDuration refresh = refresh_period_;
     if (refresh <= 0 || display_time <= previous->display_time) {
-        return;
+        return false;
     }
     // Halved (or cut further): a multiple of the refresh period reported, or
     // a wait asked for well within a refresh of the last one's release that
@@ -5236,6 +5203,7 @@ void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
     const auto waited = returned - called;
     const bool blocked = waited >= std::chrono::nanoseconds(refresh / 2);
     bool halved = held >= 2;
+    bool echoed = false; // the period reported only echoes the caller's own interval
     if (halved && called - previous->returned >= std::chrono::nanoseconds(refresh * 3 / 4)) {
         const XrDuration past = step % refresh;
         const bool off_grid = std::min(past, refresh - past) > refresh / 20;
@@ -5243,8 +5211,9 @@ void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
             waited < std::max<std::chrono::nanoseconds>(std::chrono::milliseconds(1),
                                                         std::chrono::nanoseconds(refresh / 10))) {
             halved = false;
+            echoed = true;
         } else if (!reported || !blocked) {
-            return;
+            return false;
         }
     }
     if (presenter) {
@@ -5267,7 +5236,7 @@ void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
     }
     const std::size_t total = halving_samples_.size();
     if (returned - halving_since_ < window || static_cast<XrDuration>(total) * 8 * refresh < window.count()) {
-        return;
+        return echoed;
     }
     const auto count = static_cast<std::size_t>(std::count_if(
         halving_samples_.begin(), halving_samples_.end(), [](const HalvingSample& sample) { return sample.held >= 2; }));
@@ -5310,6 +5279,7 @@ void FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
         runtime_halving_ = false;
         halving_confirmed_at_.reset();
     }
+    return echoed;
 }
 
 void FrameGenPresenter::NotePhaseLocked(Clock::time_point called, Clock::time_point returned, XrTime display_time,
@@ -5426,8 +5396,7 @@ void FrameGenPresenter::NoteRuntimeClockLocked(Clock::time_point returned, XrTim
         // Engaging again is a change too: its first frames carry its cost
         // and say nothing about the game (velocity7 on Virtual Desktop,
         // 2026-10-14: Auto went 3x -> 4x in the second the clock recovered).
-        multiplier_changed_at_ = returned;
-        cadence_.clear();
+        auto_.OnChange(returned);
         if (dynamic_standby_) {
             dynamic_reason_ = "the runtime's display times advance with the time again";
         }
@@ -5507,7 +5476,7 @@ std::pair<Clock::time_point, bool> FrameGenPresenter::ScheduleSubmissionLocked(C
     bool late = false;
     if (phased) {
         const auto ideal = phase_wall_ + ns(display_time - phase_xr_);
-        late = now > ideal + ns(period / 2);
+        late = now > ideal + ns(spacing / 2);
         // Held to it only while display times stay on the phase's refresh
         // grid. One off it (more than refresh/20 from a whole number of
         // refreshes) is no refresh's: the runtime echoed a late caller's own
@@ -6147,9 +6116,19 @@ void FrameGenPresenter::NoteGpuTimingLocked(std::uint64_t submission, const Pend
                 // Attribute lateness to the optical-flow work itself. A
                 // shader pass after timely hardware is not hardware lag.
                 if (timing.hardware_end > due->generated_due + interpolate_flow_policy_.hardware_grace) {
-                    ++totals_.hardware_late;
-                    totals_.hardware_lag_ns += static_cast<std::uint64_t>(
+                    const auto lag = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(timing.hardware_end - due->generated_due).count());
+                    ++totals_.hardware_late;
+                    totals_.hardware_lag_ns += lag;
+                    // Its real frame captured in time, shader flow would have
+                    // made it: the lateness is the optical flow's. Captured
+                    // later (a GPU-bound game's frame), either flow is late.
+                    // A capture not timed is counted as the flow's.
+                    if (timing.capture_end == Clock::time_point{} ||
+                        timing.capture_end + interpolate_flow_policy_.capture_allowance <= due->generated_due) {
+                        ++totals_.hardware_late_own;
+                        totals_.hardware_lag_own_ns += lag;
+                    }
                 }
             }
         }
@@ -6520,9 +6499,7 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
     // Every output here was acquired and waited; release them all so the
     // next frame starts clean (or the caller does, once it may replace what
     // the runtime shows). Unwritten images are not submitted this frame.
-    if (release && count) {
-        ReleaseOutputs();
-    }
+    const XrResult released = release && count ? ReleaseOutputs(output_sets_.size()) : XR_SUCCESS;
 
     std::scoped_lock lock(mutex_);
     if (!ok) {
@@ -6557,11 +6534,20 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
         NoteFailureLocked(error);
         return false;
     }
+    if (XR_FAILED(released)) {
+        NoteFailureLocked(OutputReleaseError(released));
+        return false;
+    }
     gpu_ms_ = gpu_ms;
     if (working_bytes) working_bytes_ = working_bytes;
     depth_status_ = depth;
     world_delta_ = world_delta;
-    consecutive_failures_ = 0;
+    // At 2x the game may analyze another real frame every two refreshes
+    // while the compositor is still failing to deliver the same stereo pair.
+    if (!analyze || composition || !jit_output_failed_) {
+        consecutive_failures_ = 0;
+        jit_output_failed_ = false;
+    }
     // Stage 6: a session in Lead counts its frames (the controller holds the
     // vectors at Assist for so many), those the vectors led (the backend's
     // say), those held at Assist, and those led with the optical flow
@@ -7032,6 +7018,15 @@ void FrameGenPresenter::ShowOutput(XrCompositionLayerProjectionView& view, const
 
 bool FrameGenPresenter::EnsureOutputs(const std::vector<OutputSpec>& specs, std::size_t sets, std::string& error,
                                       bool keep_replaced) {
+    if (output_release_pending_) {
+        // Only refused images are still acquired and waited. Finish that
+        // batch before any new acquire, GPU write or swapchain replacement.
+        const XrResult result = ReleaseOutputs(output_sets_.size());
+        if (XR_FAILED(result)) {
+            error = OutputReleaseError(result);
+            return false;
+        }
+    }
     const std::uint32_t count = static_cast<std::uint32_t>(specs.size());
     if (!output_sets_.empty() && output_sets_.front().size() != count) {
         if (keep_replaced) {
@@ -7179,8 +7174,7 @@ bool FrameGenPresenter::EnsureOutputs(const std::vector<OutputSpec>& specs, std:
     if (created) {
         // The allocation stalled this frame: let Auto settle again.
         std::scoped_lock lock(mutex_);
-        multiplier_changed_at_ = Clock::now();
-        cadence_.clear();
+        auto_.OnChange(Clock::now());
     }
     if (created) {
         // Rough video memory estimate: per view, two full-resolution history
@@ -7281,9 +7275,10 @@ bool FrameGenPresenter::AcquireOutputs(std::size_t sets, std::string& error, boo
     return true;
 }
 
-void FrameGenPresenter::ReleaseOutputs() {
-    for (auto& set : output_sets_) {
-        for (Output& output : set) {
+XrResult FrameGenPresenter::ReleaseOutputs(std::size_t sets) {
+    XrResult result = XR_SUCCESS;
+    for (std::size_t i = 0; i < sets; ++i) {
+        for (Output& output : output_sets_[i]) {
             if (!output.acquired || !output.waited) {
                 continue;
             }
@@ -7291,12 +7286,18 @@ void FrameGenPresenter::ReleaseOutputs() {
             {
                 std::scoped_lock submit(submit_mutex_);
                 const PresenterCall call(*this, "xrReleaseSwapchainImage");
-                xr_.release(output.swapchain, &release);
+                const XrResult released = xr_.release(output.swapchain, &release);
+                if (XR_FAILED(released)) {
+                    result = released;
+                    continue;
+                }
             }
             output.acquired = false;
             output.waited = false;
         }
     }
+    output_release_pending_ = XR_FAILED(result);
+    return result;
 }
 
 void FrameGenPresenter::TrimOutputs(std::size_t keep) {
@@ -7358,7 +7359,7 @@ void FrameGenPresenter::DestroyRetiredOutputs() {
 
 void FrameGenPresenter::DestroyOutputs() {
     DestroyRetiredOutputs();
-    ReleaseOutputs();
+    ReleaseOutputs(output_sets_.size());
     for (auto& set : output_sets_) {
         for (Output& output : set) {
             if (output.swapchain && ForgetSwapchain(output.swapchain)) {
@@ -7369,6 +7370,7 @@ void FrameGenPresenter::DestroyOutputs() {
         }
     }
     output_sets_.clear();
+    output_release_pending_ = false;
     std::scoped_lock lock(mutex_);
     output_kinds_.clear();
     output_bytes_ = output_set_bytes_ = 0;
@@ -7400,7 +7402,8 @@ void FrameGenPresenter::RecordDepthReleasesLocked(FrameCopy& copy) const {
     for (FrameCopy::Layer& layer : copy.layers) {
         layer.depth_releases.assign(layer.depth.size(), 0);
         for (std::size_t view = 0; view < layer.depth.size(); ++view) {
-            if (const auto it = swapchains_.find(layer.depth[view].subImage.swapchain); it != swapchains_.end()) {
+            if (!layer.depth[view]) continue;
+            if (const auto it = swapchains_.find(layer.depth[view]->subImage.swapchain); it != swapchains_.end()) {
                 layer.depth_releases[view] = it->second.releases;
             }
         }
@@ -7411,10 +7414,11 @@ void FrameGenPresenter::DropStaleDepthLocked(FrameCopy& copy) const {
     // The runtime reads a swapchain's newest image: once the game has
     // released its next depth image, the copied chain describes that one.
     for (FrameCopy::Layer& layer : copy.layers) {
-        for (std::size_t view = 0; view < layer.has_depth.size() && view < layer.depth_releases.size(); ++view) {
-            const auto it = swapchains_.find(layer.depth[view].subImage.swapchain);
-            if (layer.has_depth[view] && it != swapchains_.end() && it->second.releases != layer.depth_releases[view]) {
-                layer.has_depth[view] = 0;
+        for (std::size_t view = 0; view < layer.depth.size() && view < layer.depth_releases.size(); ++view) {
+            if (!layer.depth[view]) continue;
+            const auto it = swapchains_.find(layer.depth[view]->subImage.swapchain);
+            if (it != swapchains_.end() && it->second.releases != layer.depth_releases[view]) {
+                layer.depth[view].reset();
             }
         }
     }
@@ -7477,6 +7481,7 @@ bool FrameGenPresenter::CopyFrame(const XrFrameEndInfo& info, FrameCopy& copy, s
     copy = {};
     if (!SupportedFrameChains(info, unsupported)) return false;
     copy.blend_mode = info.environmentBlendMode;
+    if (info.layers) copy.layers.reserve(info.layerCount);
     for (std::uint32_t i = 0; i < info.layerCount; ++i) {
         const XrCompositionLayerBaseHeader* header = info.layers ? info.layers[i] : nullptr;
         if (!header) {
@@ -7505,15 +7510,13 @@ bool FrameGenPresenter::CopyFrame(const XrFrameEndInfo& info, FrameCopy& copy, s
             if (source.viewCount && source.views) {
                 layer.views.assign(source.views, source.views + source.viewCount);
             }
-            layer.depth.assign(layer.views.size(), XrCompositionLayerDepthInfoKHR{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
-            layer.has_depth.assign(layer.views.size(), 0);
             for (std::size_t view = 0; view < layer.views.size(); ++view) {
                 const auto* next = static_cast<const XrBaseInStructure*>(layer.views[view].next);
                 layer.views[view].next = nullptr;
                 if (next && next->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+                    if (layer.depth.empty()) layer.depth.resize(layer.views.size());
                     layer.depth[view] = *reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(next);
-                    layer.depth[view].next = nullptr;
-                    layer.has_depth[view] = 1;
+                    layer.depth[view]->next = nullptr;
                 }
             }
             if (!copy.has_projection) {
@@ -7561,13 +7564,14 @@ XrFrameEndInfo FrameGenPresenter::BuildFrame(FrameCopy& copy, const std::vector<
         FrameCopy::Layer& layer = copy.layers[i];
         const void* header = nullptr;
         switch (layer.type) {
-        case XR_TYPE_COMPOSITION_LAYER_PROJECTION:
+        case XR_TYPE_COMPOSITION_LAYER_PROJECTION: {
             // A claimed quad frame's four views never reach the runtime: it
             // is shown only through the eye views composed from it.
             if (copy.has_projection && i == copy.projection_index && !generated &&
                 (copy.projection_stale || copy.quad)) {
                 continue;
             }
+            bool depth = true;
             if (generated && copy.has_projection && i == copy.projection_index) {
                 // The real frame's depth describes its own image and eye
                 // position. A generated frame moves content and is seen from
@@ -7578,26 +7582,23 @@ XrFrameEndInfo FrameGenPresenter::BuildFrame(FrameCopy& copy, const std::vector<
                 // copy of the real frame keeps it (while the game has not
                 // released a newer depth image: DropStaleDepthLocked).
                 // Nor on an image widened by edge fill (SameFov).
-                bool depth = generated_depth && layer.views.size() == generated->size();
+                depth = generated_depth && layer.views.size() == generated->size();
                 for (std::size_t view = 0; depth && view < layer.views.size(); ++view) {
                     depth = SameFov(layer.views[view], (*generated)[view]);
                 }
                 layer.views = *generated;
-                layer.depth.resize(layer.views.size(), XrCompositionLayerDepthInfoKHR{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
-                layer.has_depth.resize(layer.views.size(), 0);
-                if (!depth) {
-                    std::fill(layer.has_depth.begin(), layer.has_depth.end(), std::uint8_t{0});
-                }
                 layer.projection.space = generated_space;
                 layer.projection.layerFlags = generated_flags;
             }
             for (std::size_t view = 0; view < layer.views.size(); ++view) {
-                layer.views[view].next = layer.has_depth[view] ? &layer.depth[view] : nullptr;
+                layer.views[view].next = depth && view < layer.depth.size() && layer.depth[view]
+                                             ? &*layer.depth[view] : nullptr;
             }
             layer.projection.viewCount = static_cast<std::uint32_t>(layer.views.size());
             layer.projection.views = layer.views.data();
             header = &layer.projection;
             break;
+        }
         case XR_TYPE_COMPOSITION_LAYER_QUAD:
             header = &layer.quad;
             break;
@@ -7887,8 +7888,8 @@ void FrameGenPresenter::StripSwapchain(FrameCopy& copy, XrSwapchain swapchain) {
         switch (layer.type) {
         case XR_TYPE_COMPOSITION_LAYER_PROJECTION:
             for (std::size_t view = 0; view < layer.views.size(); ++view) {
-                if (layer.has_depth[view] && layer.depth[view].subImage.swapchain == swapchain) {
-                    layer.has_depth[view] = 0;
+                if (view < layer.depth.size() && layer.depth[view] && layer.depth[view]->subImage.swapchain == swapchain) {
+                    layer.depth[view].reset();
                 }
                 if (layer.views[view].subImage.swapchain == swapchain) {
                     // The primary projection stays for generated views,
@@ -8901,14 +8902,19 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         WakeSlots();
         lock.unlock();
         if (interpolate) {
-            ReleaseOutputs();
+            ReleaseOutputs(output_sets_.size());
         }
         return XR_SUCCESS;
     }
     const SlotOffer offer = *slot_offer_;
     lock.unlock();
     if (interpolate) {
-        ReleaseOutputs();
+        const XrResult released = ReleaseOutputs(output_sets_.size());
+        if (XR_FAILED(released) && between_ok) {
+            std::scoped_lock state_lock(mutex_);
+            between_ok = false;
+            NoteFailureLocked(OutputReleaseError(released));
+        }
     }
 
     // A late frame skips the frames interpolated for the slots it missed;
@@ -9105,7 +9111,7 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
     cadence.engaged = true;
     cadence.multiplier = frame.multiplier;
     cadence.period = period;
-    UpdateAutoLocked(entered, cadence);
+    UpdateAutoLocked(entered, cadence, false, renderable);
     SummaryLocked(entered);
     return result;
 }
@@ -9271,7 +9277,15 @@ void FrameGenPresenter::SummaryLocked(Clock::time_point now) {
             ", gpuStartMs=" + MedianAndMax(gpu_start_ms_) + ", gpuDoneMs=" + MedianAndMax(gpu_done_ms_) +
             ", captureDoneMs=" + MedianAndMax(capture_done_ms_) + ", analysisMs=" + MedianAndMax(analysis_ms_) +
             ", measureLagMs=" + MedianAndMax(measure_lag_ms_) +
-            ", ofaMs=" + MedianAndMax(ofa_ms_) + ", gpuWaits=" + std::to_string(delta(&Totals::gpu_waits)) + "/" +
+            ", ofaMs=" + MedianAndMax(ofa_ms_) +
+            // ofaLate (when any timed): hardware analyses late for their first
+            // in-between frame / of them, of frames captured in time (Auto's
+            // fallback counts these) / timed.
+            (delta(&Totals::hardware_timed) ? ", ofaLate=" + std::to_string(delta(&Totals::hardware_late)) + "/" +
+                                                  std::to_string(delta(&Totals::hardware_late_own)) + "/" +
+                                                  std::to_string(delta(&Totals::hardware_timed))
+                                            : std::string()) +
+            ", gpuWaits=" + std::to_string(delta(&Totals::gpu_waits)) + "/" +
             (gpu_wait_ms_.empty() ? std::string("-") : Number(*Median(gpu_wait_ms_), 1)) + "/" +
             std::to_string(delta(&Totals::gpu_wait_timeouts)) +
             (gpu_gate_enabled_ && gpu_gate_armed_ ? "" : gpu_gate_enabled_ ? " (not armed)" : " (off)") +
@@ -9300,7 +9314,8 @@ void FrameGenPresenter::SummaryLocked(Clock::time_point now) {
             std::to_string(delta(&Totals::halving_measured)) + (runtime_halving_ ? " (halving)" : "") +
             ", pauses=" + std::to_string(delta(&Totals::pauses)) + "/" + Number(pause_longest_ms_, 0) +
             ", autoRetries=" + std::to_string(automatic_retries_) + "/" + std::to_string(retry_attempts_) +
-            ClockSummaryLocked(start) + DynamicSummaryLocked() + QuadSummaryLocked(start) + ".");
+            AutoSummaryLocked(start) + ClockSummaryLocked(start) + DynamicSummaryLocked() + QuadSummaryLocked(start) +
+            ".");
         LogEngineSummaryLocked(seconds);
     }
     NewSummaryWindowLocked(now, standby);
@@ -9432,7 +9447,6 @@ bool FrameGenPresenter::AnalyzeJit(const XrCompositionLayerProjection& projectio
         jit.previous_analyzed = jit_frames_.back().analyzed;
         jit.previous_motion_not_before = jit_frames_.back().motion_not_before;
     }
-    RecordDepthReleasesLocked(copy);
     jit.copy = std::move(copy);
     jit.kinds = std::move(analysis.kinds);
     jit.velocity = std::move(analysis.velocity);
@@ -9497,10 +9511,12 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     // When it is needed: extrapolating, in its own refresh; interpolating,
     // from the refresh after the newest real frame's (its own, the first),
     // for the frames between. Measured, then written on the GPU, by when
-    // the runtime releases that refresh's wait.
-    const XrTime needed = !frame.interpolate || jit_frames_.empty()
-                              ? frame.target_time
-                              : std::min(frame.target_time, jit_frames_.back().time + period);
+    // the runtime releases that refresh's wait. Nothing is generated across
+    // a frame shown as it is, nor across a pause (not the game's pace): a
+    // frame after either is needed in its own refresh.
+    const bool follows = frame.interpolate && !jit_frames_.empty() && !jit_frames_.back().as_is &&
+                         frame.target_time - jit_frames_.back().time <= PauseLimitLocked();
+    const XrTime needed = follows ? std::min(frame.target_time, jit_frames_.back().time + period) : frame.target_time;
     // Interpolating with a refresh between it and the newest real frame,
     // that refresh shows it moved: its motion is needed then, not only its
     // capture.
@@ -9561,6 +9577,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     // Shown as it is (the fallback when nothing is written), only while its
     // images are still the newest in their swapchains.
     RecordColorReleasesLocked(copy);
+    RecordDepthReleasesLocked(copy);
     if (measure) {
         // Its four views never reach the runtime as they are.
         if (!claimed) {
@@ -9579,8 +9596,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
         kept.time = frame.target_time;
         kept.as_is = true;
         kept.scored = true; // scored below: nothing of it waits for the GPU
-        RecordDepthReleasesLocked(copy);
-        kept.copy = copy;
+        kept.copy = std::move(copy);
         trace_.Record("keep", kept.id, kept.time, 0, 0, 0, 1);
         jit_frames_.push_back(std::move(kept));
         while (jit_frames_.size() > JitRingLocked(quad_mode_)) {
@@ -9706,7 +9722,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     cadence.engaged = true;
     cadence.multiplier = frame.multiplier;
     cadence.period = period;
-    UpdateAutoLocked(entered, cadence);
+    UpdateAutoLocked(entered, cadence, false, renderable);
     SummaryLocked(entered);
     return XR_SUCCESS;
 }
@@ -9790,7 +9806,8 @@ bool FrameGenPresenter::JitCopyOnly(const JitFrame& frame, const JitChoice& choi
 
 bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice& choice,
                                       const std::optional<JitFrame>& fallback, const JitChoice& fallback_choice,
-                                      std::vector<XrCompositionLayerProjectionView>& views, JitWrite& write) {
+                                      XrDuration refresh_period, std::vector<XrCompositionLayerProjectionView>& views,
+                                      JitWrite& write) {
     write = {};
     bool unmeasured = false; // a moved frame written as its real frame's exact copy
     double lock_wait_ms = 0.0;
@@ -9977,12 +9994,17 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
             write.error = error;
             // Composing quad views, failures hand the views back to the
             // layer for a while instead (CompositorLoop).
-            if (!quad) NoteFailureLocked(error);
+            if (!quad) NoteFailureLocked(error, true);
             return false;
         }
     }
     std::vector<FrameGenImage> images;
+    // This write serves one refresh. A runtime holding its output images
+    // gets at most that much wait time across all eyes; the next refresh
+    // retries the acquired images and can show the last complete pair meanwhile.
+    const auto wait_deadline = Clock::now() + std::chrono::nanoseconds(std::min(refresh_period, kOutputWaitTimeout));
     for (Output& output : output_sets_.front()) {
+        const bool retry = output.acquired;
         if (!output.acquired) {
             XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             XrResult acquired;
@@ -9996,7 +10018,7 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
                 ++totals_.unwritten_failed;
                 write.failed = true;
                 write.error = "output image acquire failed (" + std::to_string(acquired) + ")";
-                if (!quad) NoteFailureLocked(write.error);
+                if (!quad) NoteFailureLocked(write.error, true);
                 return false;
             }
             output.acquired = true;
@@ -10004,7 +10026,12 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
         }
         if (!output.waited) {
             XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            wait.timeout = kOutputWaitTimeout;
+            // An image that missed an earlier refresh has already used its
+            // blocking wait. Poll it on later refreshes so repeats stay paced.
+            if (!retry) {
+                wait.timeout = std::max<XrDuration>(
+                    0, std::chrono::duration_cast<std::chrono::nanoseconds>(wait_deadline - Clock::now()).count());
+            }
             const XrResult waited = [&] {
                 const PresenterCall call(*this, "xrWaitSwapchainImage");
                 return xr_.wait(output.swapchain, &wait);
@@ -10088,15 +10115,27 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
         write.error = error.empty() ? std::string("the GPU could not write the frame") : error;
         return false;
     }
-    for (Output& output : output_sets_.front()) {
-        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        {
-            std::scoped_lock submit(submit_mutex_);
-            const PresenterCall call(*this, "xrReleaseSwapchainImage");
-            xr_.release(output.swapchain, &release);
+    const XrResult released = ReleaseOutputs(1);
+    if (XR_FAILED(released)) {
+        std::scoped_lock lock(mutex_);
+        // An end frame names swapchains, not image indices. Even the last
+        // frame's views would now show some of this write if they share an
+        // output. A complete pair on retired swapchains can still repeat.
+        const auto& outputs = output_sets_.front();
+        if (std::any_of(jit_views_.begin(), jit_views_.end(), [&](const auto& view) {
+                return std::any_of(outputs.begin(), outputs.end(), [&](const Output& output) {
+                    return output.swapchain == view.subImage.swapchain;
+                });
+            })) {
+            jit_views_.clear();
+            jit_exact_ = false;
         }
-        output.acquired = false;
-        output.waited = false;
+        ++totals_.unwritten_failed;
+        ++repeated_;
+        write.failed = true;
+        write.error = OutputReleaseError(released);
+        if (!quad) NoteFailureLocked(write.error, true);
+        return false;
     }
     // The real frame's views, showing the images just written, seen from
     // where the eye is at the frame's time (where depth is used). Composed,
@@ -10126,13 +10165,12 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
                                                              local[2] * local[2]));
         }
     }
-    // Output images replaced since the last frame written: nothing shows
-    // them once this frame is submitted.
-    if (quad && !retired_outputs_.empty()) {
-        DestroyRetiredOutputs();
-    }
+    // Output images replaced since the last frame written stay until this
+    // frame is submitted (CompositorLoop): the runtime's last frame still
+    // shows them.
     std::scoped_lock lock(mutex_);
     consecutive_failures_ = 0;
+    jit_output_failed_ = false;
     AddSample(synth_lock_ms_, lock_wait_ms);
     // How far a moved frame of a real frame generated with depth followed
     // the eyes (eyeShiftMm), as Generate counts the frames it writes.
@@ -10380,7 +10418,8 @@ void FrameGenPresenter::CompositorLoop() {
             lock.unlock();
             std::vector<XrCompositionLayerProjectionView> written_views;
             JitWrite write;
-            const bool written = source && SynthesizeJit(source, choice, fallback, fallback_choice, written_views, write);
+            const bool written = source &&
+                SynthesizeJit(source, choice, fallback, fallback_choice, period, written_views, write);
             if (probe && written && !write.exact) {
                 ProbeEyeLocate(session, *source, choice.mode == FrameGenSynthesisMode::kExtrapolate, written_views,
                                probe_time);
@@ -10475,7 +10514,7 @@ void FrameGenPresenter::CompositorLoop() {
             // composed, past frames written first, while one is current: its
             // own images and views, early (a written frame shown after it
             // steps back a frame, which beats a blank refresh).
-            const auto show_as_is = [&](FrameCopy copy, std::uint64_t id, XrTime made_for) {
+            const auto show_as_is = [&](const FrameCopy& copy, std::uint64_t id, XrTime made_for) {
                 AsIs current = CurrentAsIsLocked(copy, id, made_for);
                 if (!current.copy && runtime_blanks_open_frames_) {
                     current = CurrentAsIsLocked(copy, id, made_for, true);
@@ -10521,6 +10560,7 @@ void FrameGenPresenter::CompositorLoop() {
                 content = kept->copy;
                 jit_started_ = true;
                 jit_content_ = content;
+                jit_content_time_ = kept->time;
                 jit_views_ = std::move(written_views);
                 jit_exact_ = write.exact;
                 jit_shown_as_is_ = false;
@@ -10537,6 +10577,7 @@ void FrameGenPresenter::CompositorLoop() {
                 // layers shown around it.
                 path = 4;
                 content = jit_content_;
+                jit_content_time_ = source->time;
                 jit_views_ = std::move(written_views);
                 jit_exact_ = false;
                 jit_shown_as_is_ = false;
@@ -10641,6 +10682,20 @@ void FrameGenPresenter::CompositorLoop() {
                 PauseLocked("runtime rejected a frame from the presenter thread (" + std::to_string(result) + ")");
                 break;
             }
+            // Output images replaced since the last frame written: the frame
+            // the runtime just took shows the new ones (or the game's own
+            // images), and the views kept to repeat are no longer theirs, so
+            // nothing shows them any more. Not before it: until then the
+            // runtime's last frame still names them, and destroying them
+            // waits for the GPU's work on them, which would cost that frame
+            // its refresh. A frame not submitted leaves them for the next one
+            // written; one the runtime refused ends this thread, which
+            // destroys them as it exits.
+            if (written && submit && !retired_outputs_.empty()) {
+                lock.unlock();
+                DestroyRetiredOutputs();
+                lock.lock();
+            }
             continue;
         }
 
@@ -10711,7 +10766,7 @@ void FrameGenPresenter::CompositorLoop() {
         // once the run that wrote them has ended (they would stay through
         // standing by otherwise, at headset resolution).
         lock.unlock();
-        ReleaseOutputs();
+        ReleaseOutputs(output_sets_.size());
         DestroyRetiredOutputs();
         lock.lock();
     }
@@ -10767,17 +10822,21 @@ FrameGenStatus FrameGenPresenter::Status() const {
     const XrDuration grid = refresh_period_ > 0 ? GameGridLocked() : 0;
     if (status.automatic && grid > 0) {
         // UpdateAutoLocked's thresholds as frame rates: a step up once more
-        // than 30% of frames take kAutoLateFactor times their refreshes; a
+        // than 30% of frames take kAutoLateFactor times their refreshes (at
+        // full rate, below Dynamic's share of the refresh rate: that comes
+        // first); a
         // probe one step down after five steady seconds, from its own thread
         // only for a game whose own time per frame is within reach of it
-        // (AutoProbeInReachLocked), inline for any game holding its step.
+        // (FrameGenAutoController), inline for any game holding its step.
         // None while it would not step up: held at full rate (inline cycles
         // that kept starting late, or the runtime halving), or video memory
         // near its budget.
         const double grid_hz = 1e9 / static_cast<double>(grid);
-        const bool held = auto_multiplier_ == 1 && ((inline_hold_until_ && now < *inline_hold_until_) ||
-                                                     (runtime_halving_ && auto_halving_hold_until_ &&
-                                                      now < *auto_halving_hold_until_));
+        const std::uint32_t auto_multiplier = auto_.Multiplier();
+        const auto& inline_hold_until = auto_.InlineHoldUntil();
+        const auto& halving_hold_until = auto_.HalvingHoldUntil();
+        const bool held = auto_multiplier == 1 && ((inline_hold_until && now < *inline_hold_until) ||
+                                                    (runtime_halving_ && halving_hold_until && now < *halving_hold_until));
         const bool memory_pressure = !(compositor_running_ && jit_) && memory_budget_ &&
                                      memory_budget_->budget_bytes &&
                                      memory_budget_->usage_bytes >
@@ -10786,16 +10845,23 @@ FrameGenStatus FrameGenPresenter::Status() const {
         // as it reports it: under SteamVR's period echo, longer than the grid),
         // and not at all while the runtime's clock is displaced.
         const double judged_hz = last_period_ > 0 ? 1e9 / static_cast<double>(last_period_) : grid_hz;
-        if (auto_multiplier_ < std::min(auto_memory_ceiling_, kMaxMultiplier) && !held && !memory_pressure &&
+        if (auto_multiplier < std::min(auto_memory_ceiling_, kMaxMultiplier) && !held && !memory_pressure &&
             !clock_displaced_) {
-            status.auto_step_up_below_fps = judged_hz / (kAutoLateFactor * auto_multiplier_);
+            status.auto_step_up_below_fps =
+                auto_multiplier == 1 && auto_.Rules().engage_below
+                    ? dynamic_policy_.engage_below * judged_hz
+                    : judged_hz / (kAutoLateFactor * auto_multiplier);
         }
-        if (auto_multiplier_ > 1) {
+        if (auto_multiplier > 1 && !(settings_.multiplier == FrameGenMultiplier::kAuto &&
+                                     static_cast<int>(auto_multiplier) <= settings_.auto_lowest_multiplier)) {
             status.auto_step_down_above_fps =
-                compositor_running_ ? (dynamic_policy_.stay_above - kProbeReach) * grid_hz / (auto_multiplier_ - 1)
-                                    : grid_hz / auto_multiplier_;
+                compositor_running_ ? (dynamic_policy_.stay_above - kProbeReach) * grid_hz / (auto_multiplier - 1)
+                                    : grid_hz / auto_multiplier;
         }
     }
+    status.auto_left_no_projection = totals_.auto_left_no_projection;
+    status.auto_left_pause = totals_.auto_left_pause;
+    status.auto_left_swapchain = totals_.auto_left_swapchain;
     if (status.automatic && compositor_running_) {
         const std::size_t count = std::min(auto_busy_count_, auto_busy_.size());
         if (count >= 8) {
@@ -10818,6 +10884,14 @@ FrameGenStatus FrameGenPresenter::Status() const {
     status.dynamic_stand_downs = dynamic_stand_downs_;
     status.dynamic_probes = dynamic_probes_;
     status.runtime_halving = runtime_halving_;
+    status.runtime_name = runtime_name_;
+    if (status.standby && runtime_halving_ && dynamic_reason_ == kHalvingStandDown && now < dynamic_hold_until_) {
+        status.halving_retry_s = std::chrono::duration<double>(dynamic_hold_until_ - now).count();
+    } else if (status.full_rate && !status.standby && runtime_halving_ && auto_.HalvingHoldUntil() &&
+               now < *auto_.HalvingHoldUntil()) {
+        // Auto held at full rate for the same reason tries again when its hold runs out.
+        status.halving_retry_s = std::chrono::duration<double>(*auto_.HalvingHoldUntil() - now).count();
+    }
     status.runtime_clock_displaced = clock_displaced_;
     status.runtime_clock_displacements = totals_.clock_displacements;
     status.threaded = compositor_running_;
@@ -10891,6 +10965,17 @@ FrameGenStatus FrameGenPresenter::Status() const {
 
 }
 
+std::string FrameGenHalvingRemedy(std::string_view runtime) {
+    // The setting on each runtime that holds an application's frames to
+    // half rate when it misses frames (the log names them all).
+    const auto has = [&](std::string_view part) { return runtime.find(part) != std::string_view::npos; };
+    if (has("Pimax")) return "turn off Smart Smoothing in Pimax Play";
+    if (has("SteamVR")) return "turn off Motion Smoothing in SteamVR";
+    if (has("Virtual Desktop") || has("VirtualDesktop")) return "turn off SSW in Virtual Desktop";
+    if (has("Oculus") || has("Meta")) return "turn off ASW";
+    return {};
+}
+
 FrameGenOsdText DescribeFrameGen(const FrameGenStatus& status, bool started) {
     // The expanded OSD row says the state and how it runs; the line under it
     // what it does right now, or why not. The OSD separates parts as its other
@@ -10906,11 +10991,23 @@ FrameGenOsdText DescribeFrameGen(const FrameGenStatus& status, bool started) {
     FrameGenOsdText text;
     text.state = ToString(status.state);
     // The runtime holds the frames presented to half its refresh rate or
-    // less: the line under the row says so, and the app's line ends with it.
+    // less: the line under the row says so, and the app's line ends with it,
+    // naming the setting to turn off where the runtime is known. Standing by
+    // for it, the compact line says so too rather than the game's frame rate
+    // (which then reads as though nothing were wrong: the owner saw only that,
+    // 2026-11-20), and the row when Dynamic tries again.
     const auto halving = [&](FrameGenOsdText& said) {
         if (status.runtime_halving) {
-            said.detail = kHalvingDetail;
-            said.reason += kApp + std::string(kHalvingReason);
+            const std::string remedy = FrameGenHalvingRemedy(status.runtime_name);
+            said.detail = remedy.empty() ? std::string(kHalvingDetail) : "Runtime at half rate: " + remedy;
+            said.reason += kApp + (remedy.empty() ? std::string(kHalvingReason)
+                                                  : std::string(kHalvingStandDown) + ": " + remedy);
+            if (status.state == FrameGenState::kActive && (status.standby || status.full_rate)) {
+                said.compact = std::string("Standby") + kOsd + "runtime at half rate";
+                if (status.halving_retry_s > 0.0) {
+                    said.row += kOsd + std::string("retrying in ") + Number(std::ceil(status.halving_retry_s), 0) + " s";
+                }
+            }
         }
         return said;
     };
