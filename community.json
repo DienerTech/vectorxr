@@ -1,8 +1,20 @@
 {
   "discordInvite": "https://discord.gg/UyCt3M4n7N",
   "patreon": {
-    "enabled": false,
-    "url": null,
-    "message": null
+    "enabled": true,
+    "url": "https://www.patreon.com/DienerTech",
+    "message": {
+      "en": "Members get VectorXR Forward, the early-access edition with new features first, and help fund VectorXR's development.",
+      "de": "Mitglieder erhalten VectorXR Forward, die Early-Access-Edition mit neuen Funktionen zuerst, und finanzieren die Entwicklung von VectorXR mit.",
+      "es-ES": "Los miembros reciben VectorXR Forward, la edición de acceso anticipado con las novedades antes que nadie, y ayudan a financiar el desarrollo de VectorXR.",
+      "fr": "Les membres reçoivent VectorXR Forward, l’édition en accès anticipé qui reçoit les nouveautés en premier, et aident à financer le développement de VectorXR.",
+      "ja": "メンバーは、新機能をいち早く使える早期アクセス版 VectorXR Forward を入手でき、VectorXR の開発を支えることができます。",
+      "ko": "멤버는 새 기능을 가장 먼저 만나는 얼리 액세스 에디션 VectorXR Forward를 받고, VectorXR 개발을 후원할 수 있습니다.",
+      "pl": "Członkowie otrzymują VectorXR Forward, wydanie z wczesnym dostępem do nowych funkcji, i pomagają finansować rozwój VectorXR.",
+      "pt-BR": "Os membros recebem o VectorXR Forward, a edição de acesso antecipado com os novos recursos primeiro, e ajudam a financiar o desenvolvimento do VectorXR.",
+      "ru": "Участники получают VectorXR Forward — версию с ранним доступом к новым функциям — и помогают финансировать разработку VectorXR.",
+      "zh-CN": "会员可获得 VectorXR Forward，即率先提供新功能的抢先体验版，并支持 VectorXR 的开发。",
+      "zh-TW": "會員可取得 VectorXR Forward，即率先提供新功能的搶先體驗版，並支持 VectorXR 的開發。"
+    }
   }
 }
