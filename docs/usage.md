@@ -1135,12 +1135,13 @@ A modifier is a joystick or HOTAS button you hold to change what another button 
 
 1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**.
 2. Choose the device and capture the button, as for a device binding. Add as many modifiers as you need, on any device.
-3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you.
+3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you. A capture records exactly the modifiers held for it, and replaces those ticked before.
 4. Click **Save Changes**.
 
 How bindings act once modifiers are declared:
 
-- A binding acts only while every modifier it requires is held.
+- A binding acts only if every modifier it requires is held when its button is pressed.
+- The modifiers are read when the button is pressed, as in DCS, and the binding keeps acting until the button is released. Releasing **Shift** before **B** does not make **B** act, and pressing **Shift** while **B** is held does not make **Shift + B** act.
 - A binding does not act while a modifier it does not require is held. With **Shift** declared and only **B** bound, **Shift + B** does nothing.
 - A modifier has no action of its own. The app refuses a binding on a declared modifier.
 - The modifier and the button can be on two devices, for example the shift button on the throttle and **B** on the stick.

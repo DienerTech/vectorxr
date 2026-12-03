@@ -242,6 +242,35 @@ void TestMalformedModifiersAreRejected() {
 
 } // namespace
 
+void TestTheModifiersAreReadAtThePress() {
+    const depthxr::InputModifier shift = Modifier(kThrottle, "button-7");
+    const std::vector<depthxr::InputModifier> declared{shift};
+    const depthxr::InputBinding plain = Device(kStick, "button-2");
+    const depthxr::InputBinding shifted = Device(kStick, "button-2", {shift});
+    const std::string b = std::string(kStick) + "/button-2";
+    const std::string s = std::string(kThrottle) + "/button-7";
+    depthxr::ModifierLatch latch;
+    const auto poll = [&](const depthxr::InputBinding& binding, const Held& held) {
+        return latch.Acts(binding, held.Down(binding), declared, held.Reader());
+    };
+
+    // Shift, then B, then Shift released before B: Shift+B holds, B never acts.
+    Expect(!poll(plain, Held{{s}}) && !poll(shifted, Held{{s}}), "latch: Shift alone acts for neither");
+    Expect(!poll(plain, Held{{s, b}}) && poll(shifted, Held{{s, b}}), "latch: Shift+B pressed acts as Shift+B");
+    Expect(!poll(plain, Held{{b}}), "latch: Shift released under B does not make B act");
+    Expect(poll(shifted, Held{{b}}), "latch: Shift+B keeps acting until B is released");
+    Expect(!poll(plain, Held{}) && !poll(shifted, Held{}), "latch: B released ends the press");
+
+    // B, then Shift tapped under it: B holds, Shift+B never acts.
+    Expect(poll(plain, Held{{b}}) && !poll(shifted, Held{{b}}), "latch: B pressed alone acts as B");
+    Expect(poll(plain, Held{{b, s}}) && !poll(shifted, Held{{b, s}}), "latch: Shift pressed under B changes nothing");
+    Expect(poll(plain, Held{{b}}) && !poll(shifted, Held{{b}}), "latch: Shift released under B changes nothing");
+    Expect(!poll(plain, Held{}), "latch: B released");
+
+    // The next press reads the modifiers afresh.
+    Expect(!poll(plain, Held{{s, b}}) && poll(shifted, Held{{s, b}}), "latch: a new press reads Shift again");
+}
+
 int main() {
     TestWithoutModifiersABindingReadsAsItsInput();
     TestARequiredModifierMustBeHeld();
@@ -255,6 +284,7 @@ int main() {
     TestConfigDeclaresAndRequiresModifiers();
     TestDuplicateModifiersCountOnce();
     TestMalformedModifiersAreRejected();
+    TestTheModifiersAreReadAtThePress();
     if (g_failures != 0) {
         std::cerr << g_failures << " input modifier test(s) failed\n";
         return 1;

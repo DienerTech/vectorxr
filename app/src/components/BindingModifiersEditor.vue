@@ -1,4 +1,14 @@
+<script lang="ts">
+import type { InputModifier as PendingModifier } from '../lib/model'
+
+// By config, outside the component: a modifier whose device was just changed
+// keeps its old button here until one is captured, even when the tab is left
+// in between (which unmounts the editor).
+const pendingSources = new WeakMap<object, Map<number, PendingModifier>>()
+</script>
+
 <script setup lang="ts">
+import { toRaw } from 'vue'
 import DeviceBindingEditor from './DeviceBindingEditor.vue'
 import { t } from '../i18n/index.ts'
 import {
@@ -33,19 +43,27 @@ function complete(modifier: InputModifier | undefined): modifier is InputModifie
 
 // A modifier whose device was just changed has no button until one is
 // captured: its old button, to hand its bindings to the new one.
-const retargetFrom = new Map<number, InputModifier>()
+function retargetFrom(): Map<number, InputModifier> {
+  const config = toRaw(props.config)
+  let sources = pendingSources.get(config)
+  if (!sources) {
+    sources = new Map()
+    pendingSources.set(config, sources)
+  }
+  return sources
+}
 
 // A changed button: the bindings that required the old one require the new.
 function updateModifier(index: number, binding: DeviceBinding) {
   const previous = modifiers()[index]
   const next = deviceBindingAsModifier(binding)
   props.config.core.modifiers = modifiers().map((modifier, position) => (position === index ? next : modifier))
-  const source = complete(previous) ? previous : retargetFrom.get(index)
+  const source = complete(previous) ? previous : retargetFrom().get(index)
   if (!complete(next)) {
-    if (source) retargetFrom.set(index, source)
+    if (source) retargetFrom().set(index, source)
     return
   }
-  retargetFrom.delete(index)
+  retargetFrom().delete(index)
   if (!source || sameModifierInput(source, next)) return
   const retarget = <B extends KeyboardBinding | DeviceBinding>(bound: B): B | undefined => {
     if (!bound.modifiers?.some((required) => sameModifierInput(required, source))) return undefined
@@ -59,8 +77,12 @@ function updateModifier(index: number, binding: DeviceBinding) {
 // no longer do.
 function removeModifier(index: number) {
   const modifier = modifiers()[index]
-  const source = complete(modifier) ? modifier : retargetFrom.get(index)
-  retargetFrom.clear()
+  const sources = retargetFrom()
+  const source = complete(modifier) ? modifier : sources.get(index)
+  // The modifiers after it move up one place, their pending sources with them.
+  const shifted = [...sources].filter(([position]) => position !== index)
+  sources.clear()
+  for (const [position, pending] of shifted) sources.set(position > index ? position - 1 : position, pending)
   const remaining = modifiers().filter((_, position) => position !== index)
   if (remaining.length > 0) props.config.core.modifiers = remaining
   else delete props.config.core.modifiers

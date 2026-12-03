@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   bindingLabel,
+  bindingsMatchRuntimeActivation,
   bindingsShareInput,
   defaultConfig,
   isDeclaredModifier,
@@ -68,6 +69,9 @@ test('B and Shift+B are two inputs, not a conflict', () => {
   config.modules.framegen.toggleBindings = [shifted]
   assert.deepEqual(savedBindingConflictWarnings(config, [plain]), [])
   assert.ok(!bindingsShareInput(plain, shifted))
+  // Nor for the profile arbitration, which mirrors the layer's.
+  assert.ok(!bindingsMatchRuntimeActivation(plain, shifted))
+  assert.ok(bindingsMatchRuntimeActivation(shifted, device(stick, 'button-2', [{ ...shift, deviceGuid: throttle.toLowerCase() }])))
 
   config.modules.framegen.toggleBindings = [device(stick, 'button-2')]
   assert.equal(savedBindingConflictWarnings(config, [plain]).length, 1)

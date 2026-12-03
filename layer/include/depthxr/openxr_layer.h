@@ -31,6 +31,7 @@
 #include "depthxr/effects.h"
 #include "depthxr/external_status.h"
 #include "depthxr/head_prediction.h"
+#include "depthxr/input_modifiers.h"
 #include "depthxr/logger.h"
 #include "depthxr/quadviews_frame_cache.h"
 #include "depthxr/quadviews_recovery.h"
@@ -1528,6 +1529,9 @@ class OpenXrLayer {
     // device instead of flooding the session log with the same HRESULT.
     std::mutex input_binding_diagnostic_mutex_;
     std::unordered_map<std::string, InputBindingDiagnosticLogState> input_binding_diagnostic_states_;
+    // Whether each binding acts for the press under way (input_modifiers.h).
+    std::mutex input_modifier_latch_mutex_;
+    ModifierLatch input_modifier_latch_;
     ConfigDocument config_;
     bool has_loaded_config_{false};
     uint64_t config_generation_{0};

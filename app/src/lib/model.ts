@@ -1975,6 +1975,10 @@ export function bindingsMatchRuntimeActivation(left: InputBinding, right: InputB
   if (left.type === 'none' || right.type === 'none' || left.type !== right.type) {
     return false
   }
+  // B and Shift+B are two activations, as the layer reads them.
+  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? [])) {
+    return false
+  }
 
   if (left.type === 'keyboard' && right.type === 'keyboard') {
     return left.chord.length === right.chord.length

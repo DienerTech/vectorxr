@@ -281,7 +281,9 @@ async function captureBinding() {
       return
     }
 
-    let next = preserveBindingSound(props.modelValue, {
+    // A capture records the modifiers held for it, as DCS does: it replaces
+    // those the binding required before (a manual pick keeps them).
+    let next: DeviceBinding = preserveBindingSound<DeviceBinding>(props.modelValue, {
       type: 'device',
       deviceGuid: binding.deviceGuid,
       productGuid: binding.productGuid,
@@ -289,6 +291,7 @@ async function captureBinding() {
       inputPath: binding.inputPath,
       inputLabel: binding.inputLabel,
     })
+    delete next.modifiers
     for (const modifier of heldModifiers) next = withBindingModifier(next, modifier, true)
     emit('update:modelValue', next)
     status.value = t('bindings.device.status.captured', { device: binding.deviceName, input: translatedInputLabel(binding.inputPath) || binding.inputLabel })

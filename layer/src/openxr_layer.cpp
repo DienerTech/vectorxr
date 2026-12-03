@@ -1856,6 +1856,7 @@ bool SameSettings(const ResolvedRuntimeConfig& lhs, const ResolvedRuntimeConfig&
            lhs.core.log_level == rhs.core.log_level &&
            lhs.core.log_retention_files == rhs.core.log_retention_files &&
            lhs.core.track_seen_apps == rhs.core.track_seen_apps &&
+           SameModifierSet(lhs.core.modifiers, rhs.core.modifiers) &&
            lhs.depthxr.enabled == rhs.depthxr.enabled &&
            NearlyEqual(lhs.depthxr.stereo_boost, rhs.depthxr.stereo_boost) &&
            NearlyEqual(lhs.depthxr.convergence, rhs.depthxr.convergence) &&
@@ -2179,7 +2180,10 @@ bool OpenXrLayer::PollInputBindingDown(const InputBinding& binding) {
     for (const InputModifier& modifier : binding.modifiers) {
         read(modifier);
     }
-    return BindingActsWithModifiers(binding, input_down, declared, read);
+    // Decided at the press and kept while it is held (ModifierLatch): the
+    // callers' edge detectors see one press, whatever the modifiers do next.
+    std::scoped_lock latch_lock(input_modifier_latch_mutex_);
+    return input_modifier_latch_.Acts(binding, input_down, declared, read);
 }
 
 bool OpenXrLayer::PollInputDown(const InputBinding& binding) {
@@ -16173,8 +16177,16 @@ void OpenXrLayer::LogResolvedSettings(const ResolvedRuntimeConfig& settings) {
     std::ostringstream stream;
     stream << "Resolved settings for " << current_exe_name_ << ": "
            << "coreEnabled=" << settings.core.enabled
-           << ", logLevel=" << ToString(settings.core.log_level)
-           << ", depthxrEnabled=" << settings.depthxr.enabled
+           << ", logLevel=" << ToString(settings.core.log_level);
+    if (!settings.core.modifiers.empty()) {
+        std::vector<InputBinding> modifiers;
+        modifiers.reserve(settings.core.modifiers.size());
+        for (const InputModifier& modifier : settings.core.modifiers) {
+            modifiers.push_back(ModifierBinding(modifier));
+        }
+        stream << ", modifiers=" << BindingListLabel(modifiers);
+    }
+    stream << ", depthxrEnabled=" << settings.depthxr.enabled
            << ", depthToggleBindings=" << BindingListLabel(settings.depthxr_bindings.toggle_enabled_bindings)
            << ", depthAnchorToggleBindings=" << BindingListLabel(settings.depthxr_bindings.toggle_anchor_bindings)
            << ", stereoBoost=" << settings.depthxr.stereo_boost
