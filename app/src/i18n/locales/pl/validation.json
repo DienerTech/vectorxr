@@ -99,5 +99,10 @@
     "applicationAdded": "Dodano {exe} do rejestru aplikacji",
     "seenAppsCleared": "Wyczyszczono wykryte aplikacje",
     "clearSeenAppsFailed": "Nie udało się wyczyścić wykrytych aplikacji"
+  },
+  "modifiers": {
+    "duplicate": "{field} oznacza ten sam przycisk co inny modyfikator",
+    "boundAlone": "{field} jest na przycisku oznaczonym jako modyfikator, który nie ma własnej akcji",
+    "notDeclared": "{field} wymaga przycisku, który nie jest oznaczony jako modyfikator"
   }
 }

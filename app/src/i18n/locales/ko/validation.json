@@ -96,5 +96,10 @@
     "applicationAdded": "{exe}을(를) 애플리케이션 레지스트리에 추가했습니다",
     "seenAppsCleared": "감지된 앱을 지웠습니다",
     "clearSeenAppsFailed": "감지된 앱을 지우지 못했습니다"
+  },
+  "modifiers": {
+    "duplicate": "{field}이(가) 다른 모디파이어와 같은 버튼을 지정합니다",
+    "boundAlone": "{field}이(가) 모디파이어로 지정된 버튼에 있으며, 모디파이어에는 동작이 없습니다",
+    "notDeclared": "{field}이(가) 모디파이어로 지정되지 않은 버튼을 요구합니다"
   }
 }

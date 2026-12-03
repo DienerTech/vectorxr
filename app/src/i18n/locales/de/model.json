@@ -44,7 +44,8 @@
     "none": "Keine",
     "listMore_one": "{first} oder {count} weitere",
     "listMore_other": "{first} oder {count} weitere",
-    "numbered": "{label} (Belegung {number})"
+    "numbered": "{label} (Belegung {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: Diagnosevisualisierung",

@@ -56,10 +56,24 @@ export interface SoundFeedback {
   deactivateSound: string
 }
 
+// A device button declared a binding modifier (core.modifiers), like a
+// HOTAS's shift button, or one a binding requires held. A binding acts only
+// with the modifiers it requires held, and not while another declared
+// modifier is held; a declared modifier has no action of its own.
+export interface InputModifier {
+  deviceGuid: string
+  inputPath: string
+  productGuid?: string
+  deviceName?: string
+  inputLabel?: string
+}
+
 export interface KeyboardBinding {
   type: 'keyboard'
   chord: string[]
   sound?: SoundFeedback
+  // The declared modifiers it requires held; absent: none.
+  modifiers?: InputModifier[]
 }
 
 export interface DeviceBinding {
@@ -70,6 +84,7 @@ export interface DeviceBinding {
   deviceName?: string
   inputLabel?: string
   sound?: SoundFeedback
+  modifiers?: InputModifier[]
 }
 
 export interface NoneBinding {
@@ -78,13 +93,92 @@ export interface NoneBinding {
 
 export type InputBinding = NoneBinding | KeyboardBinding | DeviceBinding
 
-// Replacing the physical input must not reset per-binding audio preferences.
+// Replacing the physical input must not reset per-binding audio preferences,
+// nor the modifiers the binding requires.
 export function preserveBindingSound<T extends InputBinding>(current: InputBinding, replacement: T): T {
-  if (current.type === 'none' || replacement.type === 'none' || !current.sound) {
+  if (current.type === 'none' || replacement.type === 'none') {
     return replacement
   }
 
-  return { ...replacement, sound: { ...current.sound } } as T
+  const next = { ...replacement } as T & { sound?: SoundFeedback; modifiers?: InputModifier[] }
+  if (current.sound) next.sound = { ...current.sound }
+  if (current.modifiers?.length) next.modifiers = current.modifiers.map((modifier) => ({ ...modifier }))
+  return next
+}
+
+// The same physical input: device GUIDs compare without regard to case.
+export function sameModifierInput(left: { deviceGuid: string; inputPath: string }, right: { deviceGuid: string; inputPath: string }): boolean {
+  return left.deviceGuid.trim().toLowerCase() === right.deviceGuid.trim().toLowerCase() &&
+    left.inputPath.trim().toLowerCase() === right.inputPath.trim().toLowerCase()
+}
+
+// The binding's own input is a declared modifier (it then never acts).
+export function isDeclaredModifier(binding: InputBinding, declared: InputModifier[]): boolean {
+  return binding.type === 'device' && binding.deviceGuid.trim() !== '' && declared.some((modifier) => sameModifierInput(modifier, binding))
+}
+
+export function bindingRequiresModifier(binding: InputBinding, modifier: InputModifier): boolean {
+  return binding.type !== 'none' && (binding.modifiers ?? []).some((required) => sameModifierInput(required, modifier))
+}
+
+// The binding with `modifier` required (enabled) or not; no list when none.
+export function withBindingModifier<T extends KeyboardBinding | DeviceBinding>(binding: T, modifier: InputModifier, enabled: boolean): T {
+  const others = (binding.modifiers ?? []).filter((required) => !sameModifierInput(required, modifier))
+  const modifiers = enabled ? [...others, { ...modifier }] : others
+  const next = { ...binding }
+  if (modifiers.length > 0) next.modifiers = modifiers
+  else delete next.modifiers
+  return next
+}
+
+// A modifier as the device binding that reads its button (the modifiers
+// list edits each with DeviceBindingEditor), and back.
+export function modifierAsDeviceBinding(modifier: InputModifier): DeviceBinding {
+  return { type: 'device', deviceGuid: modifier.deviceGuid, inputPath: modifier.inputPath, productGuid: modifier.productGuid ?? '', deviceName: modifier.deviceName ?? '', inputLabel: modifier.inputLabel ?? '' }
+}
+
+export function deviceBindingAsModifier(binding: DeviceBinding): InputModifier {
+  return { deviceGuid: binding.deviceGuid, inputPath: binding.inputPath, productGuid: binding.productGuid ?? '', deviceName: binding.deviceName ?? '', inputLabel: binding.inputLabel ?? '' }
+}
+
+export function modifierLabel(modifier: InputModifier): string {
+  return bindingLabel(modifierAsDeviceBinding(modifier))
+}
+
+// Visits every binding under `value`, wherever it sits (the objects whose
+// type is keyboard or device); `visit` may return a replacement.
+export function forEachConfigBinding(value: unknown, visit: (binding: KeyboardBinding | DeviceBinding) => KeyboardBinding | DeviceBinding | void): void {
+  const isBinding = (item: unknown) => isRecord(item) && (item.type === 'keyboard' || item.type === 'device')
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => {
+      if (isBinding(item)) {
+        const replaced = visit(item as KeyboardBinding | DeviceBinding)
+        if (replaced) value[index] = replaced
+      } else {
+        forEachConfigBinding(item, visit)
+      }
+    })
+    return
+  }
+  if (!isRecord(value)) return
+  for (const [key, item] of Object.entries(value)) {
+    if (isBinding(item)) {
+      const replaced = visit(item as KeyboardBinding | DeviceBinding)
+      if (replaced) value[key] = replaced
+    } else {
+      forEachConfigBinding(item, visit)
+    }
+  }
+}
+
+// Undeclares a modifier; no binding requires it any more.
+export function removeDeclaredModifier(config: VectorXRConfig, modifier: InputModifier): void {
+  const remaining = (config.core.modifiers ?? []).filter((declared) => !sameModifierInput(declared, modifier))
+  if (remaining.length > 0) config.core.modifiers = remaining
+  else delete config.core.modifiers
+  const drop = (binding: KeyboardBinding | DeviceBinding) => (bindingRequiresModifier(binding, modifier) ? withBindingModifier(binding, modifier, false) : undefined)
+  forEachConfigBinding(config.core, drop)
+  forEachConfigBinding(config.modules, drop)
 }
 
 export interface PivotActivationBinding {
@@ -289,6 +383,8 @@ export interface CoreConfig {
   logRetentionFiles: number
   trackSeenApps: boolean
   sound: SoundSettings
+  // Device buttons declared binding modifiers; absent: none.
+  modifiers?: InputModifier[]
 }
 
 export interface RegisteredApplication {
@@ -1738,21 +1834,50 @@ export function normalizeInputBinding(value: unknown, fallback: InputBinding): I
 
   const sound = normalizeSoundFeedback(source.sound)
 
+  const modifiers = normalizeInputModifiers(source.modifiers ?? (fallback.type !== 'none' ? fallback.modifiers : undefined))
+
   if (source.type === 'device') {
-    return withOptionalSound({
+    return withOptionalModifiers(withOptionalSound({
       type: 'device',
       deviceGuid: normalizeString(source.deviceGuid, fallback.type === 'device' ? fallback.deviceGuid : ''),
       inputPath: normalizeString(source.inputPath, fallback.type === 'device' ? fallback.inputPath : 'button-1'),
       productGuid: normalizeString(source.productGuid, fallback.type === 'device' ? fallback.productGuid ?? '' : ''),
       deviceName: normalizeString(source.deviceName, fallback.type === 'device' ? fallback.deviceName ?? '' : ''),
       inputLabel: normalizeString(source.inputLabel, fallback.type === 'device' ? fallback.inputLabel ?? '' : ''),
-    }, sound)
+    }, sound), modifiers)
   }
 
-  return withOptionalSound({
+  return withOptionalModifiers(withOptionalSound({
     type: 'keyboard',
     chord: normalizeKeyboardChord(source.chord, fallback.type === 'keyboard' ? fallback.chord : ['F8']),
-  }, sound)
+  }, sound), modifiers)
+}
+
+// Bindings without modifiers keep no `modifiers` list, so configs that never
+// use them stay as they were.
+function withOptionalModifiers<T extends KeyboardBinding | DeviceBinding>(binding: T, modifiers: InputModifier[]): T {
+  return modifiers.length > 0 ? { ...binding, modifiers } : binding
+}
+
+// A modifier list as a config holds it: entries without a device or an input
+// are dropped, and a modifier listed twice counts once.
+export function normalizeInputModifiers(value: unknown): InputModifier[] {
+  if (!Array.isArray(value)) return []
+  const modifiers: InputModifier[] = []
+  for (const item of value) {
+    if (!isRecord(item)) continue
+    const modifier: InputModifier = {
+      deviceGuid: normalizeString(item.deviceGuid, '').trim(),
+      inputPath: normalizeString(item.inputPath, '').trim(),
+    }
+    for (const key of ['productGuid', 'deviceName', 'inputLabel'] as const) {
+      const text = normalizeString(item[key], '')
+      if (text) modifier[key] = text
+    }
+    if (!modifier.deviceGuid || !modifier.inputPath || modifiers.some((other) => sameModifierInput(other, modifier))) continue
+    modifiers.push(modifier)
+  }
+  return modifiers
 }
 
 // A toggle's bindings: its list, or the single binding configs keep for one
@@ -1815,6 +1940,11 @@ export function bindingsShareInput(left: InputBinding, right: InputBinding): boo
     return false
   }
 
+  // B and Shift+B never act together.
+  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? [])) {
+    return false
+  }
+
   if (left.type === 'keyboard' && right.type === 'keyboard') {
     const leftChord = left.chord.map((key) => key.toLowerCase()).sort()
     const rightChord = right.chord.map((key) => key.toLowerCase()).sort()
@@ -1859,7 +1989,19 @@ export function bindingsMatchRuntimeActivation(left: InputBinding, right: InputB
   return false
 }
 
+export function sameModifierSet(left: InputModifier[], right: InputModifier[]): boolean {
+  return left.every((modifier) => right.some((other) => sameModifierInput(other, modifier))) &&
+    right.every((modifier) => left.some((other) => sameModifierInput(other, modifier)))
+}
+
+// The binding's label, the modifiers it requires first (Shift + B).
 export function bindingLabel(binding: InputBinding): string {
+  const label = inputOnlyLabel(binding)
+  if (binding.type === 'none' || !binding.modifiers?.length) return label
+  return t('model.binding.withModifiers', { modifiers: binding.modifiers.map(modifierLabel).join(' + '), binding: label })
+}
+
+function inputOnlyLabel(binding: InputBinding): string {
   if (binding.type === 'device') {
     const device = binding.deviceName?.trim() || binding.deviceGuid.trim() || t('model.binding.unassignedDevice')
     const input = binding.inputLabel?.trim() || binding.inputPath.trim() || t('model.binding.unassignedInput')
@@ -1956,13 +2098,18 @@ function savedBindingAssignments(config: VectorXRConfig): SavedBindingAssignment
 
 function bindingInputKey(binding: InputBinding): string | null {
   if (binding.type === 'none') return null
+  // B and Shift+B are two inputs.
+  const modifiers = (binding.modifiers ?? [])
+    .map((modifier) => `${modifier.deviceGuid.trim().toLowerCase()}:${modifier.inputPath.trim().toLowerCase()}`)
+    .sort()
+  const prefix = modifiers.length > 0 ? `[${modifiers.join(',')}]` : ''
   if (binding.type === 'keyboard') {
     const chord = binding.chord.map((key) => key.trim().toLowerCase()).filter(Boolean).sort()
-    return chord.length > 0 ? `keyboard:${chord.join('+')}` : null
+    return chord.length > 0 ? `${prefix}keyboard:${chord.join('+')}` : null
   }
   const guid = binding.deviceGuid.trim().toLowerCase()
   const path = binding.inputPath.trim().toLowerCase()
-  return guid && path ? `device:${guid}:${path}` : null
+  return guid && path ? `${prefix}device:${guid}:${path}` : null
 }
 
 export function savedBindingConflictWarnings(
@@ -2205,6 +2352,7 @@ function normalizeVectorXRConfig(value: unknown): VectorXRConfig {
       sound: { volume: normalizeVolume(isRecord(core.sound) ? core.sound.volume : undefined) },
       osd: normalizeOsdSettings(core.osd),
       screenshot: normalizeScreenshotSettings(core.screenshot),
+      ...optionalModifiers(normalizeInputModifiers(core.modifiers)),
     },
     applications,
     modules: {
@@ -2389,6 +2537,10 @@ export function normalizeConfig(config: unknown): VectorXRConfig {
   }
 
   return defaultConfig()
+}
+
+function optionalModifiers(modifiers: InputModifier[]): { modifiers?: InputModifier[] } {
+  return modifiers.length > 0 ? { modifiers } : {}
 }
 
 export function cloneConfig(config: VectorXRConfig): VectorXRConfig {

@@ -5,7 +5,8 @@ import DeviceBindingEditor from './DeviceBindingEditor.vue'
 import { t } from '../i18n/index.ts'
 import { pickSoundFile, playTestSound } from '../lib/commands'
 import { errorText } from '../lib/errors'
-import { defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, keyboardBindingKeyGroups, keyboardModifierKeys, preserveBindingSound, type InputBinding, type SoundFeedback } from '../lib/model'
+import { bindingRequiresModifier, defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, isDeclaredModifier, keyboardBindingKeyGroups, keyboardModifierKeys, modifierLabel, preserveBindingSound, withBindingModifier, type InputBinding, type InputModifier, type SoundFeedback } from '../lib/model'
+import { useConfigStore } from '../stores/configStore'
 
 const props = defineProps<{
   modelValue: InputBinding
@@ -28,6 +29,20 @@ const emit = defineEmits<{
 }>()
 
 type SoundPath = 'activateSound' | 'deactivateSound'
+
+// The device buttons declared modifiers (Settings > Core): a binding can
+// require some of them held; a binding on one never acts.
+const store = useConfigStore()
+const declaredModifiers = computed<InputModifier[]>(() => store.state.config.core.modifiers ?? [])
+const boundToModifier = computed(() => isDeclaredModifier(props.modelValue, declaredModifiers.value))
+
+function toggleRequiredModifier(modifier: InputModifier, enabled: boolean) {
+  if (props.modelValue.type === 'none') {
+    return
+  }
+
+  emit('update:modelValue', withBindingModifier(props.modelValue, modifier, enabled))
+}
 
 const soundError = ref('')
 
@@ -188,6 +203,31 @@ function toggleModifier(modifier: string, enabled: boolean) {
     </div>
 
     <DeviceBindingEditor v-else :model-value="modelValue" @update:model-value="$emit('update:modelValue', $event)" />
+
+    <div v-if="modelValue.type !== 'none' && boundToModifier" class="mt-4 rounded-[0.9rem] border px-4 py-3 text-sm leading-6 chip-warning" style="border-color: var(--app-border)" role="note">
+      <p class="font-medium">{{ t('bindings.modifiers.boundAloneTitle') }}</p>
+      <p class="mt-1">{{ t('bindings.modifiers.boundAloneBody') }}</p>
+    </div>
+
+    <div v-if="modelValue.type !== 'none' && declaredModifiers.length > 0" class="mt-4 min-w-[240px]">
+      <span class="mb-1.5 block text-sm font-medium">{{ t('bindings.modifiers.required') }}</span>
+      <div class="flex flex-wrap gap-2">
+        <label
+          v-for="modifier in declaredModifiers"
+          :key="`${modifier.deviceGuid}:${modifier.inputPath}`"
+          class="button-secondary inline-flex items-center gap-2 rounded-[0.75rem] px-3 py-2 text-sm"
+        >
+          <input
+            class="h-4 w-4 accent-depthxr-copper"
+            type="checkbox"
+            :checked="bindingRequiresModifier(modelValue, modifier)"
+            @change="toggleRequiredModifier(modifier, ($event.target as HTMLInputElement).checked)"
+          />
+          {{ modifierLabel(modifier) }}
+        </label>
+      </div>
+      <p class="mt-1.5 text-xs leading-5 text-muted">{{ t('bindings.modifiers.requiredHint') }}</p>
+    </div>
 
     <div v-if="modelValue.type !== 'none'" class="mt-4 border-t pt-4" style="border-color: var(--app-border)">
       <label class="flex items-start gap-2.5">

@@ -97,5 +97,10 @@
     "applicationAdded": "{exe} added to the application registry",
     "seenAppsCleared": "Seen apps cleared",
     "clearSeenAppsFailed": "Failed to clear seen apps"
+  },
+  "modifiers": {
+    "duplicate": "{field} declares the same button as another modifier",
+    "boundAlone": "{field} is on a button declared a modifier, which has no action of its own",
+    "notDeclared": "{field} requires a button that is not declared a modifier"
   }
 }

@@ -106,5 +106,17 @@
       "assigned": "Assigned {device} / {input} manually."
     },
     "listFailed": "Failed to list joystick devices."
+  },
+  "modifiers": {
+    "heading": "Binding modifiers",
+    "description": "Declare device buttons as modifiers, as in DCS: a binding can then require them held, so one button carries two actions (B, and Shift + B). A binding acts only with the modifiers it requires held, and not while another modifier is held. A modifier has no action of its own.",
+    "add": "Add modifier",
+    "none": "No modifier declared. Every binding acts on its own button or keys.",
+    "numbered": "Modifier {number}",
+    "required": "Requires held",
+    "requiredHint": "The binding acts only with these modifiers held, and not while another modifier is held. While listening, press a modifier before the button to tick it.",
+    "boundAloneTitle": "This button is a modifier",
+    "boundAloneBody": "A modifier has no action of its own, so this binding never acts. Choose another button, or remove the button from the modifiers in Settings.",
+    "captureHeld": "Modifier held: {modifiers}. Now press the button."
   }
 }

@@ -106,5 +106,17 @@
       "assigned": "Asignado {device} / {input} manualmente."
     },
     "listFailed": "No se pudo obtener la lista de joysticks."
+  },
+  "modifiers": {
+    "heading": "Modificadores de asignaciones",
+    "description": "Declara botones de dispositivo como modificadores, como en DCS: una asignación puede exigir que se mantengan pulsados, y un mismo botón lleva dos acciones (B, y Shift + B). Una asignación solo actúa con los modificadores que exige pulsados, y no mientras otro modificador esté pulsado. Un modificador no tiene acción propia.",
+    "add": "Añadir modificador",
+    "none": "No hay modificadores declarados. Cada asignación actúa con su propio botón o teclas.",
+    "numbered": "Modificador {number}",
+    "required": "Exige pulsado",
+    "requiredHint": "La asignación solo actúa con estos modificadores pulsados, y no mientras otro modificador esté pulsado. Mientras escucha, pulsa un modificador antes del botón para marcarlo.",
+    "boundAloneTitle": "Este botón es un modificador",
+    "boundAloneBody": "Un modificador no tiene acción propia, así que esta asignación nunca actúa. Elige otro botón o quita el botón de los modificadores en Configuración.",
+    "captureHeld": "Modificador pulsado: {modifiers}. Ahora pulsa el botón."
   }
 }
