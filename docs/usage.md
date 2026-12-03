@@ -104,6 +104,7 @@ While you're here:
   **View Logs**, and saves a support ZIP with **Export Debug**, the same as on Home.
 - **Sound Feedback** sets the master volume for the activate/deactivate cues you can attach to
   bindings; **Test** plays a sample.
+- **Binding Modifiers** declares joystick or HOTAS buttons as modifiers, as DCS does with a shift button, so one button can carry two actions. See [Binding modifiers](#binding-modifiers).
 - **Config Files** moves your full configuration between machines or backs it up with
   **Import Config** / **Export Config**, shows where it is stored, and **Reset to Default**
   rebuilds the config and clears discovery data.
@@ -1127,6 +1128,25 @@ About 0.55 GB per kept real frame at 6864x6908 per eye and 0.1 GB at 3000x3000, 
 them, plus its output images: about 3 to 4 GB in all at 6864x6908 per eye, and about 4 to 5 GB
 for Direct3D 11 and Vulkan games, whose bridge keeps a shared copy of the game's images. See
 [Video memory](#video-memory).
+
+## Binding modifiers
+
+A modifier is a joystick or HOTAS button you hold to change what another button does, as the shift button does in DCS. With one, a single button carries two actions: **B** alone, and **Shift + B**.
+
+1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**.
+2. Choose the device and capture the button, as for a device binding. Add as many modifiers as you need, on any device.
+3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you.
+4. Click **Save Changes**.
+
+How bindings act once modifiers are declared:
+
+- A binding acts only while every modifier it requires is held.
+- A binding does not act while a modifier it does not require is held. With **Shift** declared and only **B** bound, **Shift + B** does nothing.
+- A modifier has no action of its own. The app refuses a binding on a declared modifier.
+- The modifier and the button can be on two devices, for example the shift button on the throttle and **B** on the stick.
+- Keyboard bindings follow the same rules: a keyboard binding can require a device modifier, and does not act while another modifier is held.
+
+With no modifier declared, every binding acts exactly as before. Removing a modifier from the list also removes it from every binding that required it.
 
 ## On-Screen Display
 
