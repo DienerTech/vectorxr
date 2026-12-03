@@ -849,7 +849,11 @@ class OpenXrLayer {
     void SubmitKeptVulkanBridgeReleasesLocked();
     void PollQuadViewsDiagnosticVisualizationToggle();
     void ResetQuadViewsDiagnosticVisualizationState();
+    // Whether a binding acts: its input held, with the modifiers it requires
+    // held and no other declared modifier held (input_modifiers.h).
     bool PollInputBindingDown(const InputBinding& binding);
+    // Whether an input is held (a device's diagnostics logged), modifiers aside.
+    bool PollInputDown(const InputBinding& binding);
     // A toggle's list: the first of its bindings held down (its label and
     // sound say what acted), or null. Every binding is polled each time, so
     // each device's reconnection and diagnostics keep running.

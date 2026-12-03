@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "depthxr/config_path.h"
+#include "depthxr/input_modifiers.h"
 #include "depthxr/osd_strings.h"
 
 namespace depthxr {
@@ -625,6 +626,56 @@ bool ParseSoundFeedback(const JsonValue& value, SoundFeedback& out, std::string&
     return true;
 }
 
+// A declared modifier (core.modifiers), or one a binding requires: a device
+// button, named as a device binding names its input.
+bool ParseInputModifier(const JsonValue& value, std::string_view field, InputModifier& out, std::string& error) {
+    const JsonValue::Object* object = RequireObject(value, std::string(field), error);
+    if (!object) {
+        return false;
+    }
+
+    static const std::unordered_set<std::string> allowed = {"deviceGuid", "inputPath", "productGuid", "deviceName", "inputLabel"};
+    NoteUnknownKeys(*object, allowed);
+
+    out = InputModifier{};
+    if (!ReadRequiredString(*object, "deviceGuid", out.device_guid, error) ||
+        !ReadRequiredString(*object, "inputPath", out.input_path, error)) {
+        return false;
+    }
+
+    std::optional<std::string> product_guid;
+    std::optional<std::string> device_name;
+    std::optional<std::string> input_label;
+    if (!ReadOptionalString(*object, "productGuid", product_guid, error) ||
+        !ReadOptionalString(*object, "deviceName", device_name, error) ||
+        !ReadOptionalString(*object, "inputLabel", input_label, error)) {
+        return false;
+    }
+    out.product_guid = product_guid.value_or(std::string{});
+    out.device_name = device_name.value_or(std::string{});
+    out.input_label = input_label.value_or(std::string{});
+    return true;
+}
+
+bool ParseInputModifiers(const JsonValue& value, std::string_view field, std::vector<InputModifier>& out, std::string& error) {
+    if (!value.IsArray()) {
+        error = std::string(field) + " must be an array";
+        return false;
+    }
+    out.clear();
+    for (const JsonValue& item : value.AsArray()) {
+        InputModifier modifier;
+        if (!ParseInputModifier(item, field, modifier, error)) {
+            return false;
+        }
+        // A modifier listed twice is one modifier.
+        if (std::none_of(out.begin(), out.end(), [&](const InputModifier& other) { return SameModifierInput(other, modifier); })) {
+            out.push_back(std::move(modifier));
+        }
+    }
+    return true;
+}
+
 bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& error) {
     const JsonValue::Object* object = RequireObject(value, "inputBinding", error);
     if (!object) {
@@ -652,7 +703,7 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
     }
 
     if (out.type == InputBindingType::Keyboard) {
-        static const std::unordered_set<std::string> allowed = {"type", "chord", "sound"};
+        static const std::unordered_set<std::string> allowed = {"type", "chord", "sound", "modifiers"};
         NoteUnknownKeys(*object, allowed);
 
         const auto chord_it = object->find("chord");
@@ -684,11 +735,15 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
         if (const auto sound_it = object->find("sound"); sound_it != object->end() && !ParseSoundFeedback(sound_it->second, out.sound, error)) {
             return false;
         }
+        if (const auto modifiers_it = object->find("modifiers");
+            modifiers_it != object->end() && !ParseInputModifiers(modifiers_it->second, "inputBinding.modifiers", out.modifiers, error)) {
+            return false;
+        }
 
         return true;
     }
 
-    static const std::unordered_set<std::string> allowed = {"type", "deviceGuid", "inputPath", "productGuid", "deviceName", "inputLabel", "sound"};
+    static const std::unordered_set<std::string> allowed = {"type", "deviceGuid", "inputPath", "productGuid", "deviceName", "inputLabel", "sound", "modifiers"};
     NoteUnknownKeys(*object, allowed);
 
     if (!ReadRequiredString(*object, "deviceGuid", out.device_guid, error) ||
@@ -721,6 +776,10 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
     }
 
     if (const auto sound_it = object->find("sound"); sound_it != object->end() && !ParseSoundFeedback(sound_it->second, out.sound, error)) {
+        return false;
+    }
+    if (const auto modifiers_it = object->find("modifiers");
+        modifiers_it != object->end() && !ParseInputModifiers(modifiers_it->second, "inputBinding.modifiers", out.modifiers, error)) {
         return false;
     }
 
@@ -886,6 +945,7 @@ bool ParseCoreSettings(const JsonValue::Object& object, CoreSettings& out, std::
         "osd",
         "sound",
         "screenshot",
+        "modifiers",
     };
 
     NoteUnknownKeys(object, allowed);
@@ -915,6 +975,10 @@ bool ParseCoreSettings(const JsonValue::Object& object, CoreSettings& out, std::
         out.track_seen_apps = *track_seen_apps;
     }
 
+    if (const auto it = object.find("modifiers"); it != object.end() &&
+        !ParseInputModifiers(it->second, "core.modifiers", out.modifiers, error)) {
+        return false;
+    }
     if (const auto it = object.find("osd"); it != object.end()) {
         const auto* osd = RequireObject(it->second, "core.osd", error);
         if (!osd || !ParseOsdSettings(*osd, out.osd, error)) return false;

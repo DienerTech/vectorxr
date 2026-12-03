@@ -28,6 +28,7 @@
 #include "depthxr/framegen_plan.h"
 #include "depthxr/game_context_lock.h"
 #include "depthxr/input_devices.h"
+#include "depthxr/input_modifiers.h"
 #include "depthxr/process_exit.h"
 #include "depthxr/process_info.h"
 #include "depthxr/pivot_step.h"
@@ -1918,7 +1919,8 @@ bool SameInputBinding(const InputBinding& lhs, const InputBinding& rhs) {
            lhs.input_label == rhs.input_label &&
            lhs.sound.enabled == rhs.sound.enabled &&
            lhs.sound.activate_sound == rhs.sound.activate_sound &&
-           lhs.sound.deactivate_sound == rhs.sound.deactivate_sound;
+           lhs.sound.deactivate_sound == rhs.sound.deactivate_sound &&
+           SameModifierSet(lhs.modifiers, rhs.modifiers);
 }
 
 bool SameInputBindings(const std::vector<InputBinding>& lhs, const std::vector<InputBinding>& rhs) {
@@ -1968,13 +1970,21 @@ bool SamePivotActivationSet(const PivotXrResolvedSettings& lhs, const PivotXrRes
 }
 
 std::string BindingLabel(const InputBinding& binding) {
+    // The modifiers it requires come first, as DCS names them: Shift + B.
+    std::string modifiers;
+    for (const InputModifier& modifier : binding.modifiers) {
+        const std::string& device = modifier.device_name.empty() ? modifier.device_guid : modifier.device_name;
+        const std::string& input = modifier.input_label.empty() ? modifier.input_path : modifier.input_label;
+        modifiers += device + "/" + input + " + ";
+    }
     if (binding.type == InputBindingType::Device) {
         const std::string device = binding.device_name.empty() ? binding.device_guid : binding.device_name;
         const std::string input = binding.input_label.empty() ? binding.input_path : binding.input_label;
-        return device + "/" + input;
+        return modifiers + device + "/" + input;
     }
 
     std::ostringstream stream;
+    stream << modifiers;
     for (size_t index = 0; index < binding.chord.size(); ++index) {
         if (index > 0) {
             stream << "+";
@@ -2138,6 +2148,41 @@ const InputBinding* OpenXrLayer::PollInputBindingsDown(const std::vector<InputBi
 }
 
 bool OpenXrLayer::PollInputBindingDown(const InputBinding& binding) {
+    // Every feature reads its bindings here, so the modifiers' rules
+    // (input_modifiers.h) apply to all of them alike. Without modifiers
+    // declared or required this is the input's own state.
+    const std::vector<InputModifier>& declared = resolved_settings_.core.modifiers;
+    const bool input_down = PollInputDown(binding);
+    if (binding.modifiers.empty() && declared.empty()) {
+        return input_down;
+    }
+
+    // Each modifier is read on every poll, the binding's input held or not:
+    // its device then connects, and is primed (InputConnectPriming), before a
+    // press needs it. Read only when the input is held, a modifier held at
+    // the first press would read released, and Shift+B would act as B.
+    std::vector<std::pair<const InputModifier*, bool>> held;
+    held.reserve(declared.size() + binding.modifiers.size());
+    const auto read = [&](const InputModifier& modifier) {
+        for (const auto& [known, down] : held) {
+            if (SameModifierInput(*known, modifier)) {
+                return down;
+            }
+        }
+        const bool down = PollInputDown(ModifierBinding(modifier));
+        held.emplace_back(&modifier, down);
+        return down;
+    };
+    for (const InputModifier& modifier : declared) {
+        read(modifier);
+    }
+    for (const InputModifier& modifier : binding.modifiers) {
+        read(modifier);
+    }
+    return BindingActsWithModifiers(binding, input_down, declared, read);
+}
+
+bool OpenXrLayer::PollInputDown(const InputBinding& binding) {
     const InputBindingPollResult poll = PollInputBinding(binding);
     if (poll.device_retry_deferred || poll.device_connect_pending) {
         // The first real failure already recorded the unavailable-device
