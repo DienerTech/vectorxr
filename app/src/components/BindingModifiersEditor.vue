@@ -8,6 +8,7 @@ import {
   removeDeclaredModifier,
   sameModifierInput,
   type DeviceBinding,
+  type KeyboardBinding,
   type InputModifier,
   type VectorXRConfig,
 } from '../lib/model'
@@ -26,30 +27,44 @@ function addModifier() {
   props.config.core.modifiers = [...modifiers(), { deviceGuid: '', inputPath: '' }]
 }
 
+function complete(modifier: InputModifier | undefined): modifier is InputModifier {
+  return !!modifier?.deviceGuid.trim() && !!modifier.inputPath.trim()
+}
+
+// A modifier whose device was just changed has no button until one is
+// captured: its old button, to hand its bindings to the new one.
+const retargetFrom = new Map<number, InputModifier>()
+
 // A changed button: the bindings that required the old one require the new.
 function updateModifier(index: number, binding: DeviceBinding) {
   const previous = modifiers()[index]
   const next = deviceBindingAsModifier(binding)
   props.config.core.modifiers = modifiers().map((modifier, position) => (position === index ? next : modifier))
-  if (!previous?.deviceGuid || !previous.inputPath) return
-  const retarget = (bound: { modifiers?: InputModifier[] }) => {
-    if (!bound.modifiers?.some((required) => sameModifierInput(required, previous))) return undefined
-    return { ...bound, modifiers: bound.modifiers.map((required) => (sameModifierInput(required, previous) ? { ...next } : required)) }
-  }
-  forEachConfigBinding(props.config.core, (bound) => retarget(bound) as typeof bound | undefined)
-  forEachConfigBinding(props.config.modules, (bound) => retarget(bound) as typeof bound | undefined)
-}
-
-function removeModifier(index: number) {
-  const modifier = modifiers()[index]
-  if (!modifier) return
-  if (!modifier.deviceGuid || !modifier.inputPath) {
-    const remaining = modifiers().filter((_, position) => position !== index)
-    if (remaining.length > 0) props.config.core.modifiers = remaining
-    else delete props.config.core.modifiers
+  const source = complete(previous) ? previous : retargetFrom.get(index)
+  if (!complete(next)) {
+    if (source) retargetFrom.set(index, source)
     return
   }
-  removeDeclaredModifier(props.config, modifier)
+  retargetFrom.delete(index)
+  if (!source || sameModifierInput(source, next)) return
+  const retarget = <B extends KeyboardBinding | DeviceBinding>(bound: B): B | undefined => {
+    if (!bound.modifiers?.some((required) => sameModifierInput(required, source))) return undefined
+    return { ...bound, modifiers: bound.modifiers.map((required) => (sameModifierInput(required, source) ? { ...next } : required)) }
+  }
+  forEachConfigBinding(props.config.core, retarget)
+  forEachConfigBinding(props.config.modules, retarget)
+}
+
+// Bindings that required it (or the button it had before its device changed)
+// no longer do.
+function removeModifier(index: number) {
+  const modifier = modifiers()[index]
+  const source = complete(modifier) ? modifier : retargetFrom.get(index)
+  retargetFrom.clear()
+  const remaining = modifiers().filter((_, position) => position !== index)
+  if (remaining.length > 0) props.config.core.modifiers = remaining
+  else delete props.config.core.modifiers
+  if (source && !remaining.some((other) => sameModifierInput(other, source))) removeDeclaredModifier(props.config, source)
 }
 </script>
 
