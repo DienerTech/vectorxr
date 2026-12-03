@@ -113,6 +113,8 @@
     "numbered": "修饰键 {number}",
     "required": "需要按住",
     "requiredHint": "绑定只在按住这些修饰键时生效，按住其他修饰键时不生效。监听时，先按修饰键再按按钮即可勾选。",
+    "manage": "管理修饰键",
+    "noneDeclaredHint": "未声明修饰键。使用修饰键，一个按钮可以承担两个操作，就像在 DCS 中一样。",
     "boundAloneTitle": "此按钮是修饰键",
     "boundAloneBody": "修饰键本身没有操作，因此此绑定永远不会生效。请选择其他按钮，或在设置中将此按钮从修饰键中移除。",
     "captureHeld": "已按住修饰键：{modifiers}。现在请按按钮。"

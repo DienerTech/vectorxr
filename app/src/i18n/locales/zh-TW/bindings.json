@@ -113,6 +113,8 @@
     "numbered": "修飾鍵 {number}",
     "required": "需要按住",
     "requiredHint": "綁定只在按住這些修飾鍵時生效，按住其他修飾鍵時不生效。聆聽時，先按修飾鍵再按按鈕即可勾選。",
+    "manage": "管理修飾鍵",
+    "noneDeclaredHint": "尚未宣告修飾鍵。使用修飾鍵，一個按鈕可以承擔兩個動作，就像在 DCS 中一樣。",
     "boundAloneTitle": "此按鈕是修飾鍵",
     "boundAloneBody": "修飾鍵本身沒有動作，因此此綁定永遠不會生效。請選擇其他按鈕，或在設定中將此按鈕從修飾鍵中移除。",
     "captureHeld": "已按住修飾鍵：{modifiers}。現在請按按鈕。"

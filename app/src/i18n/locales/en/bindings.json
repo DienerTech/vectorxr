@@ -115,6 +115,8 @@
     "numbered": "Modifier {number}",
     "required": "Requires held",
     "requiredHint": "The binding acts only with these modifiers held, and not while another modifier is held. While listening, press a modifier before the button to tick it.",
+    "manage": "Manage modifiers",
+    "noneDeclaredHint": "No modifier declared. A modifier lets one button carry two actions, as in DCS.",
     "boundAloneTitle": "This button is a modifier",
     "boundAloneBody": "A modifier has no action of its own, so this binding never acts. Choose another button, or remove the button from the modifiers in Settings.",
     "captureHeld": "Modifier held: {modifiers}. Now press the button."

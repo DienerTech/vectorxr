@@ -115,6 +115,8 @@
     "numbered": "Modificateur {number}",
     "required": "Exige maintenu",
     "requiredHint": "L'affectation n'agit qu'avec ces modificateurs maintenus, et pas pendant qu'un autre modificateur est maintenu. Pendant l'écoute, appuyez sur un modificateur avant le bouton pour le cocher.",
+    "manage": "Gérer les modificateurs",
+    "noneDeclaredHint": "Aucun modificateur déclaré. Un modificateur permet à un même bouton de porter deux actions, comme dans DCS.",
     "boundAloneTitle": "Ce bouton est un modificateur",
     "boundAloneBody": "Un modificateur n'a pas d'action propre : cette affectation n'agit donc jamais. Choisissez un autre bouton, ou retirez ce bouton des modificateurs dans les Paramètres.",
     "captureHeld": "Modificateur maintenu : {modifiers}. Appuyez maintenant sur le bouton."

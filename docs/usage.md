@@ -1133,7 +1133,7 @@ for Direct3D 11 and Vulkan games, whose bridge keeps a shared copy of the game's
 
 A modifier is a joystick or HOTAS button you hold to change what another button does, as the shift button does in DCS. With one, a single button carries two actions: **B** alone, and **Shift + B**.
 
-1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**.
+1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**. From any binding, **Manage modifiers** opens this section.
 2. Choose the device and capture the button, as for a device binding. Add as many modifiers as you need, on any device.
 3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you. A capture records exactly the modifiers held for it, and replaces those ticked before.
 4. Click **Save Changes**.

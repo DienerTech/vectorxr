@@ -91,7 +91,7 @@ function removeModifier(index: number) {
 </script>
 
 <template>
-  <section class="mt-5 border-t pt-4" style="border-color: var(--app-border)">
+  <section id="binding-modifiers" class="mt-5 scroll-mt-4 border-t pt-4" style="border-color: var(--app-border)">
     <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
       <div>
         <p class="eyebrow text-xs font-semibold uppercase tracking-[0.24em]">{{ t('bindings.modifiers.heading') }}</p>

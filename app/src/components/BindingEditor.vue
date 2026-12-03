@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 
 import DeviceBindingEditor from './DeviceBindingEditor.vue'
 import { t } from '../i18n/index.ts'
@@ -35,6 +35,13 @@ type SoundPath = 'activateSound' | 'deactivateSound'
 const store = useConfigStore()
 const declaredModifiers = computed<InputModifier[]>(() => store.state.config.core.modifiers ?? [])
 const boundToModifier = computed(() => isDeclaredModifier(props.modelValue, declaredModifiers.value))
+
+// Settings > Core holds the declared modifiers: open it at their section.
+async function openModifierSettings() {
+  store.setActiveTab('core')
+  await nextTick()
+  document.getElementById('binding-modifiers')?.scrollIntoView({ block: 'start' })
+}
 
 function toggleRequiredModifier(modifier: InputModifier, enabled: boolean) {
   if (props.modelValue.type === 'none') {
@@ -226,8 +233,15 @@ function toggleModifier(modifier: string, enabled: boolean) {
           {{ modifierLabel(modifier) }}
         </label>
       </div>
-      <p class="mt-1.5 text-xs leading-5 text-muted">{{ t('bindings.modifiers.requiredHint') }}</p>
+      <p class="mt-1.5 text-xs leading-5 text-muted">
+        {{ t('bindings.modifiers.requiredHint') }}
+        <button class="ml-1 font-medium underline underline-offset-2" type="button" @click="openModifierSettings">{{ t('bindings.modifiers.manage') }}</button>
+      </p>
     </div>
+    <p v-else-if="modelValue.type !== 'none'" class="mt-4 text-xs leading-5 text-muted">
+      {{ t('bindings.modifiers.noneDeclaredHint') }}
+      <button class="ml-1 font-medium underline underline-offset-2" type="button" @click="openModifierSettings">{{ t('bindings.modifiers.manage') }}</button>
+    </p>
 
     <div v-if="modelValue.type !== 'none'" class="mt-4 border-t pt-4" style="border-color: var(--app-border)">
       <label class="flex items-start gap-2.5">

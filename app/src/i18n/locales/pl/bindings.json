@@ -119,6 +119,8 @@
     "numbered": "Modyfikator {number}",
     "required": "Wymaga przytrzymania",
     "requiredHint": "Przypisanie działa tylko z tymi modyfikatorami przytrzymanymi, i nie działa, gdy przytrzymany jest inny modyfikator. Podczas nasłuchiwania naciśnij modyfikator przed przyciskiem, aby go zaznaczyć.",
+    "manage": "Zarządzaj modyfikatorami",
+    "noneDeclaredHint": "Nie oznaczono żadnego modyfikatora. Modyfikator pozwala przypisać jednemu przyciskowi dwie akcje, jak w DCS.",
     "boundAloneTitle": "Ten przycisk jest modyfikatorem",
     "boundAloneBody": "Modyfikator nie ma własnej akcji, więc to przypisanie nigdy nie działa. Wybierz inny przycisk lub usuń ten przycisk z modyfikatorów w Ustawieniach.",
     "captureHeld": "Przytrzymany modyfikator: {modifiers}. Teraz naciśnij przycisk."

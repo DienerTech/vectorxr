@@ -115,6 +115,8 @@
     "numbered": "Modificador {number}",
     "required": "Exige pressionado",
     "requiredHint": "O atalho só age com esses modificadores pressionados, e não enquanto outro modificador estiver pressionado. Durante a escuta, pressione um modificador antes do botão para marcá-lo.",
+    "manage": "Gerenciar modificadores",
+    "noneDeclaredHint": "Nenhum modificador declarado. Um modificador permite que um botão tenha duas ações, como no DCS.",
     "boundAloneTitle": "Este botão é um modificador",
     "boundAloneBody": "Um modificador não tem ação própria, então este atalho nunca age. Escolha outro botão ou remova o botão dos modificadores nas Configurações.",
     "captureHeld": "Modificador pressionado: {modifiers}. Agora pressione o botão."

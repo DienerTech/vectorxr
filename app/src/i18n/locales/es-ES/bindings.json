@@ -115,6 +115,8 @@
     "numbered": "Modificador {number}",
     "required": "Exige pulsado",
     "requiredHint": "La asignación solo actúa con estos modificadores pulsados, y no mientras otro modificador esté pulsado. Mientras escucha, pulsa un modificador antes del botón para marcarlo.",
+    "manage": "Gestionar modificadores",
+    "noneDeclaredHint": "No hay modificadores declarados. Un modificador permite que un botón tenga dos acciones, como en DCS.",
     "boundAloneTitle": "Este botón es un modificador",
     "boundAloneBody": "Un modificador no tiene acción propia, así que esta asignación nunca actúa. Elige otro botón o quita el botón de los modificadores en Configuración.",
     "captureHeld": "Modificador pulsado: {modifiers}. Ahora pulsa el botón."
