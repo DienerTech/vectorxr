@@ -122,18 +122,25 @@ bool BindingActsWithModifiers(const InputBinding& binding,
 bool ModifierLatch::Acts(const InputBinding& binding,
                          bool input_down,
                          const std::vector<InputModifier>& declared,
-                         const std::function<bool(const InputModifier&)>& modifier_down) {
+                         const std::function<bool(const InputModifier&)>& modifier_down,
+                         Clock::time_point now) {
     std::string key = LatchKey(binding);
     if (!input_down) {
         pressed_.erase(key);
         return false;
     }
     const auto found = pressed_.find(key);
-    if (found != pressed_.end()) {
-        return found->second;
+    if (found != pressed_.end() && now - found->second.last_read <= kStalePress) {
+        found->second.last_read = now;
+        return found->second.acts;
+    }
+    // Bindings no longer read (a feature turned off with its button held)
+    // would otherwise stay here for good.
+    if (pressed_.size() >= 64) {
+        std::erase_if(pressed_, [&](const auto& entry) { return now - entry.second.last_read > kStalePress; });
     }
     const bool acts = BindingActsWithModifiers(binding, true, declared, modifier_down);
-    pressed_.emplace(std::move(key), acts);
+    pressed_.insert_or_assign(std::move(key), Press{acts, now});
     return acts;
 }
 

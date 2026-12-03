@@ -2,6 +2,7 @@
 
 #include "depthxr/settings.h"
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -45,17 +46,29 @@ bool BindingActsWithModifiers(const InputBinding& binding,
 // current state instead, a binding would act again whenever a modifier
 // changes under a held button: Shift released before B, Shift+B hands over
 // to B and B fires too.
+//
+// A binding read again after a gap (its feature stopped polling it, then
+// resumed) reads as a new press: the press it remembers may have ended
+// unseen. Callers poll every 30 ms; kStalePress is well above that.
 class ModifierLatch {
 public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr Clock::duration kStalePress = std::chrono::milliseconds(250);
+
     bool Acts(const InputBinding& binding,
               bool input_down,
               const std::vector<InputModifier>& declared,
-              const std::function<bool(const InputModifier&)>& modifier_down);
+              const std::function<bool(const InputModifier&)>& modifier_down,
+              Clock::time_point now = Clock::now());
 
 private:
+    struct Press {
+        bool acts{false};
+        Clock::time_point last_read;
+    };
     // By binding (its input and the modifiers it requires): whether it acts
     // for the press under way. Released inputs have no entry.
-    std::unordered_map<std::string, bool> pressed_;
+    std::unordered_map<std::string, Press> pressed_;
 };
 
 } // namespace depthxr

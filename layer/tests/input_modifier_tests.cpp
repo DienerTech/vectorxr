@@ -265,10 +265,29 @@ void TestTheModifiersAreReadAtThePress() {
     Expect(poll(plain, Held{{b}}) && !poll(shifted, Held{{b}}), "latch: B pressed alone acts as B");
     Expect(poll(plain, Held{{b, s}}) && !poll(shifted, Held{{b, s}}), "latch: Shift pressed under B changes nothing");
     Expect(poll(plain, Held{{b}}) && !poll(shifted, Held{{b}}), "latch: Shift released under B changes nothing");
-    Expect(!poll(plain, Held{}), "latch: B released");
+    Expect(!poll(plain, Held{}) && !poll(shifted, Held{}), "latch: B released");
 
     // The next press reads the modifiers afresh.
     Expect(!poll(plain, Held{{s, b}}) && poll(shifted, Held{{s, b}}), "latch: a new press reads Shift again");
+}
+
+void TestALatchReadAfterAGapIsANewPress() {
+    using Clock = depthxr::ModifierLatch::Clock;
+    const depthxr::InputModifier shift = Modifier(kThrottle, "button-7");
+    const std::vector<depthxr::InputModifier> declared{shift};
+    const depthxr::InputBinding plain = Device(kStick, "button-2");
+    const Held with_shift{{std::string(kStick) + "/button-2", std::string(kThrottle) + "/button-7"}};
+    const Held alone{{std::string(kStick) + "/button-2"}};
+    depthxr::ModifierLatch latch;
+    const Clock::time_point start{};
+
+    Expect(!latch.Acts(plain, true, declared, with_shift.Reader(), start), "gap: Shift+B pressed, B does not act");
+    // Read on time, the press holds although Shift was released.
+    Expect(!latch.Acts(plain, true, declared, alone.Reader(), start + std::chrono::milliseconds(30)),
+           "gap: polled on time, the press holds");
+    // Not read for a while (the release went unseen): a new press.
+    Expect(latch.Acts(plain, true, declared, alone.Reader(), start + std::chrono::seconds(2)),
+           "gap: read after a gap, B is pressed afresh");
 }
 
 int main() {
@@ -285,6 +304,7 @@ int main() {
     TestDuplicateModifiersCountOnce();
     TestMalformedModifiersAreRejected();
     TestTheModifiersAreReadAtThePress();
+    TestALatchReadAfterAGapIsANewPress();
     if (g_failures != 0) {
         std::cerr << g_failures << " input modifier test(s) failed\n";
         return 1;
