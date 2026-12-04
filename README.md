@@ -317,4 +317,8 @@ MPL-2.0 is a file-level copyleft license: you are free to use, modify, and redis
 
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists the third-party code that VectorXR ships, with the notices and license texts it requires. The installer puts it next to the app, together with LICENSE as LICENSE.txt. After changing the app's dependencies or its build setup, regenerate the list with `node scripts/generate-third-party-notices.mjs`.
 
-VectorXR, the VectorXR name, and VectorXR branding are product identifiers of DienerTech LLC. Consistent with MPL-2.0 section 2.3, the license covers the source code but does not grant rights to use DienerTech LLC trademarks, logos, or branding except to refer to the project.
+VectorXR, the VectorXR name, and VectorXR branding are product identifiers of DienerTech LLC. Consistent with MPL-2.0 section 2.3, the license covers the source code but does not grant rights to use DienerTech LLC trademarks, logos, or branding except to refer to the project. [TRADEMARKS.md](TRADEMARKS.md) says how you can use the name and logo, including for forks and modified builds.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for reporting problems, building and testing, and pull requests. Contributions are accepted under the [Contributor License Agreement](CLA.md).
