@@ -43,7 +43,8 @@
     "unassignedInput": "未分配的输入",
     "none": "无",
     "listMore_other": "{first} 或其他 {count} 个",
-    "numbered": "{label}（绑定 {number}）"
+    "numbered": "{label}（绑定 {number}）",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews：诊断可视化",

@@ -110,5 +110,19 @@
       "assigned": "Ręcznie przypisano {device} / {input}."
     },
     "listFailed": "Nie udało się wyświetlić listy joysticków."
+  },
+  "modifiers": {
+    "heading": "Modyfikatory przypisań",
+    "description": "Oznacz przyciski urządzeń jako modyfikatory, jak w DCS: przypisanie może wtedy wymagać ich przytrzymania, a jeden przycisk niesie dwie akcje (B oraz Shift + B). Przypisanie działa tylko z przytrzymanymi modyfikatorami, których wymaga, i nie działa, gdy przytrzymany jest inny modyfikator. Modyfikator nie ma własnej akcji.",
+    "add": "Dodaj modyfikator",
+    "none": "Nie oznaczono żadnego modyfikatora. Każde przypisanie działa na własnym przycisku lub klawiszach.",
+    "numbered": "Modyfikator {number}",
+    "required": "Wymaga przytrzymania",
+    "requiredHint": "Przypisanie działa tylko z tymi modyfikatorami przytrzymanymi, i nie działa, gdy przytrzymany jest inny modyfikator. Podczas nasłuchiwania naciśnij modyfikator przed przyciskiem, aby go zaznaczyć.",
+    "manage": "Zarządzaj modyfikatorami",
+    "noneDeclaredHint": "Nie oznaczono żadnego modyfikatora. Modyfikator pozwala przypisać jednemu przyciskowi dwie akcje, jak w DCS.",
+    "boundAloneTitle": "Ten przycisk jest modyfikatorem",
+    "boundAloneBody": "Modyfikator nie ma własnej akcji, więc to przypisanie nigdy nie działa. Wybierz inny przycisk lub usuń ten przycisk z modyfikatorów w Ustawieniach.",
+    "captureHeld": "Przytrzymany modyfikator: {modifiers}. Teraz naciśnij przycisk."
   }
 }

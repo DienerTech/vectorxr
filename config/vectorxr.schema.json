@@ -98,6 +98,9 @@
             },
             "sound": {
               "$ref": "#/$defs/soundFeedback"
+            },
+            "modifiers": {
+              "$ref": "#/$defs/inputModifiers"
             }
           }
         },
@@ -132,10 +135,47 @@
             },
             "sound": {
               "$ref": "#/$defs/soundFeedback"
+            },
+            "modifiers": {
+              "$ref": "#/$defs/inputModifiers"
             }
           }
         }
       ]
+    },
+    "inputModifier": {
+      "description": "A device button declared a modifier (core.modifiers), or one a binding requires held. It is named as a device binding names its input.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deviceGuid",
+        "inputPath"
+      ],
+      "properties": {
+        "deviceGuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputPath": {
+          "type": "string",
+          "pattern": "^(button-([1-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])|hat-[1-4]-(up|up-right|right|down-right|down|down-left|left|up-left))$"
+        },
+        "productGuid": {
+          "type": "string"
+        },
+        "deviceName": {
+          "type": "string"
+        },
+        "inputLabel": {
+          "type": "string"
+        }
+      }
+    },
+    "inputModifiers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/inputModifier"
+      }
     },
     "inputBindings": {
       "type": "array",
@@ -692,6 +732,10 @@
         },
         "trackSeenApps": {
           "type": "boolean"
+        },
+        "modifiers": {
+          "description": "Device buttons declared modifiers. A binding acts only with the modifiers it requires held, and not while another declared modifier is held. A declared modifier has no action of its own.",
+          "$ref": "#/$defs/inputModifiers"
         },
         "sound": {
           "type": "object",

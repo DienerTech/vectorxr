@@ -46,7 +46,8 @@
     "listMore_few": "{first} или ещё {count}",
     "listMore_many": "{first} или ещё {count}",
     "listMore_other": "{first} или ещё {count}",
-    "numbered": "{label} (привязка {number})"
+    "numbered": "{label} (привязка {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: диагностическая визуализация",

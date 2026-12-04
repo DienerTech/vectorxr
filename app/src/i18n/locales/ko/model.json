@@ -43,7 +43,8 @@
     "unassignedInput": "할당되지 않은 입력",
     "none": "없음",
     "listMore_other": "{first} 또는 다른 {count}개",
-    "numbered": "{label}(바인딩 {number})"
+    "numbered": "{label}(바인딩 {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: 진단 시각화",

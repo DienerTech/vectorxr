@@ -97,5 +97,10 @@
     "applicationAdded": "{exe} ajouté au registre des applications",
     "seenAppsCleared": "Applications vues effacées",
     "clearSeenAppsFailed": "Échec de l'effacement des applications vues"
+  },
+  "modifiers": {
+    "duplicate": "{field} déclare le même bouton qu'un autre modificateur",
+    "boundAlone": "{field} est sur un bouton déclaré modificateur, qui n'a pas d'action propre",
+    "notDeclared": "{field} exige un bouton qui n'est pas déclaré modificateur"
   }
 }

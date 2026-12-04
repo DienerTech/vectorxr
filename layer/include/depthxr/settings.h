@@ -62,6 +62,16 @@ struct SoundFeedback {
     std::string deactivate_sound; // empty = bundled default
 };
 
+// A device button the user declared a modifier (core.modifiers), like a
+// HOTAS's shift button: bindings can require it held (input_modifiers.h).
+struct InputModifier {
+    std::string device_guid;
+    std::string input_path{"button-1"};
+    std::string product_guid;
+    std::string device_name;
+    std::string input_label;
+};
+
 struct InputBinding {
     InputBindingType type{InputBindingType::None};
     std::vector<std::string> chord;
@@ -71,6 +81,8 @@ struct InputBinding {
     std::string device_name;
     std::string input_label;
     SoundFeedback sound;
+    // The declared modifiers this binding requires held; empty: none.
+    std::vector<InputModifier> modifiers;
 };
 
 struct OsdSettings {
@@ -149,6 +161,9 @@ struct CoreSettings {
     bool track_seen_apps{true};
     // Master volume (0-100) for binding activate/deactivate sound feedback.
     int sound_volume{100};
+    // The device buttons declared modifiers; none: every binding reads as
+    // its own input alone (input_modifiers.h).
+    std::vector<InputModifier> modifiers;
 };
 
 struct DepthXrSettingsOverride {
