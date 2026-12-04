@@ -1135,7 +1135,7 @@ A modifier is a joystick or HOTAS button you hold to change what another button 
 
 1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**. From any binding, **Manage modifiers** opens this section.
 2. Choose the device and capture the button, as for a device binding. Add as many modifiers as you need, on any device.
-3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you. A capture records exactly the modifiers held for it, and replaces those ticked before.
+3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you. This works for a modifier on the same device as the button: a capture records the modifiers held on that device, and replaces those ticked before on it. A modifier on another device is ticked by hand, and a new capture keeps it.
 4. Click **Save Changes**.
 
 How bindings act once modifiers are declared:
