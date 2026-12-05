@@ -46,7 +46,10 @@
     "listMore_few": "{first} или ещё {count}",
     "listMore_many": "{first} или ещё {count}",
     "listMore_other": "{first} или ещё {count}",
-    "numbered": "{label} (привязка {number})"
+    "numbered": "{label} (привязка {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (долгое нажатие)",
+    "doublePress": "{binding} (двойное нажатие)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: диагностическая визуализация",
@@ -77,6 +80,8 @@
   "conflicts": {
     "sharedTitle": "{binding} назначено более одного раза",
     "sharedMessage": "Этот вход назначен действиям: {actions}. Нажатие может запустить несколько действий, или действие с более высоким приоритетом может перекрыть другое. Это предупреждение не мешает сохранению.",
+    "holdPressKindTitle": "{binding} больше нельзя удерживать",
+    "holdPressKindMessage": "{action} настроено на удержание, но на его входе есть и {bindings}. VectorXR ждёт, чтобы понять, какое это было нажатие, поэтому удержание срабатывает только как короткое нажатие. Используйте переключение или другой вход. Это предупреждение не мешает сохранению.",
     "duplicateTitle": "{binding} дублируется",
     "duplicateMessage": "{action} содержит один и тот же физический вход более одного раза. Дубликат избыточен, во время работы используется только первая копия.",
     "duplicateActions": {

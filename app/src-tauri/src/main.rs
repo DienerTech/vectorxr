@@ -74,6 +74,45 @@ impl SoundFeedback {
     }
 }
 
+// A device button declared a binding modifier (core.modifiers), or one a
+// binding requires held, named as a device binding names its input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputModifier {
+    #[serde(default)]
+    device_guid: String,
+    #[serde(default = "default_input_path")]
+    input_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    product_guid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    device_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    input_label: String,
+}
+
+// How a binding's input must be pressed; a normal press keeps no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum PressKind {
+    Long,
+    Double,
+}
+
+// "normal", or a press kind this app does not know, reads as a normal press,
+// so one binding never keeps the whole config from loading.
+fn deserialize_press_kind<'de, D>(deserializer: D) -> Result<Option<PressKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+        Some("long") => Some(PressKind::Long),
+        Some("double") => Some(PressKind::Double),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum InputBinding {
@@ -84,6 +123,11 @@ enum InputBinding {
         chord: Vec<String>,
         #[serde(default, skip_serializing_if = "SoundFeedback::is_unset")]
         sound: SoundFeedback,
+        // Bindings without modifiers round-trip without an empty list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<InputModifier>,
+        #[serde(default, deserialize_with = "deserialize_press_kind", skip_serializing_if = "Option::is_none")]
+        press_kind: Option<PressKind>,
     },
     #[serde(rename_all = "camelCase")]
     Device {
@@ -99,6 +143,10 @@ enum InputBinding {
         input_label: String,
         #[serde(default, skip_serializing_if = "SoundFeedback::is_unset")]
         sound: SoundFeedback,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<InputModifier>,
+        #[serde(default, deserialize_with = "deserialize_press_kind", skip_serializing_if = "Option::is_none")]
+        press_kind: Option<PressKind>,
     },
 }
 #[derive(Deserialize)]
@@ -356,6 +404,8 @@ fn default_osd_toggle_binding() -> InputBinding {
     InputBinding::Keyboard {
         chord: vec!["Ctrl".into(), "Alt".into(), "F10".into()],
         sound: SoundFeedback::default(),
+        modifiers: Vec::new(),
+        press_kind: None,
     }
 }
 
@@ -363,6 +413,8 @@ fn default_osd_cycle_binding() -> InputBinding {
     InputBinding::Keyboard {
         chord: vec!["Ctrl".into(), "Alt".into(), "F11".into()],
         sound: SoundFeedback::default(),
+        modifiers: Vec::new(),
+        press_kind: None,
     }
 }
 
@@ -371,6 +423,8 @@ impl Default for OsdSettings {
         let binding = |key: &str| InputBinding::Keyboard {
             chord: vec!["Ctrl".into(), "Alt".into(), key.into()],
             sound: SoundFeedback::default(),
+            modifiers: Vec::new(),
+            press_kind: None,
         };
         Self {
             enabled: false,
@@ -471,6 +525,15 @@ struct CoreConfig {
     track_seen_apps: bool,
     #[serde(default)]
     sound: SoundSettings,
+    // Device buttons declared binding modifiers; none: no `modifiers` key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    modifiers: Vec<InputModifier>,
+    // Long-press threshold and double-press window in ms; none: the
+    // layer's defaults (500 and 300 ms), and no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    long_press_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    double_press_ms: Option<u32>,
 }
 
 impl Default for CoreConfig {
@@ -483,6 +546,9 @@ impl Default for CoreConfig {
             log_retention_files: default_log_retention_files(),
             track_seen_apps: true,
             sound: SoundSettings::default(),
+            modifiers: Vec::new(),
+            long_press_ms: None,
+            double_press_ms: None,
         }
     }
 }
@@ -1718,6 +1784,9 @@ fn normalize_config(mut config: VectorXRConfig) -> VectorXRConfig {
         screenshot.eyes = default_screenshot_eyes();
     }
     screenshot.folder = screenshot.folder.trim().to_owned();
+    // The bounds the layer clamps to.
+    config.core.long_press_ms = config.core.long_press_ms.map(|ms| ms.clamp(200, 2000));
+    config.core.double_press_ms = config.core.double_press_ms.map(|ms| ms.clamp(100, 1000));
     let depth = &mut config.modules.depthxr.bindings;
     normalize_toggle_bindings(&mut depth.toggle_enabled, &mut depth.toggle_enabled_bindings, default_depth_toggle_binding);
     normalize_toggle_bindings(&mut depth.toggle_anchor, &mut depth.toggle_anchor_bindings, default_depth_toggle_binding);
@@ -4745,6 +4814,73 @@ mod tests {
     fn saved(config: serde_json::Value) -> serde_json::Value {
         let config: super::VectorXRConfig = serde_json::from_value(config).expect("config should deserialize");
         serde_json::to_value(super::normalize_config(config)).expect("config should serialize")
+    }
+
+    // Declared modifiers and the modifiers a binding requires survive a save;
+    // a config without them gains no `modifiers` key.
+    #[test]
+    fn binding_modifiers_survive_the_config_save_round_trip() {
+        let shift = serde_json::json!({ "deviceGuid": "{2}", "inputPath": "button-7", "deviceName": "Throttle" });
+        let output = saved(serde_json::json!({
+            "version": 3,
+            "core": { "modifiers": [shift] },
+            "applications": [],
+            "modules": {
+                "turbo": { "toggleBindings": [
+                    { "type": "device", "deviceGuid": "{1}", "inputPath": "button-2", "modifiers": [shift] }
+                ] },
+                "framegen": { "toggleBindings": [
+                    { "type": "keyboard", "chord": ["F8"], "modifiers": [shift] }
+                ] }
+            }
+        }));
+        assert_eq!(output["core"]["modifiers"][0]["inputPath"], "button-7");
+        assert_eq!(output["core"]["modifiers"][0]["deviceName"], "Throttle");
+        assert_eq!(output["modules"]["turbo"]["toggleBinding"]["modifiers"][0]["deviceGuid"], "{2}");
+        assert_eq!(output["modules"]["framegen"]["toggleBinding"]["modifiers"][0]["inputPath"], "button-7");
+
+        let plain = saved(serde_json::json!({
+            "version": 3,
+            "core": {},
+            "applications": [],
+            "modules": { "turbo": { "toggleBindings": [{ "type": "device", "deviceGuid": "{1}", "inputPath": "button-2" }] } }
+        }));
+        assert!(plain["core"].get("modifiers").is_none());
+        assert!(plain["modules"]["turbo"]["toggleBinding"].get("modifiers").is_none());
+    }
+
+    // Press kinds and the press durations survive a save; a normal press and
+    // the default durations write no key, and an unknown kind reads as normal.
+    #[test]
+    fn press_kinds_survive_the_config_save_round_trip() {
+        let output = saved(serde_json::json!({
+            "version": 3,
+            "core": { "longPressMs": 700, "doublePressMs": 5000 },
+            "applications": [],
+            "modules": {
+                "turbo": { "toggleBindings": [
+                    { "type": "device", "deviceGuid": "{1}", "inputPath": "button-2", "pressKind": "long" },
+                    { "type": "keyboard", "chord": ["F8"], "pressKind": "double" },
+                    { "type": "keyboard", "chord": ["F9"], "pressKind": "triple" }
+                ] }
+            }
+        }));
+        assert_eq!(output["core"]["longPressMs"], 700);
+        assert_eq!(output["core"]["doublePressMs"], 1000);
+        let bindings = &output["modules"]["turbo"]["toggleBindings"];
+        assert_eq!(bindings[0]["pressKind"], "long");
+        assert_eq!(bindings[1]["pressKind"], "double");
+        assert!(bindings[2].get("pressKind").is_none());
+
+        let plain = saved(serde_json::json!({
+            "version": 3,
+            "core": {},
+            "applications": [],
+            "modules": { "turbo": { "toggleBindings": [{ "type": "device", "deviceGuid": "{1}", "inputPath": "button-2", "pressKind": "normal" }] } }
+        }));
+        assert!(plain["core"].get("longPressMs").is_none());
+        assert!(plain["core"].get("doublePressMs").is_none());
+        assert!(plain["modules"]["turbo"]["toggleBinding"].get("pressKind").is_none());
     }
 
     // A toggle keeps one binding, or none, under its single legacy key, which

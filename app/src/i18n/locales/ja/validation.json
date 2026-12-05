@@ -32,7 +32,8 @@
     "chordEmpty": "{field} には少なくとも 1 つのキーを含める必要があります",
     "chordUnsupportedKey": "{field} にサポートされていないキーが含まれています: {key}",
     "chordPrimaryKey": "{field} には修飾キー以外のキーをちょうど 1 つ含める必要があります",
-    "inputPath": "{field} には button-1 から button-128、またはサポートされている方向付きの hat-1 から hat-4 を使用する必要があります"
+    "inputPath": "{field} には button-1 から button-128、またはサポートされている方向付きの hat-1 から hat-4 を使用する必要があります",
+    "pressKind": "{field} は long または double である必要があります"
   },
   "pivot": {
     "positionAssistAngles": "{field} には 0 <= 開始角度 < 最大オフセット角度 <= 180 が必要です",
@@ -96,5 +97,10 @@
     "applicationAdded": "{exe} をアプリケーション レジストリに追加しました",
     "seenAppsCleared": "検出したアプリを消去しました",
     "clearSeenAppsFailed": "検出したアプリを消去できませんでした"
+  },
+  "modifiers": {
+    "duplicate": "{field} はほかのモディファイアと同じボタンを宣言しています",
+    "boundAlone": "{field} はモディファイアとして宣言されたボタンに割り当てられており、操作がありません",
+    "notDeclared": "{field} はモディファイアとして宣言されていないボタンを必要としています"
   }
 }

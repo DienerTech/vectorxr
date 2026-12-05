@@ -43,7 +43,10 @@
     "unassignedInput": "未指派的輸入",
     "none": "無",
     "listMore_other": "{first} 或其他 {count} 個",
-    "numbered": "{label}（繫結 {number}）"
+    "numbered": "{label}（繫結 {number}）",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding}（長按）",
+    "doublePress": "{binding}（雙擊）"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews：診斷視覺化",
@@ -74,6 +77,8 @@
   "conflicts": {
     "sharedTitle": "{binding} 被指派了不只一次",
     "sharedMessage": "此輸入已指派給 {actions}。按一下可能會觸發多個動作，或優先順序較高的動作可能會遮蔽另一個動作。此警告不會阻止儲存。",
+    "holdPressKindTitle": "{binding} 無法再按住",
+    "holdPressKindMessage": "{action} 設為按住，但其輸入還有 {bindings}。VectorXR 需要等待判斷是哪種按法，因此按住只會作為短按生效。請改用切換，或使用其他輸入。此警告不會阻止儲存。",
     "duplicateTitle": "{binding} 重複",
     "duplicateMessage": "{action} 多次包含相同的實體輸入。重複的項目是多餘的，執行階段只會使用第一個。",
     "duplicateActions": {

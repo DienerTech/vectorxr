@@ -11,12 +11,20 @@ import {
   startInputDeviceDiscovery,
   stopInputDeviceDiscovery,
 } from '../lib/inputDeviceDiscovery'
-import { preserveBindingSound, type DeviceBinding } from '../lib/model'
+import { isDeclaredModifier, modifierLabel, preserveBindingSound, withBindingModifier, type DeviceBinding, type InputModifier } from '../lib/model'
+import { useConfigStore } from '../stores/configStore'
 import { t, type MessageKey } from '../i18n/index.ts'
 
 const props = defineProps<{
   modelValue: DeviceBinding
+  // Edits a declared modifier itself (Settings > Core) rather than a binding.
+  modifierEditor?: boolean
 }>()
+
+// Pressing a declared modifier while listening, as one presses Shift then B,
+// makes the binding require it and keeps listening for the button.
+const store = useConfigStore()
+const declaredModifiers = computed<InputModifier[]>(() => store.state.config.core.modifiers ?? [])
 
 const emit = defineEmits<{
   'update:modelValue': [value: DeviceBinding]
@@ -253,7 +261,19 @@ async function captureBinding() {
   status.value = t('bindings.device.status.listening', { device: device.deviceName })
 
   try {
-    const binding = await captureDeviceBinding(device.deviceGuid, CAPTURE_TIMEOUT_MS)
+    const heldModifiers: InputModifier[] = []
+    let binding = await captureDeviceBinding(device.deviceGuid, CAPTURE_TIMEOUT_MS)
+    while (binding && !props.modifierEditor && !cancelRequested.value) {
+      const captured: DeviceBinding = { type: 'device', deviceGuid: binding.deviceGuid, inputPath: binding.inputPath }
+      const modifier = declaredModifiers.value.find((declared) => isDeclaredModifier(captured, [declared]))
+      if (!modifier) break
+      // The capture ignores inputs held when it starts, so the modifier, still
+      // held, does not end the next one.
+      if (!heldModifiers.includes(modifier)) heldModifiers.push(modifier)
+      status.value = t('bindings.modifiers.captureHeld', { modifiers: heldModifiers.map(modifierLabel).join(' + ') })
+      const remaining = captureDeadline - Date.now()
+      binding = remaining > 0 ? await captureDeviceBinding(device.deviceGuid, remaining) : null
+    }
     if (!binding) {
       status.value = cancelRequested.value
         ? t('bindings.device.status.canceled')
@@ -261,14 +281,25 @@ async function captureBinding() {
       return
     }
 
-    emit('update:modelValue', preserveBindingSound(props.modelValue, {
+    // A capture records the modifiers held for it, as DCS does: it replaces
+    // those the binding required before on the captured device (a manual pick
+    // keeps them). It reads only that device, so it cannot see a modifier held
+    // on another one: those stay as they were.
+    const capturedDevice = binding.deviceGuid.trim().toLowerCase()
+    const otherDevices = (props.modelValue.modifiers ?? []).filter(
+      (required) => required.deviceGuid.trim().toLowerCase() !== capturedDevice,
+    )
+    let next: DeviceBinding = preserveBindingSound<DeviceBinding>(props.modelValue, {
       type: 'device',
       deviceGuid: binding.deviceGuid,
       productGuid: binding.productGuid,
       deviceName: binding.deviceName,
       inputPath: binding.inputPath,
       inputLabel: binding.inputLabel,
-    }))
+    })
+    delete next.modifiers
+    for (const modifier of [...otherDevices, ...heldModifiers]) next = withBindingModifier(next, modifier, true)
+    emit('update:modelValue', next)
     status.value = t('bindings.device.status.captured', { device: binding.deviceName, input: translatedInputLabel(binding.inputPath) || binding.inputLabel })
   } catch (error) {
     status.value = errorText(error, t('bindings.device.status.captureFailed'))

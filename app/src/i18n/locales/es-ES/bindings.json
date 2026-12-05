@@ -10,6 +10,15 @@
     "modifiers": "Modificadores",
     "primaryKey": "Tecla principal"
   },
+  "pressKind": {
+    "label": "Pulsación",
+    "normal": "Pulsación normal",
+    "long": "Pulsación larga",
+    "double": "Doble pulsación",
+    "hint": "Una pulsación larga o doble es una asignación propia: un mismo botón puede llevar una pulsación normal, una larga y una doble.",
+    "longHint": "Actúa cuando la entrada se ha mantenido {ms} ms, hasta que se suelta. Una asignación normal en la misma entrada actúa entonces al soltar, como una pulsación corta.",
+    "doubleHint": "Actúa en la segunda pulsación, si empieza en los {ms} ms siguientes a la primera liberación, hasta que se suelta. Una asignación normal en la misma entrada espera entonces ese tiempo y actúa como una pulsación corta."
+  },
   "sound": {
     "playOnFire": "Reproducir un sonido cuando se ejecute esta acción",
     "playOnTransition": "Reproducir un sonido al activar / desactivar",
@@ -106,5 +115,26 @@
       "assigned": "Asignado {device} / {input} manualmente."
     },
     "listFailed": "No se pudo obtener la lista de joysticks."
+  },
+  "modifiers": {
+    "heading": "Modificadores de asignaciones",
+    "description": "Declara botones de dispositivo como modificadores, como en DCS: una asignación puede exigir que se mantengan pulsados, y un mismo botón lleva dos acciones (B, y Shift + B). Una asignación solo actúa con los modificadores que exige pulsados, y no mientras otro modificador esté pulsado. Un modificador no tiene acción propia.",
+    "add": "Añadir modificador",
+    "none": "No hay modificadores declarados. Cada asignación actúa con su propio botón o teclas.",
+    "numbered": "Modificador {number}",
+    "required": "Exige pulsado",
+    "requiredHint": "La asignación solo actúa con estos modificadores pulsados, y no mientras otro modificador esté pulsado. Mientras escucha, pulsa un modificador antes del botón para marcarlo.",
+    "manage": "Gestionar modificadores",
+    "noneDeclaredHint": "No hay modificadores declarados. Un modificador permite que un botón tenga dos acciones, como en DCS.",
+    "boundAloneTitle": "Este botón es un modificador",
+    "boundAloneBody": "Un modificador no tiene acción propia, así que esta asignación nunca actúa. Elige otro botón o quita el botón de los modificadores en Configuración.",
+    "captureHeld": "Modificador pulsado: {modifiers}. Ahora pulsa el botón."
+  },
+  "pressTiming": {
+    "heading": "Pulsaciones largas y dobles",
+    "description": "Cuánto mantener un botón para una pulsación larga, y en cuánto tiempo volver a pulsarlo para una doble. Una asignación normal en un botón que también tiene una asignación larga o doble espera estos tiempos y luego actúa como una pulsación corta.",
+    "long": "Umbral de pulsación larga",
+    "double": "Ventana de doble pulsación",
+    "ms": "{ms} ms"
   }
 }

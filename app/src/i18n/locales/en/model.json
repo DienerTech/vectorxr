@@ -44,7 +44,10 @@
     "none": "None",
     "listMore_one": "{first} or {count} other",
     "listMore_other": "{first} or {count} others",
-    "numbered": "{label} (binding {number})"
+    "numbered": "{label} (binding {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (long press)",
+    "doublePress": "{binding} (double press)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: diagnostic visualization",
@@ -75,6 +78,8 @@
   "conflicts": {
     "sharedTitle": "{binding} is assigned more than once",
     "sharedMessage": "This input is assigned to {actions}. A press may trigger multiple actions, or a higher-priority action may shadow another. This warning does not block saving.",
+    "holdPressKindTitle": "{binding} can no longer be held",
+    "holdPressKindMessage": "{action} is set to Hold, but its input also has {bindings}. VectorXR waits to know which press it was, so the hold acts only as a short press. Use a toggle, or another input. This warning does not block saving.",
     "duplicateTitle": "{binding} is duplicated",
     "duplicateMessage": "{action} contains the same physical input more than once. The duplicate is redundant and only the first copy is used at runtime.",
     "duplicateActions": {

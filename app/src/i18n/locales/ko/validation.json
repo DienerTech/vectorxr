@@ -32,7 +32,8 @@
     "chordEmpty": "{field}에는 키가 하나 이상 포함되어야 합니다",
     "chordUnsupportedKey": "{field}에 지원되지 않는 키가 포함되어 있습니다: {key}",
     "chordPrimaryKey": "{field}에는 보조키가 아닌 키가 정확히 하나 포함되어야 합니다",
-    "inputPath": "{field}은(는) button-1부터 button-128까지 또는 지원되는 방향과 함께 hat-1부터 hat-4까지를 사용해야 합니다"
+    "inputPath": "{field}은(는) button-1부터 button-128까지 또는 지원되는 방향과 함께 hat-1부터 hat-4까지를 사용해야 합니다",
+    "pressKind": "{field}은(는) long 또는 double이어야 합니다"
   },
   "pivot": {
     "positionAssistAngles": "{field}에는 0 <= 시작 각도 < 전체 오프셋 각도 <= 180 조건이 필요합니다",
@@ -96,5 +97,10 @@
     "applicationAdded": "{exe}을(를) 애플리케이션 레지스트리에 추가했습니다",
     "seenAppsCleared": "감지된 앱을 지웠습니다",
     "clearSeenAppsFailed": "감지된 앱을 지우지 못했습니다"
+  },
+  "modifiers": {
+    "duplicate": "{field}이(가) 다른 모디파이어와 같은 버튼을 지정합니다",
+    "boundAlone": "{field}이(가) 모디파이어로 지정된 버튼에 있으며, 모디파이어에는 동작이 없습니다",
+    "notDeclared": "{field}이(가) 모디파이어로 지정되지 않은 버튼을 요구합니다"
   }
 }

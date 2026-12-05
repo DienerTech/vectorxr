@@ -32,7 +32,8 @@
     "chordEmpty": "{field} must include at least one key",
     "chordUnsupportedKey": "{field} contains unsupported key: {key}",
     "chordPrimaryKey": "{field} must include exactly one non-modifier key",
-    "inputPath": "{field} must use button-1 through button-128 or hat-1 through hat-4 with a supported direction"
+    "inputPath": "{field} must use button-1 through button-128 or hat-1 through hat-4 with a supported direction",
+    "pressKind": "{field} must be long or double"
   },
   "pivot": {
     "positionAssistAngles": "{field} requires 0 <= start angle < full-offset angle <= 180",
@@ -97,5 +98,10 @@
     "applicationAdded": "{exe} added to the application registry",
     "seenAppsCleared": "Seen apps cleared",
     "clearSeenAppsFailed": "Failed to clear seen apps"
+  },
+  "modifiers": {
+    "duplicate": "{field} declares the same button as another modifier",
+    "boundAlone": "{field} is on a button declared a modifier, which has no action of its own",
+    "notDeclared": "{field} requires a button that is not declared a modifier"
   }
 }

@@ -10,6 +10,15 @@
     "modifiers": "Zusatztasten",
     "primaryKey": "Haupttaste"
   },
+  "pressKind": {
+    "label": "Druck",
+    "normal": "Normaler Druck",
+    "long": "Langer Druck",
+    "double": "Doppeldruck",
+    "hint": "Ein langer Druck oder Doppeldruck ist eine eigene Belegung: Eine Taste kann einen normalen, einen langen und einen Doppeldruck tragen.",
+    "longHint": "Wirkt, sobald die Eingabe {ms} ms gehalten wurde, bis sie losgelassen wird. Eine normale Belegung derselben Eingabe wirkt dann beim Loslassen, als kurzer Druck.",
+    "doubleHint": "Wirkt beim zweiten Druck, wenn er innerhalb von {ms} ms nach dem ersten Loslassen beginnt, bis er losgelassen wird. Eine normale Belegung derselben Eingabe wartet dann so lange und wirkt als kurzer Druck."
+  },
   "sound": {
     "playOnFire": "Sound abspielen, wenn diese Aktion ausgelöst wird",
     "playOnTransition": "Sound beim Aktivieren/Deaktivieren abspielen",
@@ -106,5 +115,26 @@
       "assigned": "{device} / {input} manuell zugewiesen."
     },
     "listFailed": "Joystick-Geräte konnten nicht aufgelistet werden."
+  },
+  "modifiers": {
+    "heading": "Belegungsmodifikatoren",
+    "description": "Legen Sie Gerätetasten als Modifikatoren fest, wie in DCS: Eine Belegung kann dann verlangen, dass sie gehalten werden, sodass eine Taste zwei Aktionen trägt (B und Shift + B). Eine Belegung wirkt nur, wenn die verlangten Modifikatoren gehalten werden, und nicht, solange ein anderer Modifikator gehalten wird. Ein Modifikator hat keine eigene Aktion.",
+    "add": "Modifikator hinzufügen",
+    "none": "Kein Modifikator festgelegt. Jede Belegung wirkt auf ihre eigene Taste.",
+    "numbered": "Modifikator {number}",
+    "required": "Muss gehalten werden",
+    "requiredHint": "Die Belegung wirkt nur, wenn diese Modifikatoren gehalten werden, und nicht, solange ein anderer Modifikator gehalten wird. Drücken Sie beim Zuhören einen Modifikator vor der Taste, um ihn anzukreuzen.",
+    "manage": "Modifikatoren verwalten",
+    "noneDeclaredHint": "Kein Modifikator festgelegt. Mit einem Modifikator trägt eine Taste zwei Aktionen, wie in DCS.",
+    "boundAloneTitle": "Diese Taste ist ein Modifikator",
+    "boundAloneBody": "Ein Modifikator hat keine eigene Aktion, daher wirkt diese Belegung nie. Wählen Sie eine andere Taste oder entfernen Sie die Taste in den Einstellungen aus den Modifikatoren.",
+    "captureHeld": "Modifikator gehalten: {modifiers}. Drücken Sie jetzt die Taste."
+  },
+  "pressTiming": {
+    "heading": "Lange und doppelte Drücke",
+    "description": "Wie lange eine Taste für einen langen Druck gehalten wird und wie schnell sie für einen Doppeldruck erneut gedrückt wird. Eine normale Belegung auf einer Taste, die auch eine lange oder doppelte Belegung hat, wartet darauf und wirkt dann als kurzer Druck.",
+    "long": "Schwelle für langen Druck",
+    "double": "Fenster für Doppeldruck",
+    "ms": "{ms} ms"
   }
 }

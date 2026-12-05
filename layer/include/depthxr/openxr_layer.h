@@ -31,6 +31,8 @@
 #include "depthxr/effects.h"
 #include "depthxr/external_status.h"
 #include "depthxr/head_prediction.h"
+#include "depthxr/input_modifiers.h"
+#include "depthxr/input_press_kinds.h"
 #include "depthxr/logger.h"
 #include "depthxr/quadviews_frame_cache.h"
 #include "depthxr/quadviews_recovery.h"
@@ -849,7 +851,14 @@ class OpenXrLayer {
     void SubmitKeptVulkanBridgeReleasesLocked();
     void PollQuadViewsDiagnosticVisualizationToggle();
     void ResetQuadViewsDiagnosticVisualizationState();
+    // Whether a binding reads down: its input acts (PollInputBindingActs),
+    // pressed as its press kind requires (input_press_kinds.h).
     bool PollInputBindingDown(const InputBinding& binding);
+    // Whether a binding's input acts: held, with the modifiers it requires
+    // held and no other declared modifier held (input_modifiers.h).
+    bool PollInputBindingActs(const InputBinding& binding);
+    // Whether an input is held (a device's diagnostics logged), modifiers aside.
+    bool PollInputDown(const InputBinding& binding);
     // A toggle's list: the first of its bindings held down (its label and
     // sound say what acted), or null. Every binding is polled each time, so
     // each device's reconnection and diagnostics keep running.
@@ -1524,6 +1533,12 @@ class OpenXrLayer {
     // device instead of flooding the session log with the same HRESULT.
     std::mutex input_binding_diagnostic_mutex_;
     std::unordered_map<std::string, InputBindingDiagnosticLogState> input_binding_diagnostic_states_;
+    // Whether each binding acts for the press under way (input_modifiers.h).
+    std::mutex input_modifier_latch_mutex_;
+    ModifierLatch input_modifier_latch_;
+    // The long and double presses read so far (input_press_kinds.h).
+    std::mutex input_press_kind_mutex_;
+    PressKindTracker input_press_kinds_;
     ConfigDocument config_;
     bool has_loaded_config_{false};
     uint64_t config_generation_{0};

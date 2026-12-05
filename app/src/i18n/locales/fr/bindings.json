@@ -10,6 +10,15 @@
     "modifiers": "Modificateurs",
     "primaryKey": "Touche principale"
   },
+  "pressKind": {
+    "label": "Appui",
+    "normal": "Appui normal",
+    "long": "Appui long",
+    "double": "Double appui",
+    "hint": "Un appui long ou un double appui est une affectation à part entière : un même bouton peut porter un appui normal, un appui long et un double appui.",
+    "longHint": "Agit une fois l'entrée maintenue {ms} ms, jusqu'à son relâchement. Une affectation normale sur la même entrée agit alors au relâchement, comme un appui court.",
+    "doubleHint": "Agit au second appui, s'il commence dans les {ms} ms qui suivent le premier relâchement, jusqu'à son relâchement. Une affectation normale sur la même entrée attend alors ce délai, et agit comme un appui court."
+  },
   "sound": {
     "playOnFire": "Jouer un son lorsque cette action se déclenche",
     "playOnTransition": "Jouer un son à l'activation / désactivation",
@@ -106,5 +115,26 @@
       "assigned": "{device} / {input} affecté manuellement."
     },
     "listFailed": "Impossible de lister les joysticks."
+  },
+  "modifiers": {
+    "heading": "Modificateurs d'affectation",
+    "description": "Déclarez des boutons de périphérique comme modificateurs, comme dans DCS : une affectation peut alors exiger qu'ils soient maintenus, et un même bouton porte deux actions (B, et Shift + B). Une affectation n'agit qu'avec les modificateurs qu'elle exige maintenus, et pas pendant qu'un autre modificateur est maintenu. Un modificateur n'a pas d'action propre.",
+    "add": "Ajouter un modificateur",
+    "none": "Aucun modificateur déclaré. Chaque affectation agit sur son propre bouton ou ses touches.",
+    "numbered": "Modificateur {number}",
+    "required": "Exige maintenu",
+    "requiredHint": "L'affectation n'agit qu'avec ces modificateurs maintenus, et pas pendant qu'un autre modificateur est maintenu. Pendant l'écoute, appuyez sur un modificateur avant le bouton pour le cocher.",
+    "manage": "Gérer les modificateurs",
+    "noneDeclaredHint": "Aucun modificateur déclaré. Un modificateur permet à un même bouton de porter deux actions, comme dans DCS.",
+    "boundAloneTitle": "Ce bouton est un modificateur",
+    "boundAloneBody": "Un modificateur n'a pas d'action propre : cette affectation n'agit donc jamais. Choisissez un autre bouton, ou retirez ce bouton des modificateurs dans les Paramètres.",
+    "captureHeld": "Modificateur maintenu : {modifiers}. Appuyez maintenant sur le bouton."
+  },
+  "pressTiming": {
+    "heading": "Appuis longs et doubles appuis",
+    "description": "Combien de temps maintenir un bouton pour un appui long, et en combien de temps l'appuyer de nouveau pour un double appui. Une affectation normale sur un bouton qui a aussi une affectation longue ou double attend ces délais, puis agit comme un appui court.",
+    "long": "Seuil d'appui long",
+    "double": "Fenêtre de double appui",
+    "ms": "{ms} ms"
   }
 }

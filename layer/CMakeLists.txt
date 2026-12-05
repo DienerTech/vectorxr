@@ -3,6 +3,8 @@ add_library(
     STATIC
     src/config_parser.cpp
     src/input_devices.cpp
+    src/input_modifiers.cpp
+    src/input_press_kinds.cpp
     src/quadviews_compose.cpp
     src/quadviews_sizing.cpp
     src/framegen_plan.cpp
@@ -997,6 +999,14 @@ if(DEPTHXR_BUILD_TESTS)
     add_test(NAME depthxr_layer_tests COMMAND depthxr_layer_tests)
     # About 5 s on hosted CI; a hang must not hold the runner for its 25 minutes.
     set_tests_properties(depthxr_layer_tests PROPERTIES TIMEOUT 120)
+    add_executable(depthxr_input_modifier_tests tests/input_modifier_tests.cpp)
+    target_link_libraries(depthxr_input_modifier_tests PRIVATE depthxr_core)
+    add_test(NAME depthxr_input_modifier_tests COMMAND depthxr_input_modifier_tests)
+    set_tests_properties(depthxr_input_modifier_tests PROPERTIES TIMEOUT 10)
+    add_executable(depthxr_input_press_kind_tests tests/input_press_kind_tests.cpp)
+    target_link_libraries(depthxr_input_press_kind_tests PRIVATE depthxr_core)
+    add_test(NAME depthxr_input_press_kind_tests COMMAND depthxr_input_press_kind_tests)
+    set_tests_properties(depthxr_input_press_kind_tests PROPERTIES TIMEOUT 10)
     add_executable(depthxr_head_prediction_tests tests/head_prediction_tests.cpp)
     target_link_libraries(depthxr_head_prediction_tests PRIVATE depthxr_core)
     add_test(NAME depthxr_head_prediction_tests COMMAND depthxr_head_prediction_tests)
@@ -1082,6 +1092,8 @@ if(DEPTHXR_BUILD_TESTS)
         depthxr_spacewarp_probe_tests
         depthxr_layer_tests
         depthxr_head_prediction_tests
+        depthxr_input_modifier_tests
+        depthxr_input_press_kind_tests
         depthxr_turbo_trace_tests
         depthxr_turbo_recovery_tests
         depthxr_runtime_relay_tests

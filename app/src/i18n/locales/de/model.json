@@ -44,7 +44,10 @@
     "none": "Keine",
     "listMore_one": "{first} oder {count} weitere",
     "listMore_other": "{first} oder {count} weitere",
-    "numbered": "{label} (Belegung {number})"
+    "numbered": "{label} (Belegung {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (langer Druck)",
+    "doublePress": "{binding} (Doppeldruck)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: Diagnosevisualisierung",
@@ -75,6 +78,8 @@
   "conflicts": {
     "sharedTitle": "{binding} ist mehrfach zugewiesen",
     "sharedMessage": "Diese Eingabe ist {actions} zugewiesen. Ein Druck kann mehrere Aktionen auslösen, oder eine Aktion mit höherer Priorität kann eine andere überdecken. Diese Warnung verhindert das Speichern nicht.",
+    "holdPressKindTitle": "{binding} kann nicht mehr gehalten werden",
+    "holdPressKindMessage": "{action} ist auf Halten gestellt, aber seine Eingabe hat auch {bindings}. VectorXR wartet, bis klar ist, welcher Druck es war, daher wirkt das Halten nur als kurzer Druck. Verwenden Sie einen Umschalter oder eine andere Eingabe. Diese Warnung verhindert das Speichern nicht.",
     "duplicateTitle": "{binding} ist doppelt vorhanden",
     "duplicateMessage": "{action} enthält dieselbe physische Eingabe mehrfach. Das Duplikat ist überflüssig, und zur Laufzeit wird nur die erste Kopie verwendet.",
     "duplicateActions": {

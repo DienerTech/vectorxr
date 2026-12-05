@@ -1,5 +1,5 @@
 import { formatList, t } from '../i18n/index.ts'
-import type { CoreConfig, DepthXRProfileConfig, DepthXRSettings, FrameGenProfileConfig, FrameGenSettings, InputBinding, MirrorProfileConfig, MirrorSettings, PivotViewControls, PivotXRProfileConfig, PivotXRSettings, QuadViewsProfileConfig, QuadViewsSettings, RegisteredApplication, VectorXRConfig } from './model'
+import type { CoreConfig, DepthXRProfileConfig, DepthXRSettings, FrameGenProfileConfig, FrameGenSettings, InputBinding, InputModifier, MirrorProfileConfig, MirrorSettings, PivotViewControls, PivotXRProfileConfig, PivotXRSettings, QuadViewsProfileConfig, QuadViewsSettings, RegisteredApplication, VectorXRConfig } from './model'
 
 // Runtime value imports from './model' are avoided so node:test can load this
 // module directly; keep these lists in sync with model.ts.
@@ -37,6 +37,14 @@ function validateCoreConfig(core: CoreConfig): string[] {
 
   if (typeof core.trackSeenApps !== 'boolean') {
     errors.push(t('validation.field.boolean', { field: 'core.trackSeenApps' }))
+  }
+
+  // Bounds the layer clamps to (model.ts longPressMsRange, doublePressMsRange).
+  for (const [name, low, high] of [['longPressMs', 200, 2000], ['doublePressMs', 100, 1000]] as const) {
+    const value = core[name]
+    if (value !== undefined && (!Number.isInteger(value) || value < low || value > high)) {
+      errors.push(t('validation.field.integerBetween', { field: `core.${name}`, min: low, max: high }))
+    }
   }
 
   if (!Number.isFinite(core.sound.volume) || core.sound.volume < 0 || core.sound.volume > 100) {
@@ -136,6 +144,71 @@ function validateInputBinding(prefix: string, binding: InputBinding): string[] {
   }
 
   return [...errors, ...validateSoundFeedback(prefix, binding)]
+}
+
+// Binding modifiers (core.modifiers): each a device button, declared once.
+// The press kinds every binding may carry are checked with them.
+// A declared modifier has no action of its own, so no binding may sit on one,
+// and a binding may require only declared modifiers.
+function sameModifierInput(left: { deviceGuid: string; inputPath: string }, right: { deviceGuid: string; inputPath: string }): boolean {
+  return left.deviceGuid.trim().toLowerCase() === right.deviceGuid.trim().toLowerCase() &&
+    left.inputPath.trim().toLowerCase() === right.inputPath.trim().toLowerCase()
+}
+
+function validateDeclaredModifiers(modifiers: InputModifier[]): string[] {
+  const errors: string[] = []
+  modifiers.forEach((modifier, index) => {
+    const prefix = `core.modifiers[${index}]`
+    if (!modifier.deviceGuid.trim()) errors.push(t('validation.field.required', { field: prefix + '.deviceGuid' }))
+    if (!modifier.inputPath.trim()) errors.push(t('validation.field.required', { field: prefix + '.inputPath' }))
+    else if (!deviceInputPathPattern.test(modifier.inputPath.trim())) errors.push(t('validation.binding.inputPath', { field: prefix + '.inputPath' }))
+    if (modifier.deviceGuid.trim() && modifiers.slice(0, index).some((other) => sameModifierInput(other, modifier))) {
+      errors.push(t('validation.modifiers.duplicate', { field: prefix }))
+    }
+  })
+  return errors
+}
+
+// Every binding under `value` with its path (the objects whose type is
+// keyboard or device).
+function collectBindings(value: unknown, path: string, out: { path: string; binding: InputBinding }[]): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => collectBindings(item, `${path}[${index}]`, out))
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  const record = value as Record<string, unknown>
+  if (record.type === 'keyboard' || record.type === 'device') {
+    out.push({ path, binding: record as unknown as InputBinding })
+    return
+  }
+  for (const [key, item] of Object.entries(record)) {
+    collectBindings(item, path ? `${path}.${key}` : key, out)
+  }
+}
+
+function validateBindingModifiers(config: VectorXRConfig): string[] {
+  const declared = config.core.modifiers ?? []
+  const errors = validateDeclaredModifiers(declared)
+  const bindings: { path: string; binding: InputBinding }[] = []
+  collectBindings({ osd: config.core.osd, screenshot: config.core.screenshot }, 'core', bindings)
+  collectBindings(config.modules, 'modules', bindings)
+  for (const { path, binding } of bindings) {
+    if (binding.type === 'none') continue
+    if (binding.pressKind !== undefined && binding.pressKind !== 'long' && binding.pressKind !== 'double') {
+      errors.push(t('validation.binding.pressKind', { field: path + '.pressKind' }))
+    }
+    if (binding.type === 'device' && binding.deviceGuid.trim() && declared.some((modifier) => sameModifierInput(modifier, binding))) {
+      errors.push(t('validation.modifiers.boundAlone', { field: path }))
+    }
+    for (const required of binding.modifiers ?? []) {
+      if (!declared.some((modifier) => sameModifierInput(modifier, required))) {
+        errors.push(t('validation.modifiers.notDeclared', { field: path + '.modifiers' }))
+        break
+      }
+    }
+  }
+  return errors
 }
 
 function validateInputBindings(prefix: string, bindings: InputBinding[]): string[] {
@@ -759,6 +832,7 @@ export function validateConfig(config: VectorXRConfig): string[] {
   }
 
   errors.push(...validateCoreConfig(config.core))
+  errors.push(...validateBindingModifiers(config))
   errors.push(...validateApplications(config.applications))
   errors.push(...validateDepthXRSettings('modules.depthxr.defaults.', config.modules.depthxr.defaults))
   errors.push(...validateInputBindings('modules.depthxr.bindings.toggleEnabledBindings', config.modules.depthxr.bindings.toggleEnabledBindings))

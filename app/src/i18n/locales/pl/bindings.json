@@ -10,6 +10,15 @@
     "modifiers": "Modyfikatory",
     "primaryKey": "Klawisz główny"
   },
+  "pressKind": {
+    "label": "Naciśnięcie",
+    "normal": "Zwykłe naciśnięcie",
+    "long": "Długie naciśnięcie",
+    "double": "Podwójne naciśnięcie",
+    "hint": "Długie lub podwójne naciśnięcie to osobne przypisanie: jeden przycisk może mieć zwykłe, długie i podwójne naciśnięcie.",
+    "longHint": "Działa, gdy wejście jest przytrzymane przez {ms} ms, aż do zwolnienia. Zwykłe przypisanie na tym samym wejściu działa wtedy przy zwolnieniu, jako krótkie naciśnięcie.",
+    "doubleHint": "Działa przy drugim naciśnięciu, jeśli zacznie się w ciągu {ms} ms od pierwszego zwolnienia, aż do zwolnienia. Zwykłe przypisanie na tym samym wejściu czeka wtedy tyle czasu i działa jako krótkie naciśnięcie."
+  },
   "sound": {
     "playOnFire": "Odtwórz dźwięk po wywołaniu tej akcji",
     "playOnTransition": "Odtwórz dźwięk przy aktywacji / dezaktywacji",
@@ -110,5 +119,26 @@
       "assigned": "Ręcznie przypisano {device} / {input}."
     },
     "listFailed": "Nie udało się wyświetlić listy joysticków."
+  },
+  "modifiers": {
+    "heading": "Modyfikatory przypisań",
+    "description": "Oznacz przyciski urządzeń jako modyfikatory, jak w DCS: przypisanie może wtedy wymagać ich przytrzymania, a jeden przycisk niesie dwie akcje (B oraz Shift + B). Przypisanie działa tylko z przytrzymanymi modyfikatorami, których wymaga, i nie działa, gdy przytrzymany jest inny modyfikator. Modyfikator nie ma własnej akcji.",
+    "add": "Dodaj modyfikator",
+    "none": "Nie oznaczono żadnego modyfikatora. Każde przypisanie działa na własnym przycisku lub klawiszach.",
+    "numbered": "Modyfikator {number}",
+    "required": "Wymaga przytrzymania",
+    "requiredHint": "Przypisanie działa tylko z tymi modyfikatorami przytrzymanymi, i nie działa, gdy przytrzymany jest inny modyfikator. Podczas nasłuchiwania naciśnij modyfikator przed przyciskiem, aby go zaznaczyć.",
+    "manage": "Zarządzaj modyfikatorami",
+    "noneDeclaredHint": "Nie oznaczono żadnego modyfikatora. Modyfikator pozwala przypisać jednemu przyciskowi dwie akcje, jak w DCS.",
+    "boundAloneTitle": "Ten przycisk jest modyfikatorem",
+    "boundAloneBody": "Modyfikator nie ma własnej akcji, więc to przypisanie nigdy nie działa. Wybierz inny przycisk lub usuń ten przycisk z modyfikatorów w Ustawieniach.",
+    "captureHeld": "Przytrzymany modyfikator: {modifiers}. Teraz naciśnij przycisk."
+  },
+  "pressTiming": {
+    "heading": "Długie i podwójne naciśnięcia",
+    "description": "Jak długo trzymać przycisk dla długiego naciśnięcia i jak szybko nacisnąć go ponownie dla podwójnego. Zwykłe przypisanie na przycisku, który ma też przypisanie długie lub podwójne, czeka na te czasy, a potem działa jako krótkie naciśnięcie.",
+    "long": "Próg długiego naciśnięcia",
+    "double": "Okno podwójnego naciśnięcia",
+    "ms": "{ms} ms"
   }
 }
