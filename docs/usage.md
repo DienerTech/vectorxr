@@ -105,6 +105,7 @@ While you're here:
 - **Sound Feedback** sets the master volume for the activate/deactivate cues you can attach to
   bindings; **Test** plays a sample.
 - **Binding Modifiers** declares joystick or HOTAS buttons as modifiers, as DCS does with a shift button, so one button can carry two actions. See [Binding modifiers](#binding-modifiers).
+- **Long and double presses** sets how long a button is held for a long press and how soon it is pressed again for a double press. See [Long and double presses](#long-and-double-presses).
 - **Config Files** moves your full configuration between machines or backs it up with
   **Import Config** / **Export Config**, shows where it is stored, and **Reset to Default**
   rebuilds the config and clears discovery data.
@@ -1148,6 +1149,26 @@ How bindings act once modifiers are declared:
 - Keyboard bindings follow the same rules: a keyboard binding can require a device modifier, and does not act while another modifier is held.
 
 With no modifier declared, every binding acts exactly as before. Removing a modifier from the list also removes it from every binding that required it.
+
+## Long and double presses
+
+A binding can act on a long press or a double press of its button or keys, instead of a normal press. With them, one button carries up to three actions: **B**, **B** long and **B** double. They combine with modifiers: **Shift + B** long is a binding of its own too.
+
+1. Open the binding, and next to **Binding Type**, set **Press** to **Long press** or **Double press**.
+2. Click **Save Changes**.
+
+How each press kind acts:
+
+- **Long press** acts once the button has been held for the long-press threshold (500 ms by default), and stays active until the button is released.
+- **Double press** acts on the second press, if it starts within the double-press window (300 ms by default) after the first one is released. It stays active until that second press is released.
+- **Normal press**, on a button that has no long or double binding, acts at once, as before.
+- **Normal press**, on a button that also has a long or double binding, waits to know which press it was. It acts when the button is released before the long-press threshold, or once the double-press window has passed with no second press. It then acts as a short press.
+
+A button and its modifiers count as one input here: a long binding on **Shift + B** does not delay **B**, and a long binding on **B** does not delay **Shift + B**.
+
+Because a normal binding on such a button acts only as a short press, it can no longer be held. A Pivot activation or a Quick View set to **Hold** on a button that also has a long or double binding works as a short press only, and the app warns about it. Set that binding to **Toggle**, move it to another button, or make the hold itself the long press: a long-press binding stays active while the button is held.
+
+**Settings** > **Long and double presses** sets the long-press threshold (200 to 2000 ms) and the double-press window (100 to 1000 ms) for every binding.
 
 ## On-Screen Display
 
