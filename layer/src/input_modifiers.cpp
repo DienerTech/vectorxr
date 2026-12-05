@@ -32,31 +32,6 @@ std::string ModifierKey(const InputModifier& modifier) {
     return LowerCase(modifier.device_guid) + '/' + modifier.input_path;
 }
 
-// One key per binding as the latch tells them apart: its input and the set
-// of modifiers it requires (in any order, GUIDs in any case).
-std::string LatchKey(const InputBinding& binding) {
-    std::string key;
-    if (binding.type == InputBindingType::Device) {
-        key = "device:" + LowerCase(binding.device_guid) + '/' + binding.input_path;
-    } else {
-        key = "keyboard:";
-        for (const std::string& key_name : binding.chord) {
-            key += LowerCase(key_name) + '+';
-        }
-    }
-    std::vector<std::string> modifiers;
-    modifiers.reserve(binding.modifiers.size());
-    for (const InputModifier& modifier : binding.modifiers) {
-        modifiers.push_back(ModifierKey(modifier));
-    }
-    std::sort(modifiers.begin(), modifiers.end());
-    modifiers.erase(std::unique(modifiers.begin(), modifiers.end()), modifiers.end());
-    for (const std::string& modifier : modifiers) {
-        key += '|' + modifier;
-    }
-    return key;
-}
-
 } // namespace
 
 bool SameModifierInput(const InputModifier& lhs, const InputModifier& rhs) {
@@ -80,6 +55,29 @@ bool SameModifierSet(const std::vector<InputModifier>& lhs, const std::vector<In
         });
     };
     return contains_all(lhs, rhs) && contains_all(rhs, lhs);
+}
+
+std::string BindingInputKey(const InputBinding& binding) {
+    std::string key;
+    if (binding.type == InputBindingType::Device) {
+        key = "device:" + LowerCase(binding.device_guid) + '/' + binding.input_path;
+    } else {
+        key = "keyboard:";
+        for (const std::string& key_name : binding.chord) {
+            key += LowerCase(key_name) + '+';
+        }
+    }
+    std::vector<std::string> modifiers;
+    modifiers.reserve(binding.modifiers.size());
+    for (const InputModifier& modifier : binding.modifiers) {
+        modifiers.push_back(ModifierKey(modifier));
+    }
+    std::sort(modifiers.begin(), modifiers.end());
+    modifiers.erase(std::unique(modifiers.begin(), modifiers.end()), modifiers.end());
+    for (const std::string& modifier : modifiers) {
+        key += '|' + modifier;
+    }
+    return key;
 }
 
 InputBinding ModifierBinding(const InputModifier& modifier) {
@@ -124,7 +122,7 @@ bool ModifierLatch::Acts(const InputBinding& binding,
                          const std::vector<InputModifier>& declared,
                          const std::function<bool(const InputModifier&)>& modifier_down,
                          Clock::time_point now) {
-    std::string key = LatchKey(binding);
+    std::string key = BindingInputKey(binding);
     if (!input_down) {
         pressed_.erase(key);
         return false;

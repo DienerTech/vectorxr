@@ -40,6 +40,14 @@ enum class InputBindingType {
     Device,
 };
 
+// How a binding's input must be pressed for it to act (input_press_kinds.h):
+// a plain press, held past the long-press threshold, or pressed twice.
+enum class PressKind {
+    Normal,
+    Long,
+    Double,
+};
+
 enum class QuadViewsTrackingMode {
     Head,
     Eye,
@@ -83,6 +91,9 @@ struct InputBinding {
     SoundFeedback sound;
     // The declared modifiers this binding requires held; empty: none.
     std::vector<InputModifier> modifiers;
+    // Part of the binding's identity, as its modifiers are: B, B long and
+    // Shift+B double are three bindings.
+    PressKind press_kind{PressKind::Normal};
 };
 
 struct OsdSettings {
@@ -164,6 +175,10 @@ struct CoreSettings {
     // The device buttons declared modifiers; none: every binding reads as
     // its own input alone (input_modifiers.h).
     std::vector<InputModifier> modifiers;
+    // Long presses act after this long held; a double press's second press
+    // must start within this long of the first's release (input_press_kinds.h).
+    int long_press_ms{500};
+    int double_press_ms{300};
 };
 
 struct DepthXrSettingsOverride {

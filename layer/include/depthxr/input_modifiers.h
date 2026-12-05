@@ -32,6 +32,10 @@ bool IsDeclaredModifier(const InputBinding& binding, const std::vector<InputModi
 bool SameModifierSet(const std::vector<InputModifier>& lhs, const std::vector<InputModifier>& rhs);
 // A device binding that reads the modifier's input.
 InputBinding ModifierBinding(const InputModifier& modifier);
+// One key per binding input as the modifiers tell bindings apart: its input
+// and the set of modifiers it requires (in any order, GUIDs in any case).
+// Press kinds aside: B and B long share a key.
+std::string BindingInputKey(const InputBinding& binding);
 
 // Whether a binding whose own input reads `input_down` acts, given the
 // declared modifiers and a reader for whether a modifier is held. The reader

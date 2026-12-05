@@ -1857,6 +1857,8 @@ bool SameSettings(const ResolvedRuntimeConfig& lhs, const ResolvedRuntimeConfig&
            lhs.core.log_retention_files == rhs.core.log_retention_files &&
            lhs.core.track_seen_apps == rhs.core.track_seen_apps &&
            SameModifierSet(lhs.core.modifiers, rhs.core.modifiers) &&
+           lhs.core.long_press_ms == rhs.core.long_press_ms &&
+           lhs.core.double_press_ms == rhs.core.double_press_ms &&
            lhs.depthxr.enabled == rhs.depthxr.enabled &&
            NearlyEqual(lhs.depthxr.stereo_boost, rhs.depthxr.stereo_boost) &&
            NearlyEqual(lhs.depthxr.convergence, rhs.depthxr.convergence) &&
@@ -1921,7 +1923,8 @@ bool SameInputBinding(const InputBinding& lhs, const InputBinding& rhs) {
            lhs.sound.enabled == rhs.sound.enabled &&
            lhs.sound.activate_sound == rhs.sound.activate_sound &&
            lhs.sound.deactivate_sound == rhs.sound.deactivate_sound &&
-           SameModifierSet(lhs.modifiers, rhs.modifiers);
+           SameModifierSet(lhs.modifiers, rhs.modifiers) &&
+           lhs.press_kind == rhs.press_kind;
 }
 
 bool SameInputBindings(const std::vector<InputBinding>& lhs, const std::vector<InputBinding>& rhs) {
@@ -1970,7 +1973,23 @@ bool SamePivotActivationSet(const PivotXrResolvedSettings& lhs, const PivotXrRes
     return true;
 }
 
+std::string InputLabel(const InputBinding& binding);
+
 std::string BindingLabel(const InputBinding& binding) {
+    const std::string label = InputLabel(binding);
+    switch (binding.press_kind) {
+    case PressKind::Long:
+        return label + " (long)";
+    case PressKind::Double:
+        return label + " (double)";
+    case PressKind::Normal:
+        break;
+    }
+    return label;
+}
+
+// The binding's input, the modifiers it requires first.
+std::string InputLabel(const InputBinding& binding) {
     // The modifiers it requires come first, as DCS names them: Shift + B.
     std::string modifiers;
     for (const InputModifier& modifier : binding.modifiers) {
@@ -2150,8 +2169,19 @@ const InputBinding* OpenXrLayer::PollInputBindingsDown(const std::vector<InputBi
 
 bool OpenXrLayer::PollInputBindingDown(const InputBinding& binding) {
     // Every feature reads its bindings here, so the modifiers' rules
-    // (input_modifiers.h) apply to all of them alike. Without modifiers
-    // declared or required this is the input's own state.
+    // (input_modifiers.h) and the press kinds' (input_press_kinds.h) apply to
+    // all of them alike. With neither in use this is the input's own state.
+    const bool acts = PollInputBindingActs(binding);
+    std::scoped_lock press_lock(input_press_kind_mutex_);
+    if (binding.press_kind == PressKind::Normal && input_press_kinds_.Idle()) {
+        return acts;
+    }
+    const CoreSettings& core = resolved_settings_.core;
+    const PressTimings timings{std::chrono::milliseconds(core.long_press_ms), std::chrono::milliseconds(core.double_press_ms)};
+    return input_press_kinds_.Reads(binding, acts, timings);
+}
+
+bool OpenXrLayer::PollInputBindingActs(const InputBinding& binding) {
     const std::vector<InputModifier>& declared = resolved_settings_.core.modifiers;
     const bool input_down = PollInputDown(binding);
     if (binding.modifiers.empty() && declared.empty()) {
@@ -12975,6 +13005,13 @@ void OpenXrLayer::RefreshResolvedSettings() {
     // turns off with the Enhancements.
     if (!resolved_settings_.core.enabled) {
         resolved_settings_.core.osd.enabled = false;
+    }
+    // The long and double bindings an input has are learned as they are
+    // read; new settings (a new config or session, rare) start that over.
+    // Not only when SameSettings differs: it leaves out the OSD's bindings.
+    {
+        std::scoped_lock press_lock(input_press_kind_mutex_);
+        input_press_kinds_.Reset();
     }
     // OpenXR Toolkit below VectorXR holds every release back until its next
     // xrEndFrame, then releases every swapchain it held, and writes its

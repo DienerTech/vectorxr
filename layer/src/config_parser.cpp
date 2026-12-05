@@ -676,6 +676,30 @@ bool ParseInputModifiers(const JsonValue& value, std::string_view field, std::ve
     return true;
 }
 
+// A binding's optional pressKind (input_press_kinds.h); absent: normal.
+bool ParsePressKind(const JsonValue::Object& object, PressKind& out, std::string& error) {
+    const auto it = object.find("pressKind");
+    if (it == object.end()) {
+        return true;
+    }
+    if (!it->second.IsString()) {
+        error = "inputBinding.pressKind must be a string";
+        return false;
+    }
+    const std::string& kind = it->second.AsString();
+    if (kind == "normal") {
+        out = PressKind::Normal;
+    } else if (kind == "long") {
+        out = PressKind::Long;
+    } else if (kind == "double") {
+        out = PressKind::Double;
+    } else {
+        error = "inputBinding.pressKind must be one of: normal, long, double";
+        return false;
+    }
+    return true;
+}
+
 bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& error) {
     const JsonValue::Object* object = RequireObject(value, "inputBinding", error);
     if (!object) {
@@ -703,7 +727,7 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
     }
 
     if (out.type == InputBindingType::Keyboard) {
-        static const std::unordered_set<std::string> allowed = {"type", "chord", "sound", "modifiers"};
+        static const std::unordered_set<std::string> allowed = {"type", "chord", "sound", "modifiers", "pressKind"};
         NoteUnknownKeys(*object, allowed);
 
         const auto chord_it = object->find("chord");
@@ -740,10 +764,10 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
             return false;
         }
 
-        return true;
+        return ParsePressKind(*object, out.press_kind, error);
     }
 
-    static const std::unordered_set<std::string> allowed = {"type", "deviceGuid", "inputPath", "productGuid", "deviceName", "inputLabel", "sound", "modifiers"};
+    static const std::unordered_set<std::string> allowed = {"type", "deviceGuid", "inputPath", "productGuid", "deviceName", "inputLabel", "sound", "modifiers", "pressKind"};
     NoteUnknownKeys(*object, allowed);
 
     if (!ReadRequiredString(*object, "deviceGuid", out.device_guid, error) ||
@@ -783,7 +807,7 @@ bool ParseInputBinding(const JsonValue& value, InputBinding& out, std::string& e
         return false;
     }
 
-    return true;
+    return ParsePressKind(*object, out.press_kind, error);
 }
 
 bool ParseInputBindings(const JsonValue::Object& object,
@@ -946,6 +970,8 @@ bool ParseCoreSettings(const JsonValue::Object& object, CoreSettings& out, std::
         "sound",
         "screenshot",
         "modifiers",
+        "longPressMs",
+        "doublePressMs",
     };
 
     NoteUnknownKeys(object, allowed);
@@ -978,6 +1004,20 @@ bool ParseCoreSettings(const JsonValue::Object& object, CoreSettings& out, std::
     if (const auto it = object.find("modifiers"); it != object.end() &&
         !ParseInputModifiers(it->second, "core.modifiers", out.modifiers, error)) {
         return false;
+    }
+    std::optional<int> long_press_ms;
+    std::optional<int> double_press_ms;
+    if (!ReadOptionalInt(object, "longPressMs", long_press_ms, error) ||
+        !ReadOptionalInt(object, "doublePressMs", double_press_ms, error)) {
+        return false;
+    }
+    // Bounds the app offers too: shorter would take plain presses for long or
+    // double ones, longer would leave a normal binding waiting for good.
+    if (long_press_ms.has_value()) {
+        out.long_press_ms = std::clamp(*long_press_ms, 200, 2000);
+    }
+    if (double_press_ms.has_value()) {
+        out.double_press_ms = std::clamp(*double_press_ms, 100, 1000);
     }
     if (const auto it = object.find("osd"); it != object.end()) {
         const auto* osd = RequireObject(it->second, "core.osd", error);
