@@ -5,7 +5,7 @@ import DeviceBindingEditor from './DeviceBindingEditor.vue'
 import { t } from '../i18n/index.ts'
 import { pickSoundFile, playTestSound } from '../lib/commands'
 import { errorText } from '../lib/errors'
-import { bindingRequiresModifier, defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, isDeclaredModifier, keyboardBindingKeyGroups, keyboardModifierKeys, modifierLabel, preserveBindingSound, withBindingModifier, type InputBinding, type InputModifier, type SoundFeedback } from '../lib/model'
+import { bindingRequiresModifier, defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, isDeclaredModifier, keyboardBindingKeyGroups, keyboardModifierKeys, modifierLabel, preserveBindingSound, withBindingModifier, defaultDoublePressMs, defaultLongPressMs, withPressKind, type InputBinding, type InputModifier, type PressKind, type SoundFeedback } from '../lib/model'
 import { useConfigStore } from '../stores/configStore'
 
 const props = defineProps<{
@@ -50,6 +50,27 @@ function toggleRequiredModifier(modifier: InputModifier, enabled: boolean) {
 
   emit('update:modelValue', withBindingModifier(props.modelValue, modifier, enabled))
 }
+
+// Normal, long or double press: B and B long are two bindings (Settings >
+// Core sets the durations).
+const pressKind = computed({
+  get: () => (props.modelValue.type === 'none' ? '' : props.modelValue.pressKind ?? ''),
+  set: (kind: PressKind | '') => {
+    if (props.modelValue.type === 'none') {
+      return
+    }
+
+    emit('update:modelValue', withPressKind(props.modelValue, kind || undefined))
+  },
+})
+
+const pressKindHint = computed(() => {
+  if (props.modelValue.type === 'none' || !props.modelValue.pressKind) return ''
+  const core = store.state.config.core
+  return props.modelValue.pressKind === 'long'
+    ? t('bindings.pressKind.longHint', { ms: core.longPressMs ?? defaultLongPressMs })
+    : t('bindings.pressKind.doubleHint', { ms: core.doublePressMs ?? defaultDoublePressMs })
+})
 
 const soundError = ref('')
 
@@ -177,7 +198,18 @@ function toggleModifier(modifier: string, enabled: boolean) {
           <option value="device">{{ t('bindings.editor.types.device') }}</option>
         </select>
       </label>
+
+      <label v-if="modelValue.type !== 'none'" class="block">
+        <span class="mb-1.5 block text-sm font-medium">{{ t('bindings.pressKind.label') }}</span>
+        <select v-model="pressKind" class="app-input w-full rounded-[0.75rem] px-4 py-2.5" :title="t('bindings.pressKind.hint')">
+          <option value="">{{ t('bindings.pressKind.normal') }}</option>
+          <option value="long">{{ t('bindings.pressKind.long') }}</option>
+          <option value="double">{{ t('bindings.pressKind.double') }}</option>
+        </select>
+      </label>
     </div>
+
+    <p v-if="pressKindHint" class="mt-2 text-xs leading-5 text-muted">{{ pressKindHint }}</p>
 
     <div v-if="modelValue.type === 'none'" class="mt-4 rounded-[0.75rem] border border-dashed px-4 py-3 text-sm surface-panel-strong">
       {{ noneText || t('bindings.editor.noneText') }}

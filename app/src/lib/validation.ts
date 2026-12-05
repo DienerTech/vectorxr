@@ -39,6 +39,14 @@ function validateCoreConfig(core: CoreConfig): string[] {
     errors.push(t('validation.field.boolean', { field: 'core.trackSeenApps' }))
   }
 
+  // Bounds the layer clamps to (model.ts longPressMsRange, doublePressMsRange).
+  for (const [name, low, high] of [['longPressMs', 200, 2000], ['doublePressMs', 100, 1000]] as const) {
+    const value = core[name]
+    if (value !== undefined && (!Number.isInteger(value) || value < low || value > high)) {
+      errors.push(t('validation.field.integerBetween', { field: `core.${name}`, min: low, max: high }))
+    }
+  }
+
   if (!Number.isFinite(core.sound.volume) || core.sound.volume < 0 || core.sound.volume > 100) {
     errors.push(between('core.sound.volume', 0, 100))
   }
@@ -139,6 +147,7 @@ function validateInputBinding(prefix: string, binding: InputBinding): string[] {
 }
 
 // Binding modifiers (core.modifiers): each a device button, declared once.
+// The press kinds every binding may carry are checked with them.
 // A declared modifier has no action of its own, so no binding may sit on one,
 // and a binding may require only declared modifiers.
 function sameModifierInput(left: { deviceGuid: string; inputPath: string }, right: { deviceGuid: string; inputPath: string }): boolean {
@@ -186,6 +195,9 @@ function validateBindingModifiers(config: VectorXRConfig): string[] {
   collectBindings(config.modules, 'modules', bindings)
   for (const { path, binding } of bindings) {
     if (binding.type === 'none') continue
+    if (binding.pressKind !== undefined && binding.pressKind !== 'long' && binding.pressKind !== 'double') {
+      errors.push(t('validation.binding.pressKind', { field: path + '.pressKind' }))
+    }
     if (binding.type === 'device' && binding.deviceGuid.trim() && declared.some((modifier) => sameModifierInput(modifier, binding))) {
       errors.push(t('validation.modifiers.boundAlone', { field: path }))
     }

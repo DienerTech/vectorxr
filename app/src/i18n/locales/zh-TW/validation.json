@@ -32,7 +32,8 @@
     "chordEmpty": "{field} 必須包含至少一個按鍵",
     "chordUnsupportedKey": "{field} 包含不支援的按鍵：{key}",
     "chordPrimaryKey": "{field} 必須剛好包含一個非輔助按鍵",
-    "inputPath": "{field} 必須使用 button-1 到 button-128，或 hat-1 到 hat-4 並搭配支援的方向"
+    "inputPath": "{field} 必須使用 button-1 到 button-128，或 hat-1 到 hat-4 並搭配支援的方向",
+    "pressKind": "{field} 必須為 long 或 double"
   },
   "pivot": {
     "positionAssistAngles": "{field} 需要 0 <= 起始角度 < 完整偏移角度 <= 180",

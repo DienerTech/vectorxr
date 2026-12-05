@@ -32,7 +32,8 @@
     "chordEmpty": "{field}에는 키가 하나 이상 포함되어야 합니다",
     "chordUnsupportedKey": "{field}에 지원되지 않는 키가 포함되어 있습니다: {key}",
     "chordPrimaryKey": "{field}에는 보조키가 아닌 키가 정확히 하나 포함되어야 합니다",
-    "inputPath": "{field}은(는) button-1부터 button-128까지 또는 지원되는 방향과 함께 hat-1부터 hat-4까지를 사용해야 합니다"
+    "inputPath": "{field}은(는) button-1부터 button-128까지 또는 지원되는 방향과 함께 hat-1부터 hat-4까지를 사용해야 합니다",
+    "pressKind": "{field}은(는) long 또는 double이어야 합니다"
   },
   "pivot": {
     "positionAssistAngles": "{field}에는 0 <= 시작 각도 < 전체 오프셋 각도 <= 180 조건이 필요합니다",

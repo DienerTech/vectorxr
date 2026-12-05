@@ -68,12 +68,27 @@ export interface InputModifier {
   inputLabel?: string
 }
 
+// How a binding's input must be pressed: held past the long-press threshold,
+// or pressed twice within the double-press window (Settings > Core). Absent:
+// a normal press. Part of the binding's identity, like its modifiers: B, B
+// long and Shift + B double are three bindings. A normal binding on an input
+// that also has a long or double binding waits to know which press it was,
+// then acts as a short press (it can no longer be held).
+export type PressKind = 'long' | 'double'
+export const pressKinds: readonly PressKind[] = ['long', 'double']
+
+export const defaultLongPressMs = 500
+export const defaultDoublePressMs = 300
+export const longPressMsRange = { min: 200, max: 2000 } as const
+export const doublePressMsRange = { min: 100, max: 1000 } as const
+
 export interface KeyboardBinding {
   type: 'keyboard'
   chord: string[]
   sound?: SoundFeedback
   // The declared modifiers it requires held; absent: none.
   modifiers?: InputModifier[]
+  pressKind?: PressKind
 }
 
 export interface DeviceBinding {
@@ -85,6 +100,7 @@ export interface DeviceBinding {
   inputLabel?: string
   sound?: SoundFeedback
   modifiers?: InputModifier[]
+  pressKind?: PressKind
 }
 
 export interface NoneBinding {
@@ -94,16 +110,33 @@ export interface NoneBinding {
 export type InputBinding = NoneBinding | KeyboardBinding | DeviceBinding
 
 // Replacing the physical input must not reset per-binding audio preferences,
-// nor the modifiers the binding requires.
+// nor the modifiers the binding requires, nor its press kind.
 export function preserveBindingSound<T extends InputBinding>(current: InputBinding, replacement: T): T {
   if (current.type === 'none' || replacement.type === 'none') {
     return replacement
   }
 
-  const next = { ...replacement } as T & { sound?: SoundFeedback; modifiers?: InputModifier[] }
+  const next = { ...replacement } as T & { sound?: SoundFeedback; modifiers?: InputModifier[]; pressKind?: PressKind }
   if (current.sound) next.sound = { ...current.sound }
   if (current.modifiers?.length) next.modifiers = current.modifiers.map((modifier) => ({ ...modifier }))
+  if (current.pressKind) next.pressKind = current.pressKind
   return next
+}
+
+// The binding with `kind` as its press kind; no key for a normal press.
+export function withPressKind<T extends KeyboardBinding | DeviceBinding>(binding: T, kind: PressKind | undefined): T {
+  const next = { ...binding }
+  if (kind) next.pressKind = kind
+  else delete next.pressKind
+  return next
+}
+
+export function normalizePressKind(value: unknown): PressKind | undefined {
+  return pressKinds.includes(value as PressKind) ? (value as PressKind) : undefined
+}
+
+function samePressKind(left: KeyboardBinding | DeviceBinding, right: KeyboardBinding | DeviceBinding): boolean {
+  return (left.pressKind ?? null) === (right.pressKind ?? null)
 }
 
 // The same physical input: device GUIDs compare without regard to case.
@@ -385,6 +418,10 @@ export interface CoreConfig {
   sound: SoundSettings
   // Device buttons declared binding modifiers; absent: none.
   modifiers?: InputModifier[]
+  // Long-press threshold and double-press window, in ms; absent: the
+  // defaults (defaultLongPressMs, defaultDoublePressMs).
+  longPressMs?: number
+  doublePressMs?: number
 }
 
 export interface RegisteredApplication {
@@ -1835,22 +1872,28 @@ export function normalizeInputBinding(value: unknown, fallback: InputBinding): I
   const sound = normalizeSoundFeedback(source.sound)
 
   const modifiers = normalizeInputModifiers(source.modifiers ?? (fallback.type !== 'none' ? fallback.modifiers : undefined))
+  const pressKind = normalizePressKind(source.pressKind ?? (fallback.type !== 'none' ? fallback.pressKind : undefined))
 
   if (source.type === 'device') {
-    return withOptionalModifiers(withOptionalSound({
+    return withOptionalPressKind(withOptionalModifiers(withOptionalSound({
       type: 'device',
       deviceGuid: normalizeString(source.deviceGuid, fallback.type === 'device' ? fallback.deviceGuid : ''),
       inputPath: normalizeString(source.inputPath, fallback.type === 'device' ? fallback.inputPath : 'button-1'),
       productGuid: normalizeString(source.productGuid, fallback.type === 'device' ? fallback.productGuid ?? '' : ''),
       deviceName: normalizeString(source.deviceName, fallback.type === 'device' ? fallback.deviceName ?? '' : ''),
       inputLabel: normalizeString(source.inputLabel, fallback.type === 'device' ? fallback.inputLabel ?? '' : ''),
-    }, sound), modifiers)
+    }, sound), modifiers), pressKind)
   }
 
-  return withOptionalModifiers(withOptionalSound({
+  return withOptionalPressKind(withOptionalModifiers(withOptionalSound({
     type: 'keyboard',
     chord: normalizeKeyboardChord(source.chord, fallback.type === 'keyboard' ? fallback.chord : ['F8']),
-  }, sound), modifiers)
+  }, sound), modifiers), pressKind)
+}
+
+// A normal press keeps no `pressKind` key, so configs stay as they were.
+function withOptionalPressKind<T extends KeyboardBinding | DeviceBinding>(binding: T, pressKind: PressKind | undefined): T {
+  return pressKind ? { ...binding, pressKind } : binding
 }
 
 // Bindings without modifiers keep no `modifiers` list, so configs that never
@@ -1940,8 +1983,8 @@ export function bindingsShareInput(left: InputBinding, right: InputBinding): boo
     return false
   }
 
-  // B and Shift+B never act together.
-  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? [])) {
+  // B and Shift+B never act together, nor do B and B long.
+  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? []) || !samePressKind(left, right)) {
     return false
   }
 
@@ -1975,8 +2018,8 @@ export function bindingsMatchRuntimeActivation(left: InputBinding, right: InputB
   if (left.type === 'none' || right.type === 'none' || left.type !== right.type) {
     return false
   }
-  // B and Shift+B are two activations, as the layer reads them.
-  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? [])) {
+  // B, Shift+B and B long are three activations, as the layer reads them.
+  if (!sameModifierSet(left.modifiers ?? [], right.modifiers ?? []) || !samePressKind(left, right)) {
     return false
   }
 
@@ -1998,11 +2041,16 @@ export function sameModifierSet(left: InputModifier[], right: InputModifier[]): 
     right.every((modifier) => left.some((other) => sameModifierInput(other, modifier)))
 }
 
-// The binding's label, the modifiers it requires first (Shift + B).
+// The binding's label, the modifiers it requires first and its press kind
+// after (Shift + B (long press)).
 export function bindingLabel(binding: InputBinding): string {
-  const label = inputOnlyLabel(binding)
-  if (binding.type === 'none' || !binding.modifiers?.length) return label
-  return t('model.binding.withModifiers', { modifiers: binding.modifiers.map(modifierLabel).join(' + '), binding: label })
+  if (binding.type === 'none') return inputOnlyLabel(binding)
+  const label = binding.modifiers?.length
+    ? t('model.binding.withModifiers', { modifiers: binding.modifiers.map(modifierLabel).join(' + '), binding: inputOnlyLabel(binding) })
+    : inputOnlyLabel(binding)
+  if (binding.pressKind === 'long') return t('model.binding.longPress', { binding: label })
+  if (binding.pressKind === 'double') return t('model.binding.doublePress', { binding: label })
+  return label
 }
 
 function inputOnlyLabel(binding: InputBinding): string {
@@ -2035,6 +2083,8 @@ interface SavedBindingAssignment {
   id: string
   label: string
   binding: InputBinding
+  // Acts while held (a Pivot or Quick View activation set to Hold).
+  hold?: boolean
 }
 
 function pushBindingAssignments(
@@ -2042,14 +2092,20 @@ function pushBindingAssignments(
   id: string,
   label: string,
   bindings: InputBinding[],
+  holds: boolean[] = [],
 ) {
   bindings.forEach((binding, index) => {
     assignments.push({
       id: `${id}.${index}`,
       label: bindings.length > 1 ? t('model.binding.numbered', { label, number: index + 1 }) : label,
       binding,
+      ...(holds[index] ? { hold: true } : {}),
     })
   })
+}
+
+function pushActivationAssignments(assignments: SavedBindingAssignment[], id: string, label: string, activations: PivotActivationBinding[]) {
+  pushBindingAssignments(assignments, id, label, activations.map((item) => item.binding), activations.map((item) => item.behavior === 'hold'))
 }
 
 
@@ -2077,30 +2133,39 @@ function savedBindingAssignments(config: VectorXRConfig): SavedBindingAssignment
     pushBindingAssignments(assignments, `${prefix}.down`, t('model.actions.nudgeDown', params), set.settings.pitchDownBindings)
     pushBindingAssignments(assignments, `${prefix}.center`, t('model.actions.nudgeCenter', params), set.settings.centerBindings)
   })
-  pushBindingAssignments(assignments, 'pivot.default.activate', t('model.actions.defaultActivate'), pivot.activationBindings.map((item) => item.binding))
+  pushActivationAssignments(assignments, 'pivot.default.activate', t('model.actions.defaultActivate'), pivot.activationBindings)
   pushBindingAssignments(assignments, 'pivot.default.set-origin', t('model.actions.defaultSetOrigin'), pivot.setOriginBindings)
   pushBindingAssignments(assignments, 'pivot.default.release-origin', t('model.actions.defaultReleaseOrigin'), pivot.releaseOriginBindings)
 
   pivot.viewControls.quickViews.forEach((quickView) => {
-    pushBindingAssignments(assignments, `pivot.default.quick-view.${quickView.id}`, t('model.actions.defaultQuickView', { view: quickView.name }), quickView.activationBindings.map((item) => item.binding))
+    pushActivationAssignments(assignments, `pivot.default.quick-view.${quickView.id}`, t('model.actions.defaultQuickView', { view: quickView.name }), quickView.activationBindings)
   })
 
   pivot.profiles.forEach((profile, index) => {
     const context = profile.name.trim() || t('model.actions.profileNumbered', { number: index + 1 })
     const params = { profile: context }
-    pushBindingAssignments(assignments, `pivot.${profile.id}.activate`, t('model.actions.profileActivate', params), profile.activationBindings.map((item) => item.binding))
+    pushActivationAssignments(assignments, `pivot.${profile.id}.activate`, t('model.actions.profileActivate', params), profile.activationBindings)
     pushBindingAssignments(assignments, `pivot.${profile.id}.set-origin`, t('model.actions.profileSetOrigin', params), profile.setOriginBindings)
     pushBindingAssignments(assignments, `pivot.${profile.id}.release-origin`, t('model.actions.profileReleaseOrigin', params), profile.releaseOriginBindings)
 
     profile.viewControls.quickViews.forEach((quickView) => {
-      pushBindingAssignments(assignments, `pivot.${profile.id}.quick-view.${quickView.id}`, t('model.actions.profileQuickView', { profile: context, view: quickView.name }), quickView.activationBindings.map((item) => item.binding))
+      pushActivationAssignments(assignments, `pivot.${profile.id}.quick-view.${quickView.id}`, t('model.actions.profileQuickView', { profile: context, view: quickView.name }), quickView.activationBindings)
     })
   })
 
   return assignments
 }
 
+// One key per binding: B, Shift + B and B long are three.
 function bindingInputKey(binding: InputBinding): string | null {
+  const input = pressInputKey(binding)
+  if (!input || binding.type === 'none' || !binding.pressKind) return input
+  return `${input}#${binding.pressKind}`
+}
+
+// One key per input as the press kinds share it: its input and the modifiers
+// it requires (B and B long share one; Shift + B has another).
+function pressInputKey(binding: InputBinding): string | null {
   if (binding.type === 'none') return null
   // B and Shift+B are two inputs.
   const modifiers = (binding.modifiers ?? [])
@@ -2132,7 +2197,7 @@ export function savedBindingConflictWarnings(
     groups.set(key, [...(groups.get(key) ?? []), assignment])
   }
 
-  return [...groups.entries()]
+  const shared = [...groups.entries()]
     .filter(([key, assignments]) => (
       focusKeys.has(key) &&
       assignments.length > 1 &&
@@ -2143,6 +2208,38 @@ export function savedBindingConflictWarnings(
       title: t('model.conflicts.sharedTitle', { binding: bindingLabel(assignments[0].binding) }),
       message: t('model.conflicts.sharedMessage', { actions: formatList(assignments.map((assignment) => assignment.label)) }),
     }))
+  return [...shared, ...holdPressKindWarnings(config, focusBindings)]
+}
+
+// A binding set to Hold on an input that also has a long or double binding
+// can no longer be held: it waits to know which press it was, then acts as a
+// short press. Shown where the hold or one of those bindings is edited.
+export function holdPressKindWarnings(config: VectorXRConfig, focusBindings: InputBinding[]): PivotBindingWarning[] {
+  const focusBindingSet = new Set(focusBindings)
+  const byInput = new Map<string, SavedBindingAssignment[]>()
+  for (const assignment of savedBindingAssignments(config)) {
+    const key = pressInputKey(assignment.binding)
+    if (!key) continue
+    byInput.set(key, [...(byInput.get(key) ?? []), assignment])
+  }
+
+  const warnings: PivotBindingWarning[] = []
+  for (const assignments of byInput.values()) {
+    const variants = assignments.filter((assignment) => assignment.binding.type !== 'none' && assignment.binding.pressKind)
+    if (variants.length === 0) continue
+    const holds = assignments.filter((assignment) => assignment.hold && assignment.binding.type !== 'none' && !assignment.binding.pressKind)
+    for (const hold of holds) {
+      if (!focusBindingSet.has(hold.binding) && !variants.some((variant) => focusBindingSet.has(variant.binding))) continue
+      warnings.push({
+        title: t('model.conflicts.holdPressKindTitle', { binding: bindingLabel(hold.binding) }),
+        message: t('model.conflicts.holdPressKindMessage', {
+          action: hold.label,
+          bindings: formatList(variants.map((variant) => bindingLabel(variant.binding))),
+        }),
+      })
+    }
+  }
+  return warnings
 }
 
 function firstSharedBinding(left: InputBinding[], right: InputBinding[]): InputBinding | undefined {
@@ -2357,6 +2454,8 @@ function normalizeVectorXRConfig(value: unknown): VectorXRConfig {
       osd: normalizeOsdSettings(core.osd),
       screenshot: normalizeScreenshotSettings(core.screenshot),
       ...optionalModifiers(normalizeInputModifiers(core.modifiers)),
+      ...optionalDuration('longPressMs', core.longPressMs, longPressMsRange),
+      ...optionalDuration('doublePressMs', core.doublePressMs, doublePressMsRange),
     },
     applications,
     modules: {
@@ -2545,6 +2644,12 @@ export function normalizeConfig(config: unknown): VectorXRConfig {
 
 function optionalModifiers(modifiers: InputModifier[]): { modifiers?: InputModifier[] } {
   return modifiers.length > 0 ? { modifiers } : {}
+}
+
+// A press duration as the layer bounds it; absent (the default) when unset.
+function optionalDuration<K extends 'longPressMs' | 'doublePressMs'>(key: K, value: unknown, range: { min: number; max: number }): Partial<Record<K, number>> {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return {}
+  return { [key]: Math.min(range.max, Math.max(range.min, Math.round(value))) } as Partial<Record<K, number>>
 }
 
 export function cloneConfig(config: VectorXRConfig): VectorXRConfig {

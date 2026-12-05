@@ -10,6 +10,15 @@
     "modifiers": "Modificadores",
     "primaryKey": "Tecla principal"
   },
+  "pressKind": {
+    "label": "Pulsación",
+    "normal": "Pulsación normal",
+    "long": "Pulsación larga",
+    "double": "Doble pulsación",
+    "hint": "Una pulsación larga o doble es una asignación propia: un mismo botón puede llevar una pulsación normal, una larga y una doble.",
+    "longHint": "Actúa cuando la entrada se ha mantenido {ms} ms, hasta que se suelta. Una asignación normal en la misma entrada actúa entonces al soltar, como una pulsación corta.",
+    "doubleHint": "Actúa en la segunda pulsación, si empieza en los {ms} ms siguientes a la primera liberación, hasta que se suelta. Una asignación normal en la misma entrada espera entonces ese tiempo y actúa como una pulsación corta."
+  },
   "sound": {
     "playOnFire": "Reproducir un sonido cuando se ejecute esta acción",
     "playOnTransition": "Reproducir un sonido al activar / desactivar",
@@ -120,5 +129,12 @@
     "boundAloneTitle": "Este botón es un modificador",
     "boundAloneBody": "Un modificador no tiene acción propia, así que esta asignación nunca actúa. Elige otro botón o quita el botón de los modificadores en Configuración.",
     "captureHeld": "Modificador pulsado: {modifiers}. Ahora pulsa el botón."
+  },
+  "pressTiming": {
+    "heading": "Pulsaciones largas y dobles",
+    "description": "Cuánto mantener un botón para una pulsación larga, y en cuánto tiempo volver a pulsarlo para una doble. Una asignación normal en un botón que también tiene una asignación larga o doble espera estos tiempos y luego actúa como una pulsación corta.",
+    "long": "Umbral de pulsación larga",
+    "double": "Ventana de doble pulsación",
+    "ms": "{ms} ms"
   }
 }
