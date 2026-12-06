@@ -1,4 +1,11 @@
 {
   "version": 1,
-  "tiers": []
+  "tiers": [
+    {
+      "label": "Backers",
+      "names": [
+        "Lucky812"
+      ]
+    }
+  ]
 }
