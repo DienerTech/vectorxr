@@ -9,6 +9,9 @@ app/src-tauri/resources/vectorxr-layer/
 *.suo
 *.VC.db
 *.VC.opendb
+*.obj
+*.pdb
+*.ilk
 *.nupkg
 .tmp/
 libraries/
@@ -33,3 +36,4 @@ local-signing/
 
 # scratch dir for user logs
 logs/
+turbo-trace-tests/
