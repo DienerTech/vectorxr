@@ -10,6 +10,15 @@
     "modifiers": "Modificadores",
     "primaryKey": "Tecla principal"
   },
+  "pressKind": {
+    "label": "Toque",
+    "normal": "Toque normal",
+    "long": "Toque longo",
+    "double": "Toque duplo",
+    "hint": "Um toque longo ou duplo é uma atribuição própria: um mesmo botão pode ter um toque normal, um longo e um duplo.",
+    "longHint": "Age quando a entrada é mantida por {ms} ms, até ser solta. Uma atribuição normal na mesma entrada passa a agir ao soltar, como um toque curto.",
+    "doubleHint": "Age no segundo toque, se ele começar até {ms} ms após a primeira liberação, até ser solto. Uma atribuição normal na mesma entrada passa a esperar esse tempo e age como um toque curto."
+  },
   "sound": {
     "playOnFire": "Reproduzir um som quando esta ação for disparada",
     "playOnTransition": "Reproduzir um som ao ativar / desativar",
@@ -106,5 +115,26 @@
       "assigned": "{device} / {input} atribuído manualmente."
     },
     "listFailed": "Falha ao listar os dispositivos de joystick."
+  },
+  "modifiers": {
+    "heading": "Modificadores de atalhos",
+    "description": "Declare botões de dispositivo como modificadores, como no DCS: um atalho pode então exigir que eles fiquem pressionados, e um mesmo botão leva duas ações (B, e Shift + B). Um atalho só age com os modificadores que exige pressionados, e não enquanto outro modificador estiver pressionado. Um modificador não tem ação própria.",
+    "add": "Adicionar modificador",
+    "none": "Nenhum modificador declarado. Cada atalho age no próprio botão ou teclas.",
+    "numbered": "Modificador {number}",
+    "required": "Exige pressionado",
+    "requiredHint": "O atalho só age com esses modificadores pressionados, e não enquanto outro modificador estiver pressionado. Durante a escuta, pressione um modificador antes do botão para marcá-lo.",
+    "manage": "Gerenciar modificadores",
+    "noneDeclaredHint": "Nenhum modificador declarado. Um modificador permite que um botão tenha duas ações, como no DCS.",
+    "boundAloneTitle": "Este botão é um modificador",
+    "boundAloneBody": "Um modificador não tem ação própria, então este atalho nunca age. Escolha outro botão ou remova o botão dos modificadores nas Configurações.",
+    "captureHeld": "Modificador pressionado: {modifiers}. Agora pressione o botão."
+  },
+  "pressTiming": {
+    "heading": "Toques longos e duplos",
+    "description": "Quanto tempo segurar um botão para um toque longo, e em quanto tempo pressioná-lo de novo para um toque duplo. Uma atribuição normal em um botão que também tem uma atribuição longa ou dupla espera por esses tempos e depois age como um toque curto.",
+    "long": "Limite do toque longo",
+    "double": "Janela do toque duplo",
+    "ms": "{ms} ms"
   }
 }

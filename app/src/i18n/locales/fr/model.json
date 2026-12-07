@@ -44,7 +44,10 @@
     "none": "Aucune",
     "listMore_one": "{first} ou {count} autre",
     "listMore_other": "{first} ou {count} autres",
-    "numbered": "{label} (affectation {number})"
+    "numbered": "{label} (affectation {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (appui long)",
+    "doublePress": "{binding} (double appui)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews : visualisation de diagnostic",
@@ -75,6 +78,8 @@
   "conflicts": {
     "sharedTitle": "{binding} est affecté plusieurs fois",
     "sharedMessage": "Cette entrée est affectée à {actions}. Un appui peut déclencher plusieurs actions, ou une action plus prioritaire peut en masquer une autre. Cet avertissement n'empêche pas l'enregistrement.",
+    "holdPressKindTitle": "{binding} ne peut plus être maintenu",
+    "holdPressKindMessage": "{action} est réglé sur Maintenir, mais son entrée porte aussi {bindings}. VectorXR attend de savoir de quel appui il s'agit : le maintien n'agit donc que comme un appui court. Utilisez une bascule, ou une autre entrée. Cet avertissement n'empêche pas l'enregistrement.",
     "duplicateTitle": "{binding} est en double",
     "duplicateMessage": "{action} contient la même entrée physique plusieurs fois. Le doublon est redondant et seule la première copie est utilisée à l'exécution.",
     "duplicateActions": {

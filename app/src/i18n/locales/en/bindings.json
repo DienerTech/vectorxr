@@ -10,6 +10,15 @@
     "modifiers": "Modifiers",
     "primaryKey": "Primary Key"
   },
+  "pressKind": {
+    "label": "Press",
+    "normal": "Normal press",
+    "long": "Long press",
+    "double": "Double press",
+    "hint": "A long or double press is a binding of its own: one button can carry a normal, a long and a double press.",
+    "longHint": "Acts once the input has been held for {ms} ms, until it is released. A normal binding on the same input then acts when released, as a short press.",
+    "doubleHint": "Acts on the second press, if it starts within {ms} ms of the first release, until it is released. A normal binding on the same input then waits that long, and acts as a short press."
+  },
   "sound": {
     "playOnFire": "Play a sound when this action fires",
     "playOnTransition": "Play a sound on activate / deactivate",
@@ -106,5 +115,26 @@
       "assigned": "Assigned {device} / {input} manually."
     },
     "listFailed": "Failed to list joystick devices."
+  },
+  "modifiers": {
+    "heading": "Binding modifiers",
+    "description": "Declare device buttons as modifiers, as in DCS: a binding can then require them held, so one button carries two actions (B, and Shift + B). A binding acts only with the modifiers it requires held, and not while another modifier is held. A modifier has no action of its own.",
+    "add": "Add modifier",
+    "none": "No modifier declared. Every binding acts on its own button or keys.",
+    "numbered": "Modifier {number}",
+    "required": "Requires held",
+    "requiredHint": "The binding acts only with these modifiers held, and not while another modifier is held. While listening, press a modifier before the button to tick it.",
+    "manage": "Manage modifiers",
+    "noneDeclaredHint": "No modifier declared. A modifier lets one button carry two actions, as in DCS.",
+    "boundAloneTitle": "This button is a modifier",
+    "boundAloneBody": "A modifier has no action of its own, so this binding never acts. Choose another button, or remove the button from the modifiers in Settings.",
+    "captureHeld": "Modifier held: {modifiers}. Now press the button."
+  },
+  "pressTiming": {
+    "heading": "Long and double presses",
+    "description": "How long to hold a button for a long press, and how soon to press it again for a double press. A normal binding on a button that also has a long or double binding waits for these, then acts as a short press.",
+    "long": "Long-press threshold",
+    "double": "Double-press window",
+    "ms": "{ms} ms"
   }
 }

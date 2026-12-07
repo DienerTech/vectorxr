@@ -32,7 +32,8 @@
     "chordEmpty": "{field} 必須包含至少一個按鍵",
     "chordUnsupportedKey": "{field} 包含不支援的按鍵：{key}",
     "chordPrimaryKey": "{field} 必須剛好包含一個非輔助按鍵",
-    "inputPath": "{field} 必須使用 button-1 到 button-128，或 hat-1 到 hat-4 並搭配支援的方向"
+    "inputPath": "{field} 必須使用 button-1 到 button-128，或 hat-1 到 hat-4 並搭配支援的方向",
+    "pressKind": "{field} 必須為 long 或 double"
   },
   "pivot": {
     "positionAssistAngles": "{field} 需要 0 <= 起始角度 < 完整偏移角度 <= 180",
@@ -96,5 +97,10 @@
     "applicationAdded": "已將 {exe} 新增至應用程式登錄",
     "seenAppsCleared": "已清除已偵測的應用程式",
     "clearSeenAppsFailed": "無法清除已偵測的應用程式"
+  },
+  "modifiers": {
+    "duplicate": "{field} 宣告的按鈕與另一個修飾鍵相同",
+    "boundAlone": "{field} 位於已宣告為修飾鍵的按鈕上，修飾鍵本身沒有動作",
+    "notDeclared": "{field} 要求的按鈕未宣告為修飾鍵"
   }
 }

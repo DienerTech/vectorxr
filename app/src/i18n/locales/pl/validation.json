@@ -32,7 +32,8 @@
     "chordEmpty": "{field} musi zawierać co najmniej jeden klawisz",
     "chordUnsupportedKey": "{field} zawiera nieobsługiwany klawisz: {key}",
     "chordPrimaryKey": "{field} musi zawierać dokładnie jeden klawisz niebędący modyfikatorem",
-    "inputPath": "{field} musi używać wartości od button-1 do button-128 lub od hat-1 do hat-4 z obsługiwanym kierunkiem"
+    "inputPath": "{field} musi używać wartości od button-1 do button-128 lub od hat-1 do hat-4 z obsługiwanym kierunkiem",
+    "pressKind": "{field} musi mieć wartość long lub double"
   },
   "pivot": {
     "positionAssistAngles": "{field} wymaga 0 <= kąt początkowy < kąt pełnego przesunięcia <= 180",
@@ -99,5 +100,10 @@
     "applicationAdded": "Dodano {exe} do rejestru aplikacji",
     "seenAppsCleared": "Wyczyszczono wykryte aplikacje",
     "clearSeenAppsFailed": "Nie udało się wyczyścić wykrytych aplikacji"
+  },
+  "modifiers": {
+    "duplicate": "{field} oznacza ten sam przycisk co inny modyfikator",
+    "boundAlone": "{field} jest na przycisku oznaczonym jako modyfikator, który nie ma własnej akcji",
+    "notDeclared": "{field} wymaga przycisku, który nie jest oznaczony jako modyfikator"
   }
 }

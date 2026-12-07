@@ -44,7 +44,10 @@
     "none": "Ninguna",
     "listMore_one": "{first} o {count} más",
     "listMore_other": "{first} o {count} más",
-    "numbered": "{label} (asignación {number})"
+    "numbered": "{label} (asignación {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (pulsación larga)",
+    "doublePress": "{binding} (doble pulsación)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: visualización de diagnóstico",
@@ -75,6 +78,8 @@
   "conflicts": {
     "sharedTitle": "{binding} está asignado más de una vez",
     "sharedMessage": "Esta entrada está asignada a {actions}. Una pulsación puede activar varias acciones, o una acción de mayor prioridad puede ocultar a otra. Este aviso no impide guardar.",
+    "holdPressKindTitle": "{binding} ya no se puede mantener",
+    "holdPressKindMessage": "{action} está en Mantener, pero su entrada también tiene {bindings}. VectorXR espera a saber qué pulsación fue, así que mantenerla solo actúa como una pulsación corta. Usa un alternador u otra entrada. Esta advertencia no impide guardar.",
     "duplicateTitle": "{binding} está duplicado",
     "duplicateMessage": "{action} contiene la misma entrada física más de una vez. El duplicado es redundante y solo se usa la primera copia en tiempo de ejecución.",
     "duplicateActions": {

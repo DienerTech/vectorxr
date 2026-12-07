@@ -32,7 +32,8 @@
     "chordEmpty": "{field} 必须至少包含一个键",
     "chordUnsupportedKey": "{field} 包含不受支持的键：{key}",
     "chordPrimaryKey": "{field} 必须恰好包含一个非修饰键",
-    "inputPath": "{field} 必须使用 button-1 到 button-128，或使用 hat-1 到 hat-4 并带有受支持的方向"
+    "inputPath": "{field} 必须使用 button-1 到 button-128，或使用 hat-1 到 hat-4 并带有受支持的方向",
+    "pressKind": "{field} 必须为 long 或 double"
   },
   "pivot": {
     "positionAssistAngles": "{field} 要求 0 <= 起始角度 < 完全偏移角度 <= 180",
@@ -96,5 +97,10 @@
     "applicationAdded": "已将 {exe} 添加到应用程序注册表",
     "seenAppsCleared": "已清除已发现的应用",
     "clearSeenAppsFailed": "无法清除已发现的应用"
+  },
+  "modifiers": {
+    "duplicate": "{field} 声明的按钮与另一个修饰键相同",
+    "boundAlone": "{field} 位于已声明为修饰键的按钮上，修饰键本身没有操作",
+    "notDeclared": "{field} 要求的按钮未声明为修饰键"
   }
 }

@@ -4,6 +4,7 @@
 #include <vulkan/vulkan_core.h>
 #include "depthxr/osd_renderer.h"
 #include "depthxr/game_context_lock.h"
+#include "depthxr/input_modifiers.h"
 #include "depthxr/logger.h"
 #include "depthxr/osd_strings.h"
 #include <openxr/openxr_platform.h>
@@ -105,7 +106,7 @@ double OsdTelemetry::Percentile95() const {
 
 namespace {
 bool SameInput(const InputBinding& a, const InputBinding& b) {
-    return a.type==b.type && a.chord==b.chord && a.device_guid==b.device_guid && a.input_path==b.input_path && a.product_guid==b.product_guid;
+    return a.type==b.type && a.chord==b.chord && a.device_guid==b.device_guid && a.input_path==b.input_path && a.product_guid==b.product_guid && SameModifierSet(a.modifiers,b.modifiers) && a.press_kind==b.press_kind;
 }
 bool SameInputs(const std::vector<InputBinding>& a, const std::vector<InputBinding>& b) {
     return std::equal(a.begin(),a.end(),b.begin(),b.end(),SameInput);

@@ -1,5 +1,7 @@
 #include "depthxr/settings_resolver.h"
 
+#include "depthxr/input_modifiers.h"
+
 #include <algorithm>
 #include <cctype>
 
@@ -124,9 +126,11 @@ namespace {
 // Binding identity for activation arbitration: two profiles collide when the
 // same physical input would trigger both. Sound and display metadata are
 // irrelevant here. Unbound (None) profiles never collide — they simply can't
-// be activated by input.
+// be activated by input. B and Shift+B never act together, nor do B and B
+// long, so they do not collide either.
 bool SameActivationInput(const InputBinding& lhs, const InputBinding& rhs) {
-    if (lhs.type != rhs.type || lhs.type == InputBindingType::None) {
+    if (lhs.type != rhs.type || lhs.type == InputBindingType::None ||
+        !SameModifierSet(lhs.modifiers, rhs.modifiers) || lhs.press_kind != rhs.press_kind) {
         return false;
     }
     if (lhs.type == InputBindingType::Keyboard) {

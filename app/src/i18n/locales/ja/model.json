@@ -43,7 +43,10 @@
     "unassignedInput": "未割り当ての入力",
     "none": "なし",
     "listMore_other": "{first} またはほか {count} 件",
-    "numbered": "{label} (バインド {number})"
+    "numbered": "{label} (バインド {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding}（長押し）",
+    "doublePress": "{binding}（ダブル押し）"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: 診断用の可視化",
@@ -74,6 +77,8 @@
   "conflicts": {
     "sharedTitle": "{binding} は複数回割り当てられています",
     "sharedMessage": "この入力は {actions} に割り当てられています。1 回押すと複数の操作が実行されるか、優先度の高い操作が別の操作を隠す可能性があります。この警告によって保存が妨げられることはありません。",
+    "holdPressKindTitle": "{binding} は押し続けられなくなります",
+    "holdPressKindMessage": "{action} は「押している間」に設定されていますが、その入力には {bindings} もあります。VectorXR はどの押し方かが分かるまで待つため、押し続けても短い押下としてしか作動しません。トグルか別の入力を使ってください。この警告は保存を妨げません。",
     "duplicateTitle": "{binding} が重複しています",
     "duplicateMessage": "{action} には同じ物理入力が複数含まれています。重複は冗長であり、実行時には最初のものだけが使用されます。",
     "duplicateActions": {

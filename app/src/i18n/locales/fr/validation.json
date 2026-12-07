@@ -32,7 +32,8 @@
     "chordEmpty": "{field} doit inclure au moins une touche",
     "chordUnsupportedKey": "{field} contient une touche non prise en charge : {key}",
     "chordPrimaryKey": "{field} doit inclure exactement une touche qui n'est pas un modificateur",
-    "inputPath": "{field} doit utiliser button-1 à button-128 ou hat-1 à hat-4 avec une direction prise en charge"
+    "inputPath": "{field} doit utiliser button-1 à button-128 ou hat-1 à hat-4 avec une direction prise en charge",
+    "pressKind": "{field} doit valoir long ou double"
   },
   "pivot": {
     "positionAssistAngles": "{field} exige 0 <= angle de début < angle de décalage complet <= 180",
@@ -97,5 +98,10 @@
     "applicationAdded": "{exe} ajouté au registre des applications",
     "seenAppsCleared": "Applications vues effacées",
     "clearSeenAppsFailed": "Échec de l'effacement des applications vues"
+  },
+  "modifiers": {
+    "duplicate": "{field} déclare le même bouton qu'un autre modificateur",
+    "boundAlone": "{field} est sur un bouton déclaré modificateur, qui n'a pas d'action propre",
+    "notDeclared": "{field} exige un bouton qui n'est pas déclaré modificateur"
   }
 }

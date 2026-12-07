@@ -43,7 +43,10 @@
     "unassignedInput": "할당되지 않은 입력",
     "none": "없음",
     "listMore_other": "{first} 또는 다른 {count}개",
-    "numbered": "{label}(바인딩 {number})"
+    "numbered": "{label}(바인딩 {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (길게 누르기)",
+    "doublePress": "{binding} (두 번 누르기)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: 진단 시각화",
@@ -74,6 +77,8 @@
   "conflicts": {
     "sharedTitle": "{binding}이(가) 두 번 이상 할당되었습니다",
     "sharedMessage": "이 입력은 {actions}에 할당되어 있습니다. 한 번 누르면 여러 동작이 실행되거나 우선순위가 높은 동작이 다른 동작을 가릴 수 있습니다. 이 경고가 있어도 저장할 수 있습니다.",
+    "holdPressKindTitle": "{binding}을(를) 더 이상 누르고 있을 수 없습니다",
+    "holdPressKindMessage": "{action}이(가) 누르고 있기로 설정되어 있지만, 해당 입력에 {bindings}도 있습니다. VectorXR은 어떤 누르기인지 알 때까지 기다리므로, 누르고 있어도 짧은 누르기로만 작동합니다. 토글이나 다른 입력을 사용하세요. 이 경고는 저장을 막지 않습니다.",
     "duplicateTitle": "{binding}이(가) 중복되었습니다",
     "duplicateMessage": "{action}에 같은 물리적 입력이 두 번 이상 포함되어 있습니다. 중복 항목은 불필요하며 런타임에는 첫 번째 항목만 사용됩니다.",
     "duplicateActions": {

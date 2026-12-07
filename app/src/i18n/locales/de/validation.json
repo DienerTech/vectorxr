@@ -32,7 +32,8 @@
     "chordEmpty": "{field} muss mindestens eine Taste enthalten",
     "chordUnsupportedKey": "{field} enthält eine nicht unterstützte Taste: {key}",
     "chordPrimaryKey": "{field} muss genau eine Taste enthalten, die keine Zusatztaste ist",
-    "inputPath": "{field} muss button-1 bis button-128 oder hat-1 bis hat-4 mit einer unterstützten Richtung verwenden"
+    "inputPath": "{field} muss button-1 bis button-128 oder hat-1 bis hat-4 mit einer unterstützten Richtung verwenden",
+    "pressKind": "{field} muss long oder double sein"
   },
   "pivot": {
     "positionAssistAngles": "{field} erfordert 0 <= Startwinkel < Winkel für vollen Versatz <= 180",
@@ -97,5 +98,10 @@
     "applicationAdded": "{exe} wurde zum Anwendungsregister hinzugefügt",
     "seenAppsCleared": "Erkannte Apps gelöscht",
     "clearSeenAppsFailed": "Erkannte Apps konnten nicht gelöscht werden"
+  },
+  "modifiers": {
+    "duplicate": "{field} legt dieselbe Taste wie ein anderer Modifikator fest",
+    "boundAlone": "{field} liegt auf einer als Modifikator festgelegten Taste, die keine eigene Aktion hat",
+    "notDeclared": "{field} verlangt eine Taste, die nicht als Modifikator festgelegt ist"
   }
 }

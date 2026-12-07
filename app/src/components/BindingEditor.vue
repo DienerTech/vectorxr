@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 
 import DeviceBindingEditor from './DeviceBindingEditor.vue'
 import { t } from '../i18n/index.ts'
 import { pickSoundFile, playTestSound } from '../lib/commands'
 import { errorText } from '../lib/errors'
-import { defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, keyboardBindingKeyGroups, keyboardModifierKeys, preserveBindingSound, type InputBinding, type SoundFeedback } from '../lib/model'
+import { bindingRequiresModifier, defaultDeviceBinding, defaultKeyboardBinding, defaultNoneBinding, defaultSoundFeedback, isDeclaredModifier, keyboardBindingKeyGroups, keyboardModifierKeys, modifierLabel, preserveBindingSound, withBindingModifier, defaultDoublePressMs, defaultLongPressMs, withPressKind, type InputBinding, type InputModifier, type PressKind, type SoundFeedback } from '../lib/model'
+import { useConfigStore } from '../stores/configStore'
 
 const props = defineProps<{
   modelValue: InputBinding
@@ -28,6 +29,48 @@ const emit = defineEmits<{
 }>()
 
 type SoundPath = 'activateSound' | 'deactivateSound'
+
+// The device buttons declared modifiers (Settings > Core): a binding can
+// require some of them held; a binding on one never acts.
+const store = useConfigStore()
+const declaredModifiers = computed<InputModifier[]>(() => store.state.config.core.modifiers ?? [])
+const boundToModifier = computed(() => isDeclaredModifier(props.modelValue, declaredModifiers.value))
+
+// Settings > Core holds the declared modifiers: open it at their section.
+async function openModifierSettings() {
+  store.setActiveTab('core')
+  await nextTick()
+  document.getElementById('binding-modifiers')?.scrollIntoView({ block: 'start' })
+}
+
+function toggleRequiredModifier(modifier: InputModifier, enabled: boolean) {
+  if (props.modelValue.type === 'none') {
+    return
+  }
+
+  emit('update:modelValue', withBindingModifier(props.modelValue, modifier, enabled))
+}
+
+// Normal, long or double press: B and B long are two bindings (Settings >
+// Core sets the durations).
+const pressKind = computed({
+  get: () => (props.modelValue.type === 'none' ? '' : props.modelValue.pressKind ?? ''),
+  set: (kind: PressKind | '') => {
+    if (props.modelValue.type === 'none') {
+      return
+    }
+
+    emit('update:modelValue', withPressKind(props.modelValue, kind || undefined))
+  },
+})
+
+const pressKindHint = computed(() => {
+  if (props.modelValue.type === 'none' || !props.modelValue.pressKind) return ''
+  const core = store.state.config.core
+  return props.modelValue.pressKind === 'long'
+    ? t('bindings.pressKind.longHint', { ms: core.longPressMs ?? defaultLongPressMs })
+    : t('bindings.pressKind.doubleHint', { ms: core.doublePressMs ?? defaultDoublePressMs })
+})
 
 const soundError = ref('')
 
@@ -155,7 +198,18 @@ function toggleModifier(modifier: string, enabled: boolean) {
           <option value="device">{{ t('bindings.editor.types.device') }}</option>
         </select>
       </label>
+
+      <label v-if="modelValue.type !== 'none'" class="block">
+        <span class="mb-1.5 block text-sm font-medium">{{ t('bindings.pressKind.label') }}</span>
+        <select v-model="pressKind" class="app-input w-full rounded-[0.75rem] px-4 py-2.5" :title="t('bindings.pressKind.hint')">
+          <option value="">{{ t('bindings.pressKind.normal') }}</option>
+          <option value="long">{{ t('bindings.pressKind.long') }}</option>
+          <option value="double">{{ t('bindings.pressKind.double') }}</option>
+        </select>
+      </label>
     </div>
+
+    <p v-if="pressKindHint" class="mt-2 text-xs leading-5 text-muted">{{ pressKindHint }}</p>
 
     <div v-if="modelValue.type === 'none'" class="mt-4 rounded-[0.75rem] border border-dashed px-4 py-3 text-sm surface-panel-strong">
       {{ noneText || t('bindings.editor.noneText') }}
@@ -188,6 +242,38 @@ function toggleModifier(modifier: string, enabled: boolean) {
     </div>
 
     <DeviceBindingEditor v-else :model-value="modelValue" @update:model-value="$emit('update:modelValue', $event)" />
+
+    <div v-if="modelValue.type !== 'none' && boundToModifier" class="mt-4 rounded-[0.9rem] border px-4 py-3 text-sm leading-6 chip-warning" style="border-color: var(--app-border)" role="note">
+      <p class="font-medium">{{ t('bindings.modifiers.boundAloneTitle') }}</p>
+      <p class="mt-1">{{ t('bindings.modifiers.boundAloneBody') }}</p>
+    </div>
+
+    <div v-if="modelValue.type !== 'none' && declaredModifiers.length > 0" class="mt-4 min-w-[240px]">
+      <span class="mb-1.5 block text-sm font-medium">{{ t('bindings.modifiers.required') }}</span>
+      <div class="flex flex-wrap gap-2">
+        <label
+          v-for="modifier in declaredModifiers"
+          :key="`${modifier.deviceGuid}:${modifier.inputPath}`"
+          class="button-secondary inline-flex items-center gap-2 rounded-[0.75rem] px-3 py-2 text-sm"
+        >
+          <input
+            class="h-4 w-4 accent-depthxr-copper"
+            type="checkbox"
+            :checked="bindingRequiresModifier(modelValue, modifier)"
+            @change="toggleRequiredModifier(modifier, ($event.target as HTMLInputElement).checked)"
+          />
+          {{ modifierLabel(modifier) }}
+        </label>
+      </div>
+      <p class="mt-1.5 text-xs leading-5 text-muted">
+        {{ t('bindings.modifiers.requiredHint') }}
+        <button class="ml-1 font-medium underline underline-offset-2" type="button" @click="openModifierSettings">{{ t('bindings.modifiers.manage') }}</button>
+      </p>
+    </div>
+    <p v-else-if="modelValue.type !== 'none'" class="mt-4 text-xs leading-5 text-muted">
+      {{ t('bindings.modifiers.noneDeclaredHint') }}
+      <button class="ml-1 font-medium underline underline-offset-2" type="button" @click="openModifierSettings">{{ t('bindings.modifiers.manage') }}</button>
+    </p>
 
     <div v-if="modelValue.type !== 'none'" class="mt-4 border-t pt-4" style="border-color: var(--app-border)">
       <label class="flex items-start gap-2.5">

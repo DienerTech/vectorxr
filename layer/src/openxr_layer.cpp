@@ -28,6 +28,7 @@
 #include "depthxr/framegen_plan.h"
 #include "depthxr/game_context_lock.h"
 #include "depthxr/input_devices.h"
+#include "depthxr/input_modifiers.h"
 #include "depthxr/process_exit.h"
 #include "depthxr/process_info.h"
 #include "depthxr/pivot_step.h"
@@ -1855,6 +1856,9 @@ bool SameSettings(const ResolvedRuntimeConfig& lhs, const ResolvedRuntimeConfig&
            lhs.core.log_level == rhs.core.log_level &&
            lhs.core.log_retention_files == rhs.core.log_retention_files &&
            lhs.core.track_seen_apps == rhs.core.track_seen_apps &&
+           SameModifierSet(lhs.core.modifiers, rhs.core.modifiers) &&
+           lhs.core.long_press_ms == rhs.core.long_press_ms &&
+           lhs.core.double_press_ms == rhs.core.double_press_ms &&
            lhs.depthxr.enabled == rhs.depthxr.enabled &&
            NearlyEqual(lhs.depthxr.stereo_boost, rhs.depthxr.stereo_boost) &&
            NearlyEqual(lhs.depthxr.convergence, rhs.depthxr.convergence) &&
@@ -1918,7 +1922,9 @@ bool SameInputBinding(const InputBinding& lhs, const InputBinding& rhs) {
            lhs.input_label == rhs.input_label &&
            lhs.sound.enabled == rhs.sound.enabled &&
            lhs.sound.activate_sound == rhs.sound.activate_sound &&
-           lhs.sound.deactivate_sound == rhs.sound.deactivate_sound;
+           lhs.sound.deactivate_sound == rhs.sound.deactivate_sound &&
+           SameModifierSet(lhs.modifiers, rhs.modifiers) &&
+           lhs.press_kind == rhs.press_kind;
 }
 
 bool SameInputBindings(const std::vector<InputBinding>& lhs, const std::vector<InputBinding>& rhs) {
@@ -1967,14 +1973,38 @@ bool SamePivotActivationSet(const PivotXrResolvedSettings& lhs, const PivotXrRes
     return true;
 }
 
+std::string InputLabel(const InputBinding& binding);
+
 std::string BindingLabel(const InputBinding& binding) {
+    const std::string label = InputLabel(binding);
+    switch (binding.press_kind) {
+    case PressKind::Long:
+        return label + " (long)";
+    case PressKind::Double:
+        return label + " (double)";
+    case PressKind::Normal:
+        break;
+    }
+    return label;
+}
+
+// The binding's input, the modifiers it requires first.
+std::string InputLabel(const InputBinding& binding) {
+    // The modifiers it requires come first, as DCS names them: Shift + B.
+    std::string modifiers;
+    for (const InputModifier& modifier : binding.modifiers) {
+        const std::string& device = modifier.device_name.empty() ? modifier.device_guid : modifier.device_name;
+        const std::string& input = modifier.input_label.empty() ? modifier.input_path : modifier.input_label;
+        modifiers += device + "/" + input + " + ";
+    }
     if (binding.type == InputBindingType::Device) {
         const std::string device = binding.device_name.empty() ? binding.device_guid : binding.device_name;
         const std::string input = binding.input_label.empty() ? binding.input_path : binding.input_label;
-        return device + "/" + input;
+        return modifiers + device + "/" + input;
     }
 
     std::ostringstream stream;
+    stream << modifiers;
     for (size_t index = 0; index < binding.chord.size(); ++index) {
         if (index > 0) {
             stream << "+";
@@ -2138,6 +2168,55 @@ const InputBinding* OpenXrLayer::PollInputBindingsDown(const std::vector<InputBi
 }
 
 bool OpenXrLayer::PollInputBindingDown(const InputBinding& binding) {
+    // Every feature reads its bindings here, so the modifiers' rules
+    // (input_modifiers.h) and the press kinds' (input_press_kinds.h) apply to
+    // all of them alike. With neither in use this is the input's own state.
+    const bool acts = PollInputBindingActs(binding);
+    std::scoped_lock press_lock(input_press_kind_mutex_);
+    if (binding.press_kind == PressKind::Normal && input_press_kinds_.Idle()) {
+        return acts;
+    }
+    const CoreSettings& core = resolved_settings_.core;
+    const PressTimings timings{std::chrono::milliseconds(core.long_press_ms), std::chrono::milliseconds(core.double_press_ms)};
+    return input_press_kinds_.Reads(binding, acts, timings);
+}
+
+bool OpenXrLayer::PollInputBindingActs(const InputBinding& binding) {
+    const std::vector<InputModifier>& declared = resolved_settings_.core.modifiers;
+    const bool input_down = PollInputDown(binding);
+    if (binding.modifiers.empty() && declared.empty()) {
+        return input_down;
+    }
+
+    // Each modifier is read on every poll, the binding's input held or not:
+    // its device then connects, and is primed (InputConnectPriming), before a
+    // press needs it. Read only when the input is held, a modifier held at
+    // the first press would read released, and Shift+B would act as B.
+    std::vector<std::pair<const InputModifier*, bool>> held;
+    held.reserve(declared.size() + binding.modifiers.size());
+    const auto read = [&](const InputModifier& modifier) {
+        for (const auto& [known, down] : held) {
+            if (SameModifierInput(*known, modifier)) {
+                return down;
+            }
+        }
+        const bool down = PollInputDown(ModifierBinding(modifier));
+        held.emplace_back(&modifier, down);
+        return down;
+    };
+    for (const InputModifier& modifier : declared) {
+        read(modifier);
+    }
+    for (const InputModifier& modifier : binding.modifiers) {
+        read(modifier);
+    }
+    // Decided at the press and kept while it is held (ModifierLatch): the
+    // callers' edge detectors see one press, whatever the modifiers do next.
+    std::scoped_lock latch_lock(input_modifier_latch_mutex_);
+    return input_modifier_latch_.Acts(binding, input_down, declared, read);
+}
+
+bool OpenXrLayer::PollInputDown(const InputBinding& binding) {
     const InputBindingPollResult poll = PollInputBinding(binding);
     if (poll.device_retry_deferred || poll.device_connect_pending) {
         // The first real failure already recorded the unavailable-device
@@ -12927,6 +13006,13 @@ void OpenXrLayer::RefreshResolvedSettings() {
     if (!resolved_settings_.core.enabled) {
         resolved_settings_.core.osd.enabled = false;
     }
+    // The long and double bindings an input has are learned as they are
+    // read; new settings (a new config or session, rare) start that over.
+    // Not only when SameSettings differs: it leaves out the OSD's bindings.
+    {
+        std::scoped_lock press_lock(input_press_kind_mutex_);
+        input_press_kinds_.Reset();
+    }
     // OpenXR Toolkit below VectorXR holds every release back until its next
     // xrEndFrame, then releases every swapchain it held, and writes its
     // upscaled image only for swapchains that frame shows; its swapchain map
@@ -16128,8 +16214,16 @@ void OpenXrLayer::LogResolvedSettings(const ResolvedRuntimeConfig& settings) {
     std::ostringstream stream;
     stream << "Resolved settings for " << current_exe_name_ << ": "
            << "coreEnabled=" << settings.core.enabled
-           << ", logLevel=" << ToString(settings.core.log_level)
-           << ", depthxrEnabled=" << settings.depthxr.enabled
+           << ", logLevel=" << ToString(settings.core.log_level);
+    if (!settings.core.modifiers.empty()) {
+        std::vector<InputBinding> modifiers;
+        modifiers.reserve(settings.core.modifiers.size());
+        for (const InputModifier& modifier : settings.core.modifiers) {
+            modifiers.push_back(ModifierBinding(modifier));
+        }
+        stream << ", modifiers=" << BindingListLabel(modifiers);
+    }
+    stream << ", depthxrEnabled=" << settings.depthxr.enabled
            << ", depthToggleBindings=" << BindingListLabel(settings.depthxr_bindings.toggle_enabled_bindings)
            << ", depthAnchorToggleBindings=" << BindingListLabel(settings.depthxr_bindings.toggle_anchor_bindings)
            << ", stereoBoost=" << settings.depthxr.stereo_boost

@@ -98,6 +98,12 @@
             },
             "sound": {
               "$ref": "#/$defs/soundFeedback"
+            },
+            "modifiers": {
+              "$ref": "#/$defs/inputModifiers"
+            },
+            "pressKind": {
+              "$ref": "#/$defs/pressKind"
             }
           }
         },
@@ -132,10 +138,59 @@
             },
             "sound": {
               "$ref": "#/$defs/soundFeedback"
+            },
+            "modifiers": {
+              "$ref": "#/$defs/inputModifiers"
+            },
+            "pressKind": {
+              "$ref": "#/$defs/pressKind"
             }
           }
         }
       ]
+    },
+    "inputModifier": {
+      "description": "A device button declared a modifier (core.modifiers), or one a binding requires held. It is named as a device binding names its input.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deviceGuid",
+        "inputPath"
+      ],
+      "properties": {
+        "deviceGuid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputPath": {
+          "type": "string",
+          "pattern": "^(button-([1-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])|hat-[1-4]-(up|up-right|right|down-right|down|down-left|left|up-left))$"
+        },
+        "productGuid": {
+          "type": "string"
+        },
+        "deviceName": {
+          "type": "string"
+        },
+        "inputLabel": {
+          "type": "string"
+        }
+      }
+    },
+    "pressKind": {
+      "description": "How the binding's input must be pressed: normal (the default), long (held past core.longPressMs) or double (pressed again within core.doublePressMs of the first release). Part of the binding's identity: B, B long and B double are three bindings. A normal binding on an input that also has a long or double binding waits to know which press it was, then acts as a short press.",
+      "type": "string",
+      "enum": [
+        "normal",
+        "long",
+        "double"
+      ]
+    },
+    "inputModifiers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/inputModifier"
+      }
     },
     "inputBindings": {
       "type": "array",
@@ -692,6 +747,22 @@
         },
         "trackSeenApps": {
           "type": "boolean"
+        },
+        "longPressMs": {
+          "description": "How long, in ms, an input is held before a long-press binding acts. Default 500.",
+          "type": "integer",
+          "minimum": 200,
+          "maximum": 2000
+        },
+        "doublePressMs": {
+          "description": "How soon, in ms after the first release, the second press of a double press must start. Default 300.",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 1000
+        },
+        "modifiers": {
+          "description": "Device buttons declared modifiers. A binding acts only with the modifiers it requires held, and not while another declared modifier is held. A declared modifier has no action of its own.",
+          "$ref": "#/$defs/inputModifiers"
         },
         "sound": {
           "type": "object",

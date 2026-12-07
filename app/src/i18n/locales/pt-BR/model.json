@@ -44,7 +44,10 @@
     "none": "Nenhuma",
     "listMore_one": "{first} ou {count} outra",
     "listMore_other": "{first} ou {count} outras",
-    "numbered": "{label} (atribuição {number})"
+    "numbered": "{label} (atribuição {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (toque longo)",
+    "doublePress": "{binding} (toque duplo)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: visualização de diagnóstico",
@@ -75,6 +78,8 @@
   "conflicts": {
     "sharedTitle": "{binding} está atribuído mais de uma vez",
     "sharedMessage": "Esta entrada está atribuída a {actions}. Um pressionamento pode disparar várias ações, ou uma ação de prioridade mais alta pode encobrir outra. Este aviso não impede o salvamento.",
+    "holdPressKindTitle": "{binding} não pode mais ser mantido",
+    "holdPressKindMessage": "{action} está em Manter, mas sua entrada também tem {bindings}. O VectorXR espera para saber qual toque foi, então manter só age como um toque curto. Use uma alternância ou outra entrada. Este aviso não impede salvar.",
     "duplicateTitle": "{binding} está duplicado",
     "duplicateMessage": "{action} contém a mesma entrada física mais de uma vez. A duplicata é redundante e somente a primeira cópia é usada durante a execução.",
     "duplicateActions": {

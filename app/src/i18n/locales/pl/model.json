@@ -46,7 +46,10 @@
     "listMore_few": "{first} lub {count} inne",
     "listMore_many": "{first} lub {count} innych",
     "listMore_other": "{first} lub {count} innego",
-    "numbered": "{label} (przypisanie {number})"
+    "numbered": "{label} (przypisanie {number})",
+    "withModifiers": "{modifiers} + {binding}",
+    "longPress": "{binding} (długie naciśnięcie)",
+    "doublePress": "{binding} (podwójne naciśnięcie)"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: wizualizacja diagnostyczna",
@@ -77,6 +80,8 @@
   "conflicts": {
     "sharedTitle": "{binding} jest przypisane więcej niż raz",
     "sharedMessage": "To wejście jest przypisane do: {actions}. Naciśnięcie może wywołać wiele akcji lub akcja o wyższym priorytecie może przesłonić inną. To ostrzeżenie nie blokuje zapisywania.",
+    "holdPressKindTitle": "Nie można już przytrzymać {binding}",
+    "holdPressKindMessage": "{action} jest ustawione na Przytrzymanie, ale jego wejście ma też {bindings}. VectorXR czeka, aż będzie wiadomo, które to było naciśnięcie, więc przytrzymanie działa tylko jako krótkie naciśnięcie. Użyj przełącznika lub innego wejścia. To ostrzeżenie nie blokuje zapisu.",
     "duplicateTitle": "{binding} jest zduplikowane",
     "duplicateMessage": "{action} zawiera to samo fizyczne wejście więcej niż raz. Duplikat jest zbędny i w czasie działania używana jest tylko pierwsza kopia.",
     "duplicateActions": {

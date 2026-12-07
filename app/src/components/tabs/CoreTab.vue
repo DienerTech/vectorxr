@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
+import BindingModifiersEditor from "../BindingModifiersEditor.vue";
+import PressTimingSettings from "../PressTimingSettings.vue";
 import I18nText from "../I18nText.vue";
 import ThemeToggle from "../ThemeToggle.vue";
 import { activeLocale, isMachineTranslated, t } from "../../i18n/index.ts";
@@ -268,6 +270,10 @@ async function previewSoundVolume() {
         </div>
         <p v-if="soundPreviewError" class="mt-2 text-sm chip-warning">{{ soundPreviewError }}</p>
       </section>
+
+      <BindingModifiersEditor :config="config" />
+
+      <PressTimingSettings :config="config" />
 
       <section class="mt-5 border-t pt-4" style="border-color: var(--app-border)">
         <div class="flex flex-wrap items-start justify-between gap-3">

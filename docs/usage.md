@@ -104,6 +104,8 @@ While you're here:
   **View Logs**, and saves a support ZIP with **Export Debug**, the same as on Home.
 - **Sound Feedback** sets the master volume for the activate/deactivate cues you can attach to
   bindings; **Test** plays a sample.
+- **Binding Modifiers** declares joystick or HOTAS buttons as modifiers, as DCS does with a shift button, so one button can carry two actions. See [Binding modifiers](#binding-modifiers).
+- **Long and double presses** sets how long a button is held for a long press and how soon it is pressed again for a double press. See [Long and double presses](#long-and-double-presses).
 - **Config Files** moves your full configuration between machines or backs it up with
   **Import Config** / **Export Config**, shows where it is stored, and **Reset to Default**
   rebuilds the config and clears discovery data.
@@ -1127,6 +1129,46 @@ About 0.55 GB per kept real frame at 6864x6908 per eye and 0.1 GB at 3000x3000, 
 them, plus its output images: about 3 to 4 GB in all at 6864x6908 per eye, and about 4 to 5 GB
 for Direct3D 11 and Vulkan games, whose bridge keeps a shared copy of the game's images. See
 [Video memory](#video-memory).
+
+## Binding modifiers
+
+A modifier is a joystick or HOTAS button you hold to change what another button does, as the shift button does in DCS. With one, a single button carries two actions: **B** alone, and **Shift + B**.
+
+1. Open **Settings**, go to **Binding Modifiers**, and click **Add modifier**. From any binding, **Manage modifiers** opens this section.
+2. Choose the device and capture the button, as for a device binding. Add as many modifiers as you need, on any device.
+3. Open the binding that needs a modifier. Under **Requires held**, tick the modifier. While a device binding listens, you can also press the modifier first and then the button: VectorXR ticks the modifier for you. This works for a modifier on the same device as the button: a capture records the modifiers held on that device, and replaces those ticked before on it. A modifier on another device is ticked by hand, and a new capture keeps it.
+4. Click **Save Changes**.
+
+How bindings act once modifiers are declared:
+
+- A binding acts only if every modifier it requires is held when its button is pressed.
+- The modifiers are read when the button is pressed, as in DCS, and the binding keeps acting until the button is released. Releasing **Shift** before **B** does not make **B** act, and pressing **Shift** while **B** is held does not make **Shift + B** act.
+- A binding does not act while a modifier it does not require is held. With **Shift** declared and only **B** bound, **Shift + B** does nothing.
+- A modifier has no action of its own. The app refuses a binding on a declared modifier.
+- The modifier and the button can be on two devices, for example the shift button on the throttle and **B** on the stick.
+- Keyboard bindings follow the same rules: a keyboard binding can require a device modifier, and does not act while another modifier is held.
+
+With no modifier declared, every binding acts exactly as before. Removing a modifier from the list also removes it from every binding that required it.
+
+## Long and double presses
+
+A binding can act on a long press or a double press of its button or keys, instead of a normal press. With them, one button carries up to three actions: **B**, **B** long and **B** double. They combine with modifiers: **Shift + B** long is a binding of its own too.
+
+1. Open the binding, and next to **Binding Type**, set **Press** to **Long press** or **Double press**.
+2. Click **Save Changes**.
+
+How each press kind acts:
+
+- **Long press** acts once the button has been held for the long-press threshold (500 ms by default), and stays active until the button is released.
+- **Double press** acts on the second press, if it starts within the double-press window (300 ms by default) after the first one is released. It stays active until that second press is released.
+- **Normal press**, on a button that has no long or double binding, acts at once, as before.
+- **Normal press**, on a button that also has a long or double binding, waits to know which press it was. It acts when the button is released before the long-press threshold, or once the double-press window has passed with no second press. It then acts as a short press.
+
+A button and its modifiers count as one input here: a long binding on **Shift + B** does not delay **B**, and a long binding on **B** does not delay **Shift + B**.
+
+Because a normal binding on such a button acts only as a short press, it can no longer be held. A Pivot activation or a Quick View set to **Hold** on a button that also has a long or double binding works as a short press only, and the app warns about it. Set that binding to **Toggle**, move it to another button, or make the hold itself the long press: a long-press binding stays active while the button is held.
+
+**Settings** > **Long and double presses** sets the long-press threshold (200 to 2000 ms) and the double-press window (100 to 1000 ms) for every binding.
 
 ## On-Screen Display
 
