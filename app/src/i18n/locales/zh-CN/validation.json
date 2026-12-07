@@ -96,5 +96,10 @@
     "applicationAdded": "已将 {exe} 添加到应用程序注册表",
     "seenAppsCleared": "已清除已发现的应用",
     "clearSeenAppsFailed": "无法清除已发现的应用"
+  },
+  "modifiers": {
+    "duplicate": "{field} 声明的按钮与另一个修饰键相同",
+    "boundAlone": "{field} 位于已声明为修饰键的按钮上，修饰键本身没有操作",
+    "notDeclared": "{field} 要求的按钮未声明为修饰键"
   }
 }

@@ -96,5 +96,10 @@
     "applicationAdded": "{exe} をアプリケーション レジストリに追加しました",
     "seenAppsCleared": "検出したアプリを消去しました",
     "clearSeenAppsFailed": "検出したアプリを消去できませんでした"
+  },
+  "modifiers": {
+    "duplicate": "{field} はほかのモディファイアと同じボタンを宣言しています",
+    "boundAlone": "{field} はモディファイアとして宣言されたボタンに割り当てられており、操作がありません",
+    "notDeclared": "{field} はモディファイアとして宣言されていないボタンを必要としています"
   }
 }

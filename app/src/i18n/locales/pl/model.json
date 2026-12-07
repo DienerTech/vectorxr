@@ -46,7 +46,8 @@
     "listMore_few": "{first} lub {count} inne",
     "listMore_many": "{first} lub {count} innych",
     "listMore_other": "{first} lub {count} innego",
-    "numbered": "{label} (przypisanie {number})"
+    "numbered": "{label} (przypisanie {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: wizualizacja diagnostyczna",

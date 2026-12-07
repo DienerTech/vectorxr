@@ -106,5 +106,19 @@
       "assigned": "{device} / {input} affecté manuellement."
     },
     "listFailed": "Impossible de lister les joysticks."
+  },
+  "modifiers": {
+    "heading": "Modificateurs d'affectation",
+    "description": "Déclarez des boutons de périphérique comme modificateurs, comme dans DCS : une affectation peut alors exiger qu'ils soient maintenus, et un même bouton porte deux actions (B, et Shift + B). Une affectation n'agit qu'avec les modificateurs qu'elle exige maintenus, et pas pendant qu'un autre modificateur est maintenu. Un modificateur n'a pas d'action propre.",
+    "add": "Ajouter un modificateur",
+    "none": "Aucun modificateur déclaré. Chaque affectation agit sur son propre bouton ou ses touches.",
+    "numbered": "Modificateur {number}",
+    "required": "Exige maintenu",
+    "requiredHint": "L'affectation n'agit qu'avec ces modificateurs maintenus, et pas pendant qu'un autre modificateur est maintenu. Pendant l'écoute, appuyez sur un modificateur avant le bouton pour le cocher.",
+    "manage": "Gérer les modificateurs",
+    "noneDeclaredHint": "Aucun modificateur déclaré. Un modificateur permet à un même bouton de porter deux actions, comme dans DCS.",
+    "boundAloneTitle": "Ce bouton est un modificateur",
+    "boundAloneBody": "Un modificateur n'a pas d'action propre : cette affectation n'agit donc jamais. Choisissez un autre bouton, ou retirez ce bouton des modificateurs dans les Paramètres.",
+    "captureHeld": "Modificateur maintenu : {modifiers}. Appuyez maintenant sur le bouton."
   }
 }

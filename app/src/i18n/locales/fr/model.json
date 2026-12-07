@@ -44,7 +44,8 @@
     "none": "Aucune",
     "listMore_one": "{first} ou {count} autre",
     "listMore_other": "{first} ou {count} autres",
-    "numbered": "{label} (affectation {number})"
+    "numbered": "{label} (affectation {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews : visualisation de diagnostic",

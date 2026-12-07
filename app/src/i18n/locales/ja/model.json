@@ -43,7 +43,8 @@
     "unassignedInput": "未割り当ての入力",
     "none": "なし",
     "listMore_other": "{first} またはほか {count} 件",
-    "numbered": "{label} (バインド {number})"
+    "numbered": "{label} (バインド {number})",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews: 診断用の可視化",

@@ -97,5 +97,10 @@
     "applicationAdded": "{exe} se agregó al registro de aplicaciones",
     "seenAppsCleared": "Aplicaciones vistas borradas",
     "clearSeenAppsFailed": "No se pudieron borrar las aplicaciones vistas"
+  },
+  "modifiers": {
+    "duplicate": "{field} declara el mismo botón que otro modificador",
+    "boundAlone": "{field} está en un botón declarado modificador, que no tiene acción propia",
+    "notDeclared": "{field} exige un botón que no está declarado como modificador"
   }
 }

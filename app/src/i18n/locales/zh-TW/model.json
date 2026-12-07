@@ -43,7 +43,8 @@
     "unassignedInput": "未指派的輸入",
     "none": "無",
     "listMore_other": "{first} 或其他 {count} 個",
-    "numbered": "{label}（繫結 {number}）"
+    "numbered": "{label}（繫結 {number}）",
+    "withModifiers": "{modifiers} + {binding}"
   },
   "actions": {
     "quadviewsDiagnostics": "Quadviews：診斷視覺化",

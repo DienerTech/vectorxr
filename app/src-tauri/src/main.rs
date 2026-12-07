@@ -74,6 +74,23 @@ impl SoundFeedback {
     }
 }
 
+// A device button declared a binding modifier (core.modifiers), or one a
+// binding requires held, named as a device binding names its input.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputModifier {
+    #[serde(default)]
+    device_guid: String,
+    #[serde(default = "default_input_path")]
+    input_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    product_guid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    device_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    input_label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum InputBinding {
@@ -84,6 +101,9 @@ enum InputBinding {
         chord: Vec<String>,
         #[serde(default, skip_serializing_if = "SoundFeedback::is_unset")]
         sound: SoundFeedback,
+        // Bindings without modifiers round-trip without an empty list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<InputModifier>,
     },
     #[serde(rename_all = "camelCase")]
     Device {
@@ -99,6 +119,8 @@ enum InputBinding {
         input_label: String,
         #[serde(default, skip_serializing_if = "SoundFeedback::is_unset")]
         sound: SoundFeedback,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<InputModifier>,
     },
 }
 #[derive(Deserialize)]
@@ -356,6 +378,7 @@ fn default_osd_toggle_binding() -> InputBinding {
     InputBinding::Keyboard {
         chord: vec!["Ctrl".into(), "Alt".into(), "F10".into()],
         sound: SoundFeedback::default(),
+        modifiers: Vec::new(),
     }
 }
 
@@ -363,6 +386,7 @@ fn default_osd_cycle_binding() -> InputBinding {
     InputBinding::Keyboard {
         chord: vec!["Ctrl".into(), "Alt".into(), "F11".into()],
         sound: SoundFeedback::default(),
+        modifiers: Vec::new(),
     }
 }
 
@@ -371,6 +395,7 @@ impl Default for OsdSettings {
         let binding = |key: &str| InputBinding::Keyboard {
             chord: vec!["Ctrl".into(), "Alt".into(), key.into()],
             sound: SoundFeedback::default(),
+            modifiers: Vec::new(),
         };
         Self {
             enabled: false,
@@ -471,6 +496,9 @@ struct CoreConfig {
     track_seen_apps: bool,
     #[serde(default)]
     sound: SoundSettings,
+    // Device buttons declared binding modifiers; none: no `modifiers` key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    modifiers: Vec<InputModifier>,
 }
 
 impl Default for CoreConfig {
@@ -483,6 +511,7 @@ impl Default for CoreConfig {
             log_retention_files: default_log_retention_files(),
             track_seen_apps: true,
             sound: SoundSettings::default(),
+            modifiers: Vec::new(),
         }
     }
 }
@@ -4745,6 +4774,39 @@ mod tests {
     fn saved(config: serde_json::Value) -> serde_json::Value {
         let config: super::VectorXRConfig = serde_json::from_value(config).expect("config should deserialize");
         serde_json::to_value(super::normalize_config(config)).expect("config should serialize")
+    }
+
+    // Declared modifiers and the modifiers a binding requires survive a save;
+    // a config without them gains no `modifiers` key.
+    #[test]
+    fn binding_modifiers_survive_the_config_save_round_trip() {
+        let shift = serde_json::json!({ "deviceGuid": "{2}", "inputPath": "button-7", "deviceName": "Throttle" });
+        let output = saved(serde_json::json!({
+            "version": 3,
+            "core": { "modifiers": [shift] },
+            "applications": [],
+            "modules": {
+                "turbo": { "toggleBindings": [
+                    { "type": "device", "deviceGuid": "{1}", "inputPath": "button-2", "modifiers": [shift] }
+                ] },
+                "framegen": { "toggleBindings": [
+                    { "type": "keyboard", "chord": ["F8"], "modifiers": [shift] }
+                ] }
+            }
+        }));
+        assert_eq!(output["core"]["modifiers"][0]["inputPath"], "button-7");
+        assert_eq!(output["core"]["modifiers"][0]["deviceName"], "Throttle");
+        assert_eq!(output["modules"]["turbo"]["toggleBinding"]["modifiers"][0]["deviceGuid"], "{2}");
+        assert_eq!(output["modules"]["framegen"]["toggleBinding"]["modifiers"][0]["inputPath"], "button-7");
+
+        let plain = saved(serde_json::json!({
+            "version": 3,
+            "core": {},
+            "applications": [],
+            "modules": { "turbo": { "toggleBindings": [{ "type": "device", "deviceGuid": "{1}", "inputPath": "button-2" }] } }
+        }));
+        assert!(plain["core"].get("modifiers").is_none());
+        assert!(plain["modules"]["turbo"]["toggleBinding"].get("modifiers").is_none());
     }
 
     // A toggle keeps one binding, or none, under its single legacy key, which
