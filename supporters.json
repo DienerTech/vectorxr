@@ -2,9 +2,16 @@
   "version": 1,
   "tiers": [
     {
+      "label": "Sponsors",
+      "names": [
+        "FSDocVR"
+      ]
+    },
+    {
       "label": "Backers",
       "names": [
-        "Lucky812"
+        "Lucky812",
+        "hsth"
       ]
     }
   ]
