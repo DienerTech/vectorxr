@@ -14,9 +14,11 @@ Developed by DienerTech LLC.
 
 - Tune stereo depth and convergence through the Depth module.
 - Configure enhanced yaw and pitch rotation through the Pivot module.
-- Drive foveated-style rendering with a visible performance budget through the Quadviews module.
+- Drive foveated-style rendering with a visible performance budget through the Quadviews module (Direct3D 11 and Direct3D 12).
+- Trim unused peripheral edges with [Performance Crop](docs/usage.md#performance-crop) (including optional helmet, visor, halo, or custom PNG edge fill) to reduce pixel load in GPU-bound games.
+- Tune contrast-adaptive sharpening (CAS), brightness, contrast, saturation, and RGB color balance live without restarting via [Sharpening & Color](docs/usage.md#sharpening--color) (Direct3D 11 and Direct3D 12).
 - Override OpenXR runtime frame pacing per application with Turbo, on SteamVR too, and compare strategies using built-in diagnostics.
-- Add optical-flow generated frames between real frames with experimental [Frame Generation](docs/usage.md#frame-generation-experimental), so the headset gets a fresh image every refresh even when the game renders fewer. It can use NVIDIA's hardware optical flow and the game's depth.
+- Add optical-flow generated frames between real frames with experimental [Frame Generation](docs/usage.md#frame-generation-experimental), so the headset gets a fresh image every refresh even when the game renders fewer. It combines latency-aware optical flow (NVIDIA hardware or shader cores), responsive readiness pacing, and game depth.
 - Monitor application frame times, Turbo and Frame Generation state, and enhancements with a configurable [in-headset OSD](docs/usage.md#on-screen-display) for Direct3D 11, Direct3D 12, and Vulkan games.
 - Create per-application profiles so different OpenXR games can use different settings.
 - Track OpenXR apps VectorXR has seen and register them as profile targets.
@@ -128,6 +130,14 @@ where Frame Generation runs. Turning it on needs a game restart. See the
 [Frame Generation guide](docs/usage.md#frame-generation-experimental). In Star Citizen and other
 online games with anti-cheat, it is at your own risk: see [Current Status](#current-status).
 
+### Performance Crop
+
+Performance Crop narrows each eye's requested field of view and recommended render resolution per game across Direct3D 11, Direct3D 12, and Vulkan (including VectorXR Quadviews), reducing GPU pixel load for games that honor OpenXR's recommended view size. Optional **Fill the cropped area** replaces black borders with a live-adjustable Helmet, Visor, Racing halo, Plain color, or custom PNG overlay with corner rounding and edge softness. See the [Performance Crop guide](docs/usage.md#performance-crop).
+
+### Sharpening & Color
+
+Sharpening & Color adds live-applied contrast-adaptive sharpening (CAS) plus brightness, contrast, saturation, and RGB color balance per game in Direct3D 11 and Direct3D 12, with zero GPU overhead when neutral. It runs before Frame Generation so real and generated frames match identically, works alongside Quadviews and Performance Crop, and carries through to full-resolution screenshots. See the [Sharpening & Color guide](docs/usage.md#sharpening--color).
+
 ### On-Screen Display
 
 ![VectorXR On-Screen Display page](docs/screenshots/osd.jpg)
@@ -177,7 +187,7 @@ The installer registers the VectorXR API layer with Windows so OpenXR runtimes c
 
 ## Usage
 
-For a walkthrough of configuring profiles and each module — Depth, Pivot, Quadviews, Turbo, Frame Generation, the application registry, and OpenXR layer management — see the [usage guide](docs/usage.md).
+For a walkthrough of configuring profiles and each module — Depth, Pivot, Quadviews, Performance Crop, Sharpening & Color, Turbo, Frame Generation, the application registry, and OpenXR layer management — see the [usage guide](docs/usage.md).
 
 ## Installation
 

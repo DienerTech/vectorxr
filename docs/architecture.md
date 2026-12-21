@@ -19,7 +19,9 @@ The app presents product modules:
 - core suite controls (`core`)
 - `Depth` feature editing (internal id `depthxr`)
 - `Pivot` feature editing (internal id `pivotxr`)
-- `Quadviews` feature editing
+- `Quadviews` feature editing (Direct3D 11 and Direct3D 12 composition)
+- `Performance Crop` FOV trimming and optional crop-fill overlay (internal id `crop`)
+- `Sharpening & Color` live CAS sharpening and color adjustment (internal id `image`)
 - `Turbo` frame pacing, runtime strategy selection, diagnostics, and Safety controls
 - `Frame Generation` optical-flow frame synthesis (internal id `framegen`, experimental)
 
@@ -71,11 +73,11 @@ Core entry points:
 Feature interception (varies by which modules are active):
 
 - `xrBeginSession`, `xrCreateSession`, `xrDestroySession`
-- `xrLocateViews` — Depth stereo boost and convergence
-- `xrEndFrame` — Pivot correction, optional Depth Anchor geometry restore, and Quadviews submission composition
+- `xrLocateViews` — Depth stereo boost, convergence, and Performance Crop FOV narrowing
+- `xrEndFrame` — Pivot correction, optional Depth Anchor geometry restore, Sharpening & Color post-processing, Quadviews submission composition (D3D11 and D3D12), and Performance Crop fill composition
 - `xrLocateSpace` — Pivot yaw/pitch recomposition
 - `xrEnumerateViewConfigurations` / `xrEnumerateViewConfigurationViews` and the swapchain
-  lifecycle calls — Quadviews composition
+  lifecycle calls — Quadviews composition and Performance Crop recommended view sizing
 - `xrWaitFrame` / `xrBeginFrame` / `xrEndFrame` — Turbo pacing, or Frame Generation pacing in
   sessions that start with Frame Generation on; swapchain creation and release also tell
   Frame Generation which image each projection view submitted
@@ -136,6 +138,19 @@ frame calls:
   cannot be copied (unknown layer types) stay inline.
 - A wait that arrives while an engaged frame is still ending is held, so runtime frame calls
   never overlap even for applications that wait on one thread while ending on another.
+- **Readiness-driven pacing & latency control (0.22):**
+  - Immediate GPU capture-backlog detection bounds queued GPU captures without waiting through
+    multi-minute lockouts, and excludes layer pacing/GPU-gate waits from Auto's game-work measurement.
+  - E4 readiness-slack tracking measures end-to-end GPU capture + motion analysis slack against the
+    refresh deadline that owns each frame, recovering downward quickly after hitches while guarding
+    against premature drops on GPU-gated workloads and aligning cadence-paced releases within
+    RunningStart pre-end windows.
+  - Latency-aware optical-flow selection monitors capture-to-motion latency and switches heavy
+    stereo workloads from NVIDIA hardware OFA to Balanced Shader Flow without stalling under the
+    presenter lock, paired with bounded dynamic-resolution OFA capacity (`FrameGenFlowCapacity`).
+  - Just-in-time synthesis uses a bounded GPU fence wait (`WaitMeasuredUntil`) for in-flight shader
+    analysis behind completed captures, avoiding unnecessary +1-refresh lead jumps, and a sustained
+    first-use age guard stands down cleanly if a workload physically cannot stay fresh.
 - Turbo yields for the session; the two features pace frames in opposite directions.
 
 Generation runs on the session's own device and queue. An API-neutral plan
