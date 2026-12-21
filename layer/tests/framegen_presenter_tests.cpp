@@ -8030,9 +8030,18 @@ void TestLeadStepsDownAfterHitches() {
               std::to_string(probed.peak) + " -> " + std::to_string(probed.final) + ")");
     // The game's frames are late about as often whatever the lead (it is the
     // GPU's pace, not the lead, that makes them late): probing adds little.
-    Check(late(probed) <= late(held) * 3 / 2 + 10,
+    // Fast E4 recovery drops 11 -> 8 promptly after the hitches, so up to 3
+    // backed-off probes (0.25 + 0.7 + 1.4 s) fit inside the 3 s recovery
+    // window; with 3 frames in flight (gpu.frames_ahead == 3), each failed
+    // probe below the floor adds ~4 late frames.
+    const std::uint64_t failed_probes =
+        (probed.after.lead_probes_failed - probed.before.lead_probes_failed) +
+        (probed.after.lead_downs_undone - probed.before.lead_downs_undone);
+    Check(failed_probes <= 4,
+          "lead probes: backoff keeps failed probes bounded (" + std::to_string(failed_probes) + ")");
+    Check(late(probed) <= late(held) * 3 / 2 + 10 + failed_probes * 4,
           "lead probes: frames are late about as often with probes (" + std::to_string(late(probed)) + " vs " +
-              std::to_string(late(held)) + ")");
+              std::to_string(late(held)) + ", " + std::to_string(failed_probes) + " failed probes)");
 }
 
 
@@ -17556,6 +17565,18 @@ class FrameGenFlowTestPeer {
         std::scoped_lock lock(p.mutex_);
         p.UpdateLeadLocked(false, cpu_slack_ms, p.lead_slots_, multiplier);
     }
+    static void SetProvenFloor(FrameGenPresenter& p, std::uint32_t floor) {
+        std::scoped_lock lock(p.mutex_);
+        p.lead_floor_ = floor;
+        p.lead_floor_proven_ = floor;
+        p.lead_floor_failed_ = true;
+        p.lead_calm_since_ = Clock::now();
+        p.totals_.analyses_timed = 10;
+    }
+    static void ScoreLate(FrameGenPresenter& p, std::uint32_t multiplier) {
+        std::scoped_lock lock(p.mutex_);
+        p.UpdateLeadLocked(true, std::nullopt, p.lead_slots_, multiplier);
+    }
     static void FeedHardwareLag(FrameGenPresenter& p, Clock::time_point now, double lag_ms, double ofa_ms) {
         std::scoped_lock lock(p.mutex_);
         p.last_period_ = kPeriod;
@@ -18455,6 +18476,39 @@ void TestM3E4SlackFastMultiSlotDropAndBlindDropGuard() {
         }
         const std::uint32_t after = FrameGenFlowTestPeer::LeadSlots(p);
         Check(after == 10, "M3: live E4 slack=5.0 ms must block blind lead drop from 10 (got " + std::to_string(after) + ")");
+    }
+    // 3. Hitch escalation above a proven floor must NOT poison E4 cooldown for
+    // slots above the raised floor: once clean slack returns, E4 drops right
+    // back down toward the floor instead of trapping lead near its hitch peak.
+    {
+        FrameGenPresenter p;
+        FrameGenFlowTestPeer::SetupE4(p, 7, kPeriod, true);
+        FrameGenFlowTestPeer::SetProvenFloor(p, 7);
+        // Simulate repeated late frames during a hitch: 7 -> 8 (floor 8) -> 9 -> 10.
+        for (int i = 0; i < 6; ++i) {
+            FrameGenFlowTestPeer::ScoreLate(p, 3);
+        }
+        const std::uint32_t peak = FrameGenFlowTestPeer::LeadSlots(p);
+        Check(peak >= 10, "M3: repeated hitch lates must raise lead to >=10 (got " + std::to_string(peak) + ")");
+        const auto t0 = Clock::now();
+        for (int i = 0; i < 6; ++i) {
+            FrameGenFlowTestPeer::FeedE4Slack(p, t0 + std::chrono::milliseconds(i * 33), 28.0, peak, 3, kPeriod);
+        }
+        const std::uint32_t after = FrameGenFlowTestPeer::LeadSlots(p);
+        Check(after <= 8, "M3: hitch escalation above floor must recover back to <=8 immediately (got " +
+                              std::to_string(after) + " from " + std::to_string(peak) + ")");
+    }
+    // 4. Backends without GPU analysis timings (empty e4_slack_, analyses_timed == 0)
+    // must NOT be permanently frozen from stepping down when gpu_gate_armed_ is set.
+    {
+        FrameGenPresenter p;
+        FrameGenFlowTestPeer::SetupE4(p, 10, kPeriod, true);
+        for (int i = 0; i < 25; ++i) {
+            FrameGenFlowTestPeer::ScoreCleanWithSlack(p, 25.0, 3);
+        }
+        const std::uint32_t after = FrameGenFlowTestPeer::LeadSlots(p);
+        Check(after < 10, "M3: without E4 telemetry, clean CPU slack must still step down from 10 (got " +
+                              std::to_string(after) + ")");
     }
 }
 

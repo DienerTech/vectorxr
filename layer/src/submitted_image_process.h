@@ -111,6 +111,10 @@ class D3D12PostFx {
   private:
     struct Allocator {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
+        Microsoft::WRL::ComPtr<ID3D12Resource> constants;
+        std::uint8_t* constants_mapped{nullptr};
+        UINT draws{0};
         std::uint64_t serial{0}; // the fence value after which it may be reset
     };
     struct SourceView {
@@ -132,7 +136,6 @@ class D3D12PostFx {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> source_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target_heap_;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands_;
     std::unordered_map<int, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines_;
     std::vector<Allocator> allocators_;
     std::vector<SourceView> sources_;
@@ -140,7 +143,6 @@ class D3D12PostFx {
     std::uint64_t serial_{0};
     UINT source_step_{0};
     UINT target_step_{0};
-    UINT next_target_{0};
     int allocator_in_use_{-1};
     bool ready_{false};
     bool failed_{false};

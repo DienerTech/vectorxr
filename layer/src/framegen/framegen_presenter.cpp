@@ -9286,7 +9286,7 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                     lead_floor_ = std::max(lead_floor_, std::min({lead_slots_ + 1, cap, most}));
                     lead_floor_failed_ = true;
                 }
-                if (hysteresis && lead_slots_ < cap) {
+                if (hysteresis && lead_slots_ < cap && (lead_floor_ == 0 || lead_slots_ < lead_floor_)) {
                     e4_failed_lead_ = lead_slots_;
                     e4_failed_backoff_ = std::min(std::chrono::milliseconds(2500), lead_explore_after_);
                     e4_failed_until_ = now + e4_failed_backoff_;
@@ -9317,12 +9317,16 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // asynchronously GPU-gated workload, do not drop an entire refresh
         // slot from CPU-only slack if measured p10 readiness slack is below
         // one refresh.
+        const bool e4_telemetry_active = totals_.analyses_timed > 0 || !e4_slack_.empty();
         const auto e4_forbids_drop = [&]() -> bool {
             if (!jit_ || !gpu_gate_armed_) {
                 return false;
             }
             if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
                 return true;
+            }
+            if (!e4_telemetry_active) {
+                return false;
             }
             if (e4_slack_.size() < 6) {
                 return true;
@@ -9374,19 +9378,18 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
     // blindly if measured p10 readiness slack is below one refresh.
     if (jit_ && gpu_gate_armed_) {
         if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
-            lead_calm_since_ = now;
             return;
         }
+        const bool e4_telemetry_active = totals_.analyses_timed > 0 || !e4_slack_.empty();
         const XrDuration grid = GameGridLocked();
         const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 0.0;
-        if (period_ms > 0.0) {
+        if (e4_telemetry_active && period_ms > 0.0) {
             std::vector<double> vals;
             vals.reserve(e4_slack_.size());
             for (const E4SlackSample& s : e4_slack_) {
                 if (s.lead == lead_slots_) vals.push_back(s.slack_ms);
             }
             if (vals.size() < 6) {
-                lead_calm_since_ = now;
                 return;
             }
             std::sort(vals.begin(), vals.end());

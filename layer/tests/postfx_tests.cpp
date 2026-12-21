@@ -855,8 +855,35 @@ void PassTests(Rig& rig, SubmittedImageGpu& gpu, const std::string& api) {
                             static_cast<std::size_t>(rect.extent.width) * 4);
             }
             worst = WorstDifference(part, reference, both, rect);
+            std::string detail;
+            if (worst > 1.5f) {
+                int wx = 0, wy = 0, wc = 0, wgot = 0;
+                float wexp = 0.0f, wmax = -1.0f;
+                for (int y = 0; y < rect.extent.height; ++y) {
+                    for (int x = 0; x < rect.extent.width; ++x) {
+                        float expected[3];
+                        reference.At(both, rect, x, y, expected);
+                        const std::uint8_t* texel =
+                            &part[(static_cast<std::size_t>(y) * rect.extent.width + x) * 4];
+                        for (int c = 0; c < 3; ++c) {
+                            const float d = std::fabs(expected[c] - texel[c]);
+                            if (d > wmax) {
+                                wmax = d;
+                                wx = x;
+                                wy = y;
+                                wc = c;
+                                wgot = texel[c];
+                                wexp = expected[c];
+                            }
+                        }
+                    }
+                }
+                detail = ", img=" + std::to_string(placed.image_index) + " at (" + std::to_string(wx) + "," +
+                         std::to_string(wy) + ") c=" + std::to_string(wc) + " got=" + std::to_string(wgot) +
+                         " exp=" + std::to_string(wexp);
+            }
             Expect(worst <= 1.5f, api + ": drawn at an offset the rectangle matches the reference (worst " +
-                                      std::to_string(worst) + ")");
+                                      std::to_string(worst) + detail + ")");
             // Nothing is drawn above or to the left of the rectangle: the
             // texels there are whatever the image held, never the picture
             // shifted to the corner.

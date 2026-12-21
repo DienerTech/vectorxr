@@ -369,8 +369,11 @@ void D3D11PostFx::Reset() {
 namespace {
 
 constexpr UINT kSourceSlots = 128;
-constexpr UINT kTargetSlots = 16;
+constexpr UINT kDrawsPerPass = 16;
+constexpr UINT kConstantStride = 256;
 constexpr size_t kMaxAllocators = 8;
+constexpr UINT kTargetSlots = static_cast<UINT>(kMaxAllocators) * kDrawsPerPass;
+static_assert(sizeof(PostFxShaderConstants) <= kConstantStride);
 
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES before,
                                   D3D12_RESOURCE_STATES after) {
@@ -403,8 +406,9 @@ bool D3D12PostFx::Ensure(std::string& error) {
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = 1;
     D3D12_ROOT_PARAMETER parameters[2]{};
-    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants.Num32BitValues = sizeof(PostFxShaderConstants) / 4;
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    parameters[0].Descriptor.ShaderRegister = 0;
+    parameters[0].Descriptor.RegisterSpace = 0;
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[1].DescriptorTable.NumDescriptorRanges = 1;
@@ -545,27 +549,60 @@ bool D3D12PostFx::Begin(std::string& error) {
             error = Failure("Creating the command allocator", result);
             return false;
         }
+        result = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, created.allocator.Get(), nullptr,
+                                            IID_PPV_ARGS(&created.commands));
+        if (FAILED(result)) {
+            error = Failure("Creating the command list", result);
+            return false;
+        }
+        D3D12_HEAP_PROPERTIES upload_heap{};
+        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC buffer_desc{};
+        buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer_desc.Width = static_cast<UINT64>(kDrawsPerPass) * kConstantStride;
+        buffer_desc.Height = 1;
+        buffer_desc.DepthOrArraySize = 1;
+        buffer_desc.MipLevels = 1;
+        buffer_desc.SampleDesc.Count = 1;
+        buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        result = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                  IID_PPV_ARGS(&created.constants));
+        if (FAILED(result)) {
+            error = Failure("Creating the constant buffer", result);
+            return false;
+        }
+        const D3D12_RANGE no_read{0, 0};
+        result = created.constants->Map(0, &no_read, reinterpret_cast<void**>(&created.constants_mapped));
+        if (FAILED(result)) {
+            created.constants_mapped = nullptr;
+            error = Failure("Mapping the constant buffer", result);
+            return false;
+        }
         allocators_.push_back(std::move(created));
         allocator_in_use_ = static_cast<int>(allocators_.size()) - 1;
-    }
-    ID3D12CommandAllocator* allocator = allocators_[allocator_in_use_].allocator.Get();
-    result = allocator->Reset();
-    if (SUCCEEDED(result)) {
-        if (!commands_) {
-            result = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
-                                                IID_PPV_ARGS(&commands_));
-        } else {
-            result = commands_->Reset(allocator, nullptr);
+    } else {
+        Allocator& alloc = allocators_[allocator_in_use_];
+        result = alloc.allocator->Reset();
+        if (SUCCEEDED(result)) {
+            if (!alloc.commands) {
+                result = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.allocator.Get(), nullptr,
+                                                    IID_PPV_ARGS(&alloc.commands));
+            } else {
+                result = alloc.commands->Reset(alloc.allocator.Get(), nullptr);
+            }
         }
+        if (FAILED(result)) {
+            error = Failure("Starting the command list", result);
+            return false;
+        }
+        alloc.draws = 0;
     }
-    if (FAILED(result)) {
-        error = Failure("Starting the command list", result);
-        return false;
-    }
+    ID3D12GraphicsCommandList* commands = allocators_[allocator_in_use_].commands.Get();
     ID3D12DescriptorHeap* heaps[] = {source_heap_.Get()};
-    commands_->SetDescriptorHeaps(1, heaps);
-    commands_->SetGraphicsRootSignature(root_.Get());
-    commands_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    commands->SetDescriptorHeaps(1, heaps);
+    commands->SetGraphicsRootSignature(root_.Get());
+    commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     begun_ = true;
     return true;
 }
@@ -604,6 +641,14 @@ bool D3D12PostFx::Draw(ID3D12Resource* source, const SubmittedView& view, const 
         return false;
     }
 
+    Allocator& alloc = allocators_[allocator_in_use_];
+    if (alloc.draws >= kDrawsPerPass) {
+        error = "too many draws in one post-processing pass";
+        return false;
+    }
+    ID3D12GraphicsCommandList* commands = alloc.commands.Get();
+    const UINT draw_slot = alloc.draws++;
+
     D3D12_RENDER_TARGET_VIEW_DESC target_view{};
     target_view.Format = target_view_format;
     if (target_desc.DepthOrArraySize > 1) {
@@ -612,16 +657,16 @@ bool D3D12PostFx::Draw(ID3D12Resource* source, const SubmittedView& view, const 
     } else {
         target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     }
+    const UINT target_slot = static_cast<UINT>(allocator_in_use_) * kDrawsPerPass + draw_slot;
     D3D12_CPU_DESCRIPTOR_HANDLE target_handle = target_heap_->GetCPUDescriptorHandleForHeapStart();
-    target_handle.ptr += static_cast<SIZE_T>(next_target_) * target_step_;
-    next_target_ = (next_target_ + 1) % kTargetSlots;
+    target_handle.ptr += static_cast<SIZE_T>(target_slot) * target_step_;
     device_->CreateRenderTargetView(target, &target_view, target_handle);
 
     const UINT source_subresource = view.array_slice * std::max<UINT>(source_desc.MipLevels, 1);
     D3D12_RESOURCE_BARRIER barrier = Transition(source, source_subresource, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    commands_->ResourceBarrier(1, &barrier);
-    commands_->OMSetRenderTargets(1, &target_handle, FALSE, nullptr);
+    commands->ResourceBarrier(1, &barrier);
+    commands->OMSetRenderTargets(1, &target_handle, FALSE, nullptr);
     // The rectangle's size at the target's offset (its top-left corner
     // unless set): a larger target keeps the rest of its image.
     const D3D12_VIEWPORT viewport{static_cast<float>(target_info.offset_x), static_cast<float>(target_info.offset_y),
@@ -630,20 +675,22 @@ bool D3D12PostFx::Draw(ID3D12Resource* source, const SubmittedView& view, const 
     const D3D12_RECT scissor{static_cast<LONG>(target_info.offset_x), static_cast<LONG>(target_info.offset_y),
                              static_cast<LONG>(target_info.offset_x + view.rect.extent.width),
                              static_cast<LONG>(target_info.offset_y + view.rect.extent.height)};
-    commands_->RSSetViewports(1, &viewport);
-    commands_->RSSetScissorRects(1, &scissor);
-    commands_->SetPipelineState(pipeline);
+    commands->RSSetViewports(1, &viewport);
+    commands->RSSetScissorRects(1, &scissor);
+    commands->SetPipelineState(pipeline);
     const PostFxShaderConstants packed =
         PackPostFxConstants(constants, view.rect.offset.x, view.rect.offset.y, view.rect.extent.width,
                             view.rect.extent.height, LinearTexels(source_format), target_info.offset_x,
                             target_info.offset_y);
-    commands_->SetGraphicsRoot32BitConstants(0, sizeof(packed) / 4, &packed, 0);
+    const SIZE_T constant_offset = static_cast<SIZE_T>(draw_slot) * kConstantStride;
+    std::memcpy(alloc.constants_mapped + constant_offset, &packed, sizeof(packed));
+    commands->SetGraphicsRootConstantBufferView(0, alloc.constants->GetGPUVirtualAddress() + constant_offset);
     D3D12_GPU_DESCRIPTOR_HANDLE source_handle = source_heap_->GetGPUDescriptorHandleForHeapStart();
     source_handle.ptr += static_cast<UINT64>(slot) * source_step_;
-    commands_->SetGraphicsRootDescriptorTable(1, source_handle);
-    commands_->DrawInstanced(3, 1, 0, 0);
+    commands->SetGraphicsRootDescriptorTable(1, source_handle);
+    commands->DrawInstanced(3, 1, 0, 0);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    commands_->ResourceBarrier(1, &barrier);
+    commands->ResourceBarrier(1, &barrier);
     return true;
 }
 
@@ -653,30 +700,31 @@ bool D3D12PostFx::End(std::string& error) {
         return false;
     }
     begun_ = false;
-    HRESULT result = commands_->Close();
+    Allocator& alloc = allocators_[allocator_in_use_];
+    HRESULT result = alloc.commands->Close();
     if (FAILED(result)) {
         // The list is unusable as it is: made again at the next Begin.
-        commands_.Reset();
+        alloc.commands.Reset();
         error = Failure("Closing the command list", result);
         return false;
     }
-    ID3D12CommandList* lists[] = {commands_.Get()};
+    ID3D12CommandList* lists[] = {alloc.commands.Get()};
     queue_->ExecuteCommandLists(1, lists);
     const std::uint64_t serial = ++serial_;
     result = queue_->Signal(fence_.Get(), serial);
     if (FAILED(result)) {
         // Executed with no way to learn when: the allocator is never reused.
-        allocators_[allocator_in_use_].serial = UINT64_MAX;
+        alloc.serial = UINT64_MAX;
         error = Failure("Signalling the fence", result);
         return false;
     }
-    allocators_[allocator_in_use_].serial = serial;
+    alloc.serial = serial;
     return true;
 }
 
 void D3D12PostFx::Reset() {
-    if (begun_ && commands_) {
-        commands_->Close();
+    if (begun_ && allocator_in_use_ >= 0 && allocator_in_use_ < static_cast<int>(allocators_.size())) {
+        if (allocators_[allocator_in_use_].commands) allocators_[allocator_in_use_].commands->Close();
         begun_ = false;
     }
     bool done = true;
@@ -694,25 +742,35 @@ void D3D12PostFx::Reset() {
     }
     if (!done) {
         // Never freed under the GPU: left to the device.
-        for (Allocator& allocator : allocators_) allocator.allocator.Detach();
+        for (Allocator& allocator : allocators_) {
+            allocator.allocator.Detach();
+            allocator.commands.Detach();
+            allocator.constants.Detach();
+            allocator.constants_mapped = nullptr;
+        }
         for (auto& [serial, image] : retired_) image.Detach();
         for (auto& [format, pipeline] : pipelines_) pipeline.Detach();
-        commands_.Detach();
         source_heap_.Detach();
         target_heap_.Detach();
         root_.Detach();
+    } else {
+        for (Allocator& allocator : allocators_) {
+            if (allocator.constants && allocator.constants_mapped) {
+                allocator.constants->Unmap(0, nullptr);
+                allocator.constants_mapped = nullptr;
+            }
+        }
     }
     allocators_.clear();
     retired_.clear();
     pipelines_.clear();
-    commands_.Reset();
     source_heap_.Reset();
     target_heap_.Reset();
     root_.Reset();
     fence_.Reset();
     sources_.clear();
     serial_ = 0;
-    next_target_ = 0;
+    allocator_in_use_ = -1;
     ready_ = false;
     failed_ = false;
 }
