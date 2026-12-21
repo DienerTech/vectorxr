@@ -8573,7 +8573,8 @@ void TestQuitWhilePresenterHeld(Game& game, bool ends_session) {
         std::scoped_lock lock(g_hold_mutex);
         g_hold_waits = true;
     }
-    const auto held_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto held_until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(SoftwareAdapter(game) ? 6 : 2);
     while (g_waits_held.load() == 0 && std::chrono::steady_clock::now() < held_until) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

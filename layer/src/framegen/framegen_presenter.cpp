@@ -9319,7 +9319,7 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // one refresh.
         const bool e4_telemetry_active = totals_.analyses_timed > 0 || !e4_slack_.empty();
         const auto e4_forbids_drop = [&]() -> bool {
-            if (!jit_ || !gpu_gate_armed_) {
+            if (!hysteresis || !jit_ || !gpu_gate_armed_) {
                 return false;
             }
             if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {

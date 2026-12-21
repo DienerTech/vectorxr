@@ -8077,8 +8077,10 @@ LeadFlapRun RunLeadFlap(bool hysteresis, bool hitch_events = false) {
     policy.hitch_events = hitch_events;
     policy.ring_ceiling = false; // pins the lead policy's own moves; the ring ceiling has its own tests
     presenter.SetLeadPolicy(policy);
-    // GPU-bound near 50 fps, one frame in five a refresh longer.
-    const std::vector<std::chrono::microseconds> pattern = {18ms, 18ms, 18ms, 18ms, 30ms};
+    // GPU-bound near 50 fps, one frame in five a refresh longer (33 ms ensures
+    // lead 5 misses reliably even across 90 Hz snap-slot phase beats, while
+    // lead 6 still has full margin).
+    const std::vector<std::chrono::microseconds> pattern = {18ms, 18ms, 18ms, 18ms, 33ms};
     std::size_t n = 0;
     app->before_release = [&] {
         gpu.game_gpu = pattern[n++ % pattern.size()];
@@ -8412,7 +8414,11 @@ void TestHitchReturnsToProvenLead() {
     runtime.paced = true;
     std::unique_ptr<App> owned;
     App* app = nullptr;
+    // Isolate FrameGenLeadPolicy's proven-lead probe timing from Milestone 3's
+    // fast GPU-backlog arming (as RunLeadAfterHitches does).
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     app->end_offset_periods = 1;
     const FrameGenLeadPolicy policy = ProvenLeadPolicy(2800ms);
     presenter.SetLeadPolicy(policy);
@@ -8470,7 +8476,12 @@ void TestRaisedFloorProbesBackOff() {
     runtime.paced = true;
     std::unique_ptr<App> owned;
     App* app = nullptr;
+    // Isolate FrameGenLeadPolicy's raised-floor probe backoff from Milestone 3's
+    // fast GPU-backlog arming (as RunLeadAfterHitches does); otherwise E4's
+    // blind-drop guard prevents the probes whose backoff this test measures.
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     app->end_offset_periods = 1;
     const FrameGenLeadPolicy policy = ProvenLeadPolicy(5600ms);
     presenter.SetLeadPolicy(policy);
@@ -8546,7 +8557,11 @@ void TestHitchDuringProbeBack() {
     runtime.paced = true;
     std::unique_ptr<App> owned;
     App* app = nullptr;
+    // Isolate FrameGenLeadPolicy's probe-back hitch test from Milestone 3's
+    // fast GPU-backlog arming (as RunLeadAfterHitches does).
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     app->end_offset_periods = 1;
     const FrameGenLeadPolicy policy = ProvenLeadPolicy(5600ms);
     presenter.SetLeadPolicy(policy);
