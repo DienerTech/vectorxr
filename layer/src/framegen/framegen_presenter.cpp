@@ -5437,7 +5437,10 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
             auto_.OnChange(now);
             trace_.Record("q.budget", 0, 0, source_budget_.Limit().count());
             if (logger_) {
-                logger_->Info("Frame Generation first-use budget: sustained recovery, retrying.");
+                logger_->Info(source_budget_.TimedRetry()
+                                  ? "Frame Generation first-use budget: the game runs no slower than when it was "
+                                    "exceeded; trying again."
+                                  : "Frame Generation first-use budget: sustained recovery, retrying.");
             }
         }
         if (!frame || !frame->engaged) {

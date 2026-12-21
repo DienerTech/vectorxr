@@ -14,8 +14,12 @@ namespace depthxr {
 //
 // When a workload physically cannot stay within the freshness budget across two
 // consecutive 1 s windows, Frame Generation stands down cleanly to native
-// passthrough (so responsiveness never degrades below native) and recovers
-// cleanly once sustained native frame cadence returns within budget.
+// passthrough and tries again: as soon as the game runs well above the pace it
+// was overloaded at, or, at that pace or a little better, after a wait that
+// doubles with each try that does not last. Passing frames through gives a
+// GPU-bound game back only what generating cost it (about 12% at 25 fps,
+// 2026-12-20), so asking for more than that alone would keep a steady heavy
+// scene in standby for good.
 class FrameGenSourceBudget {
   public:
     using Clock = std::chrono::steady_clock;
@@ -26,6 +30,11 @@ class FrameGenSourceBudget {
     static constexpr Ms kDefaultLimit{120};
     static constexpr Ms kInitialHold{1000};
     static constexpr Ms kMaxHold{30000};
+    // The timed try: Dynamic's waits after a stand-down.
+    static constexpr Ms kInitialRetry{10000};
+    static constexpr Ms kMaxRetry{160000};
+    // Generating this long without another trip starts both waits over.
+    static constexpr Ms kLasted{30000};
     static constexpr Ms kSettle{2000};
     static constexpr Ms kObserveWindow{1000};
     static constexpr Ms kRecoverWindow{500};
@@ -37,6 +46,8 @@ class FrameGenSourceBudget {
     bool Enabled() const { return limit_ > Ms::zero(); }
     bool Held() const { return held_; }
     Ms Limit() const { return limit_; }
+    // The last release was a timed try, not the game running faster.
+    bool TimedRetry() const { return timed_retry_; }
 
     void Start(Time now) {
         if (held_) return;
@@ -65,11 +76,15 @@ class FrameGenSourceBudget {
         // Recovery requires sustained healthy passthrough frames noticeably
         // faster than the overloaded pace and comfortably within budget.
         recover_at_ = std::min(Duration(active_limit) / 3, interval * 85 / 100);
-        if (restart_ != Time{} && now - restart_ >= Ms(30000)) {
+        overloaded_at_ = interval;
+        if (restart_ != Time{} && now - restart_ >= kLasted) {
             hold_ = kInitialHold;
+            retry_ = kInitialRetry;
         }
         until_ = now + hold_;
         hold_ = std::min(hold_ * 2, kMaxHold);
+        retry_at_ = now + retry_;
+        retry_ = std::min(retry_ * 2, kMaxRetry);
         Reset();
         return true;
     }
@@ -82,7 +97,10 @@ class FrameGenSourceBudget {
         }
         if (!Advance(now) || now - start_ < kRecoverWindow) return false;
         const bool recovered = samples_ >= 6 && (now - start_) <= recover_at_ * samples_;
-        if (!Finish(now, recovered) || now < until_) return false;
+        // No slower than it was overloaded at: slower, a try is bound to fail.
+        const bool retry = samples_ >= 6 && now >= retry_at_ && (now - start_) <= overloaded_at_ * samples_;
+        if (!Finish(now, recovered || retry) || now < until_) return false;
+        timed_retry_ = !recovered;
         held_ = false;
         Start(now);
         return true;
@@ -114,11 +132,12 @@ class FrameGenSourceBudget {
 
     Ms limit_{kDefaultLimit};
     Ms hold_{kInitialHold};
-    Time start_{}, previous_{}, settle_until_{}, until_{}, restart_{};
-    Duration recover_at_{};
+    Ms retry_{kInitialRetry};
+    Time start_{}, previous_{}, settle_until_{}, until_{}, retry_at_{}, restart_{};
+    Duration recover_at_{}, overloaded_at_{};
     std::uint64_t newest_{};
     unsigned samples_{}, over_{};
-    bool held_{}, prior_{};
+    bool held_{}, prior_{}, timed_retry_{};
 };
 
 } // namespace depthxr
