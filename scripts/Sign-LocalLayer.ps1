@@ -171,7 +171,10 @@ if ($newest -and $newest.LastWriteTimeUtc -gt $configured) {
 # the checkout has them (copied only when they differ, so by content).
 $copies = @([pscustomobject]@{ built = $sourceManifest; source = "layer/manifest/$LayerManifest" })
 $copies += @(Invoke-Git $repoRoot @("ls-files", "--", "layer/assets/sounds") | Where-Object { $_ } |
-    ForEach-Object { [pscustomobject]@{ built = Join-Path $buildOutput (Join-Path "sounds" (Split-Path -Leaf $_)); source = $_ } })
+    ForEach-Object {
+        $rel = $_.Substring("layer/assets/sounds/".Length).Replace('/', '\')
+        [pscustomobject]@{ built = Join-Path $buildOutput (Join-Path "sounds" $rel); source = $_ }
+    })
 foreach ($copy in $copies) {
     $source = Join-Path $repoRoot $copy.source
     if (-not (Test-Path -LiteralPath $copy.built -PathType Leaf) -or
