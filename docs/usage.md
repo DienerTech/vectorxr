@@ -325,10 +325,10 @@ VectorXR's Quadviews provider is not required for this path.
 ![VectorXR Quadviews tab](screenshots/quadviews.jpg)
 
 Quadviews drives foveated-style rendering, concentrating detail where you are looking. It is
-marked **Experimental** and currently targets **D3D11 quadview-capable apps**. Enabling the
+marked **Experimental** and currently targets **D3D11 and D3D12 quadview-capable apps**. Enabling the
 VectorXR module does not make an ordinary stereo game render four views: the game must request
-OpenXR quad-view rendering first. DCS is the primary tested title. Other D3D11 games may work
-only if they implement the same functionality; compatibility is not implied by D3D11 alone.
+OpenXR quad-view rendering first. DCS is the primary tested title. Other D3D11 and D3D12 games may work
+only if they implement the same functionality; the graphics API alone does not imply compatibility.
 Likely, but unconfirmed, candidates include **Pavlov VR**, **VAIL VR**, **The 7th Guest VR**,
 and **Kayak VR: Mirage**.
 
@@ -412,7 +412,7 @@ in-headset view labels the rendered regions and tracking pipeline with color:
 - White cross: head-forward center; magenta ring: configured horizontal/vertical offset.
 - Cyan ring: raw eye gaze; yellow cross: gaze after deadzone and smoothing.
 
-The diagnostic view is available only for VectorXR's synthesized D3D11 Quadviews. It is not
+The diagnostic view is available only for VectorXR's synthesized D3D11 and D3D12 Quadviews. It is not
 currently supported on Varjo headsets, where the Varjo runtime owns native composition. In a D3D11
 game such as DCS with Frame Generation on, Frame Generation composes the quad views itself and draws
 the same visualization into every frame it shows, real and generated. In the rare session where
@@ -430,7 +430,7 @@ view. See [Why VectorXR](../README.md#why-vectorxr).
 **Can Quadviews improve any OpenXR game?**
 
 No. The game must request quad-view rendering. DCS is the main tested example. VectorXR's
-synthesized path also requires D3D11; a D3D11 renderer by itself is not enough.
+synthesized path also requires D3D11 or D3D12; the renderer by itself is not enough.
 
 **Which quadviews provider should I enable?**
 
@@ -467,7 +467,7 @@ API-layer, runtime, and in-game VR changes also require a full game restart.
 
 **Why is Show visualization unavailable?**
 
-Live app control requires an active VectorXR synthesized D3D11 Quadviews session. Start a compatible
+Live app control requires an active VectorXR synthesized Quadviews session (D3D11 or D3D12). Start a compatible
 quad-view application with the VectorXR profile enabled. A game that starts its session with ordinary
 stereo views (Quadviews off in the game's own settings) has no quad views to visualize, so the button
 stays disabled and the in-headset shortcut does nothing. Native Varjo composition does not expose
@@ -1181,6 +1181,10 @@ status.
 composes quad views, the crop applies to the peripheral eyes while keeping the focus views inside the
 cropped boundary; composition, Frame Generation, and their video memory all follow the smaller cropped
 size.
+
+**Beside Quad-Views-Foveated.** The crop stays off in games that layer works on when it is above VectorXR
+in the layer order, or when its settings change the field of view, so two field-of-view changes never add
+up. Version 1.x works on Direct3D 11 games only; 2.0 also works on Direct3D 12 and Vulkan games.
 
 **Fill the cropped area** (optional, per profile, applies live). Instead of black borders, VectorXR
 can composite a fill layer around the cropped opening:
