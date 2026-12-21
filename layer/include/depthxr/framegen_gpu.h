@@ -15,6 +15,8 @@
 
 namespace depthxr {
 
+class FrameGenTrace;
+
 // One swapchain image region, identified by its OpenXR swapchain. The
 // backend resolves native images itself through Track().
 struct FrameGenImage {
@@ -77,6 +79,7 @@ struct FrameGenAnalysisTiming {
     std::chrono::steady_clock::time_point hardware_end{};
     std::chrono::steady_clock::time_point end{};
     double hardware_call_ms{0.0}; // CPU time the optical flow hardware's execute calls took
+    std::uint64_t capture_mark{0}; // fence value whose timestamp supplied capture_end
 };
 
 struct FrameGenMemoryBudget {
@@ -280,6 +283,8 @@ class FrameGenGpu {
     // copies, then copies into the output swapchains). Empty where the
     // backend cannot profile.
     virtual void SetProfiling(bool /*on*/) {}
+    // Optional session diagnostic trace, owned by the presenter and outliving the backend.
+    virtual void SetQueueTrace(FrameGenTrace* /*trace*/) {}
     virtual std::vector<double> PassMilliseconds() const { return {}; }
     // Direct3D 12 draws a view's generated frames straight into the output
     // images when it can (on by default); off writes them by compute and
@@ -425,6 +430,9 @@ class FrameGenGpu {
     // output image per view instead of one per generated frame, and a frame
     // the next real one is late for is made when that is known.
     virtual bool SupportsJustInTime() const { return false; }
+    // True when backed by a software rasterizer (WARP) whose CPU-emulated
+    // analyses legitimately exceed a hardware refresh slice.
+    virtual bool SoftwareAdapter() const { return false; }
     // Writes one generated frame per view from analyzed real frame `frame`
     // (FrameGenExecuteResult::frame) at `fraction` in `mode`: between it and
     // the real frame before it, or past it (from a frame analyzed for
@@ -499,6 +507,15 @@ class FrameGenGpu {
     // Blocks the calling thread until CaptureReached(mark) or `timeout`;
     // false on timeout. Thread-safe like CaptureReached; one caller at a time.
     virtual bool WaitCapture(std::uint64_t /*mark*/, std::chrono::milliseconds /*timeout*/) const { return true; }
+    // High-resolution deadline wait for application pacing. A timeout confers
+    // no right to read or recycle an image. `timer` is the caller's private
+    // high-resolution waitable timer HANDLE (optional).
+    virtual bool WaitCaptureUntil(std::uint64_t mark, std::chrono::steady_clock::time_point deadline,
+                                  void* /*timer*/) const {
+        const auto now = std::chrono::steady_clock::now();
+        return now < deadline ? WaitCapture(mark, std::chrono::ceil<std::chrono::milliseconds>(deadline - now))
+                              : CaptureReached(mark);
+    }
 };
 
 // Direct3D 12 queue substitution (FrameGenQueueSubstitution): the runtime was

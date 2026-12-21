@@ -8,6 +8,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "depthxr/framegen_vulkan_bridge.h"
+#include "depthxr/framegen_trace.h"
 
 #include "depthxr/config_path.h"
 #include "depthxr/framegen_plan.h"
@@ -321,8 +322,11 @@ struct VulkanBridge::Impl {
         // The same copy from the swapchain's late depth (LateDepth::resource)
         // instead of the twin, recorded when first needed.
         ComPtr<ID3D12GraphicsCommandList> late;
+        // Only with queue tracing. A stamp on the same queue immediately
+        // before its cross-API wait, resolved once the copy is complete.
+        ComPtr<ID3D12GraphicsCommandList> before_wait;
         UINT64 done{0};          // the done value after its last execution
-        std::uint32_t query{0};  // its two timestamps' first index
+        std::uint32_t query{0};  // first stamp in this recording
         bool timed{false};       // executed, its timestamps not read yet
     };
     struct Image {
@@ -627,6 +631,10 @@ struct VulkanBridge::Impl {
     double copy_gpu_us_window_max{0.0};
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&)> info_log;
+    FrameGenTrace* queue_trace{nullptr};
+    // Ordinarily just the CopyResource pair. Diagnostics add a stamp before
+    // the queue wait plus one at each end of the list including transitions.
+    UINT CopyStride() const { return queue_trace ? 5u : 2u; }
 
     XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
@@ -918,8 +926,26 @@ struct VulkanBridge::Impl {
                 continue;
             }
             copy.timed = false;
-            const UINT64 begin = chain.stamp_data[copy.query];
-            const UINT64 end = chain.stamp_data[copy.query + 1];
+            const UINT64* stamps = chain.stamp_data + copy.query;
+            const UINT copy_begin = copy.before_wait ? 2 : 0;
+            const UINT64 begin = stamps[copy_begin];
+            const UINT64 end = stamps[copy_begin + 1];
+            if (copy.before_wait && queue_trace && queue_trace->Enabled() && timestamp_frequency) {
+                UINT64 gpu{}, cpu{};
+                LARGE_INTEGER hz{};
+                if (QueryPerformanceFrequency(&hz) &&
+                    FrameGenTrace::Calibrate(queue_trace, FrameGenTrace::QueueClock::Bridge, gpu, cpu,
+                        [&](auto* g, auto* c) { return SUCCEEDED(queue->GetClockCalibration(g, c)); })) {
+                    auto ns = [&](UINT64 stamp) {
+                        const double seconds = static_cast<double>(cpu) / static_cast<double>(hz.QuadPart) +
+                                               (static_cast<double>(stamp) - static_cast<double>(gpu)) /
+                                                   static_cast<double>(timestamp_frequency);
+                        return static_cast<std::int64_t>(seconds * 1e9);
+                    };
+                    queue_trace->Record("gpu.bridge", copy.done, ns(stamps[0]), ns(stamps[1]), ns(begin), ns(end),
+                                        ns(stamps[4]));
+                }
+            }
             if (end >= begin && timestamp_frequency) {
                 AddSample(copy_gpu_us, next_copy_sample, copy_gpu_us_window_max,
                           static_cast<double>(end - begin) * 1e6 / static_cast<double>(timestamp_frequency));
@@ -990,6 +1016,7 @@ struct VulkanBridge::Impl {
             image.runtime.Detach();
             for (Copy& copy : image.copies) {
                 copy.list.Detach();
+                copy.before_wait.Detach();
                 copy.late.Detach();
                 copy.allocator.Detach();
             }
@@ -1503,6 +1530,16 @@ struct VulkanBridge::Impl {
             return false;
         }
         copy.query = query;
+        if (queue_trace && chain.timestamps) {
+            // Optional instrumentation cannot turn a working copy into a
+            // failure. Each recording is reused only after its done fence.
+            ComPtr<ID3D12GraphicsCommandList> marker;
+            if (SUCCEEDED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copy.allocator.Get(),
+                                                      nullptr, IID_PPV_ARGS(&marker)))) {
+                marker->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query);
+                if (SUCCEEDED(marker->Close())) copy.before_wait = std::move(marker);
+            }
+        }
         return RecordCopyList(chain, image, copy, image.twin.Get(), copy.list, reason);
     }
 
@@ -1517,7 +1554,8 @@ struct VulkanBridge::Impl {
             reason = Failure("Creating the bridge's copy commands", hr);
             return false;
         }
-        const std::uint32_t query = copy.query;
+        const std::uint32_t query = copy.query + (copy.before_wait ? 2u : 0u);
+        if (copy.before_wait) list->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query + 1);
         const bool depth = chain.plan.mode == Mode::kTwinDepth;
         D3D12_RESOURCE_BARRIER barriers[2]{};
         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1545,8 +1583,9 @@ struct VulkanBridge::Impl {
         }
         list->ResourceBarrier(count, barriers);
         if (chain.timestamps) {
-            list->ResolveQueryData(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query, 2, chain.stamps.Get(),
-                                   query * sizeof(UINT64));
+            if (copy.before_wait) list->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query + 4);
+            list->ResolveQueryData(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query,
+                                   copy.before_wait ? 5u : 2u, chain.stamps.Get(), copy.query * sizeof(UINT64));
         }
         hr = list->Close();
         if (FAILED(hr)) {
@@ -1571,7 +1610,7 @@ struct VulkanBridge::Impl {
         }
         if (image.copies.size() < kCopyRecordings) {
             std::string reason;
-            const auto query = static_cast<std::uint32_t>((index * kCopyRecordings + image.copies.size()) * 2);
+            const auto query = static_cast<std::uint32_t>((index * kCopyRecordings + image.copies.size()) * CopyStride());
             image.copies.emplace_back();
             if (RecordCopy(chain, image, image.copies.back(), query, reason)) {
                 return &image.copies.back();
@@ -1593,6 +1632,10 @@ struct VulkanBridge::Impl {
     // reaching `after`) and ahead of anything else queued there for the
     // image (Frame Generation's capture). Returns the done value it signals.
     UINT64 QueueCopy(Swapchain& chain, Image& image, Copy& copy, UINT64 after, bool late = false) {
+        if (copy.before_wait) {
+            ID3D12CommandList* marker[] = {copy.before_wait.Get()};
+            queue->ExecuteCommandLists(1, marker);
+        }
         if (after != 0) {
             queue->Wait(written.Get(), after);
         }
@@ -2433,6 +2476,7 @@ const XrSessionCreateInfo* VulkanBridge::Begin(XrInstance instance, const XrSess
     impl->queue_index = vulkan_binding.queueIndex;
     impl->log = log_;
     impl->info_log = info_log_;
+    impl->queue_trace = queue_trace_;
     Vulkan& vk = impl->vk;
 
     // The game's own vkGetInstanceProcAddr, else the loader's it already
@@ -3095,9 +3139,9 @@ bool VulkanBridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateIn
         return false;
     }
     if (plan.mode != Impl::Mode::kPrivate && impl.timestamp_frequency) {
-        // Two timestamps around each recording of each image's copy, read back
+        // Timestamps for each recording of each image's copy, read back
         // once the copy is done.
-        const UINT queries = count * static_cast<UINT>(kCopyRecordings) * 2;
+        const UINT queries = count * static_cast<UINT>(kCopyRecordings) * impl.CopyStride();
         D3D12_QUERY_HEAP_DESC heap_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, queries, 0};
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC buffer{};
@@ -3140,7 +3184,8 @@ bool VulkanBridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateIn
         if (plan.mode != Impl::Mode::kPrivate) {
             image.copies.emplace_back();
             std::scoped_lock lock(impl.mutex);
-            if (!impl.RecordCopy(chain, image, image.copies.back(), i * kCopyRecordings * 2, why)) {
+            if (!impl.RecordCopy(chain, image, image.copies.back(),
+                                 static_cast<UINT>(i * kCopyRecordings) * impl.CopyStride(), why)) {
                 return fail(i, why);
             }
         }
@@ -3476,7 +3521,13 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
             ++impl.late_copies;
         }
     }
+    const bool trace = impl.queue_trace && impl.queue_trace->Enabled();
+    const auto queued = trace ? FrameGenTrace::Ns(std::chrono::steady_clock::now()) : 0;
     const UINT64 done = impl.QueueCopy(*chain, image, *copy, written, late);
+    if (trace) {
+        impl.queue_trace->Record("q.bridge", done, reinterpret_cast<std::uint64_t>(swapchain), index, written, queued,
+                                 impl.written->GetCompletedValue(), impl.done->GetCompletedValue());
+    }
     if (probe) {
         // ...and the runtime's image just after the copy.
         impl.QueueRuntimeProbe(*chain, image, index, serial, true);
@@ -3732,6 +3783,16 @@ bool VulkanBridge::RemoveSwapchain(XrSwapchain swapchain) {
     }
     if (submitted) {
         Impl::Swapchain& chain = it->second;
+        // The last images may never be acquired again. This existing
+        // retire fence also covers their final timestamp resolves.
+        if (impl_->queue_trace && !impl_->lost && impl_->done) {
+            const auto completed = impl_->done->GetCompletedValue();
+            if (completed != UINT64_MAX) {
+                for (Impl::Image& image : chain.images) {
+                    impl_->ReadCopyTimes(chain, image, completed);
+                }
+            }
+        }
         if (chain.probe.pending) {
             // Both of its reads are done: the last probe is logged.
             impl_->FinishProbe(swapchain, chain);

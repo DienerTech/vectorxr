@@ -789,7 +789,7 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         # side under ctest -j: 45-160 s each on a desktop, about 18 minutes in all. -R depthxr_framegen_presenter_tests_
         # selects them. They create no graphics device.
         set(_presenter_tests "")
-        foreach(_group IN ITEMS pacing lifecycle quad clocks probe_burst auto lead ceiling policy policy_late)
+        foreach(_group IN ITEMS pacing lifecycle quad clocks m3 probe_burst auto lead ceiling policy policy_late)
             add_test(NAME depthxr_framegen_presenter_tests_${_group}
                      COMMAND depthxr_framegen_presenter_tests --group ${_group})
             list(APPEND _presenter_tests depthxr_framegen_presenter_tests_${_group})

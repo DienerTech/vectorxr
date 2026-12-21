@@ -23,6 +23,7 @@
 #include "depthxr/engine_motion.h"
 #include "depthxr/framegen_auto.h"
 #include "depthxr/framegen_gpu.h"
+#include "depthxr/framegen_source_budget.h"
 #include "depthxr/framegen_trace.h"
 #include "depthxr/settings.h"
 
@@ -236,6 +237,7 @@ struct FrameGenStatus {
     std::uint64_t output_bytes{0};
     std::optional<FrameGenMemoryBudget> memory;
     bool gpu_gating{false};           // game waits are held until its GPU catches up
+    bool source_standby{false};       // sustained first-use age safety guard stood down to native passthrough
     std::uint64_t gpu_waits{0};       // game waits held for its GPU (over 0.5 ms)
     std::uint64_t gpu_wait_timeouts{0};
     std::uint64_t pauses{0};          // gaps no frame is measured or extrapolated across
@@ -714,6 +716,7 @@ class FrameGenPresenter {
     // without a presenter thread, for the presenter tests.
     friend class FrameGenLeadTestPeer;
     friend class FrameGenFlowTestPeer;
+    friend class FrameGenContinuousTestPeer;
     struct SwapchainRecord {
         std::int64_t format{0};
         std::uint32_t sample_count{1};
@@ -769,6 +772,10 @@ class FrameGenPresenter {
         // slot ({} when unknown), for the GPU timing in the summary.
         std::chrono::steady_clock::time_point real_due{};
         std::chrono::steady_clock::time_point generated_due{};
+        std::chrono::steady_clock::time_point grant{};
+        std::uint32_t lead{0};
+        std::uint32_t deadline_lead{0};
+        bool moved_first{false};
         bool spare{false}; // the last fraction is a spare (FrameGenTuning::spare)
     };
 
@@ -896,8 +903,12 @@ class FrameGenPresenter {
         // Its lead sample (UpdateLeadLocked), taken when a refresh first
         // chooses it: on time only if its game frame had reached the GPU.
         std::uint32_t lead{0};
+        // The lead that actually fixed `needed` (in JIT interpolation between
+        // A and B, A's lead fixes B's first-interpolation slot A.target + P).
+        std::uint32_t deadline_lead{0};
         std::uint32_t multiplier{2};
         XrTime needed{0};                // the refresh it is first needed for
+        std::chrono::steady_clock::time_point grant{}; // wait grant time (E4 readiness & sustained-age guard)
         std::optional<double> slack_ms;  // how much later its end could have come
         std::uint64_t capture_mark{0};   // FrameGenGpu::CaptureMark covering its views' captures
         bool captured_early{false};      // captured a refresh or more before it was needed
@@ -928,6 +939,7 @@ class FrameGenPresenter {
         XrTime first_time{0};
         bool interpolate{false};
         bool jit{false};               // presented just in time (jit_ when it was waited)
+        bool continuous{false};        // stamped on the continuous XR clock (Continuous-Time Dynamic)
         std::uint32_t multiplier{2};
         std::uint32_t lead{0};         // refreshes between its release and target_slot
         bool begun{false};
@@ -1004,6 +1016,10 @@ class FrameGenPresenter {
     std::uint32_t EffectiveMultiplierLocked() const;
     // Dynamic in effect: chosen, and the presenter thread extrapolates.
     bool DynamicLocked() const;
+    // Continuous-Time Dynamic in effect: JIT threaded Dynamic + Interpolate.
+    bool ContinuousDynamicLocked() const;
+    // Exact-copy snap tolerance for Continuous-Time Dynamic (~1.4 ms at 90 Hz).
+    static XrDuration ContinuousSnapNs(XrDuration period);
     // Dynamic: refreshes per real frame, smoothed and rounded (2-4).
     std::uint32_t DynamicSlotsLocked() const;
     // Dynamic: generated frames (sets of output images) one real frame may use.
@@ -1323,6 +1339,13 @@ class FrameGenPresenter {
     // Forgets the frames judged at the lead (it changed, or starts over).
     void ClearLeadHistoryLocked();
     void UpdateLeadLocked(bool late, std::optional<double> slack_ms, std::uint32_t lead, std::uint32_t multiplier);
+    void UpdateJitLeadLocked(const JitFrame& frame, bool late, std::optional<double> slack_ms);
+    void NoteWaitBacklogLocked(std::chrono::steady_clock::time_point now, std::uint64_t candidate, bool pending,
+                               std::uint32_t multiplier);
+    void NoteE4ReadySlackLocked(std::chrono::steady_clock::time_point now, double slack_ms, std::uint32_t lead,
+                                std::uint32_t multiplier, XrDuration period);
+    void ResetLeadFloorLocked(std::chrono::steady_clock::time_point now);
+    void ResetE4StateLocked();
     // How long after lead_calm_since_ the next calm probe comes: probe_after,
     // or the wait below the lowest lead known to hold.
     std::chrono::milliseconds CalmProbeWaitLocked() const;
@@ -1454,6 +1477,7 @@ class FrameGenPresenter {
         bool ring_short_composed{false};        // ...a claimed quad frame's...
         std::chrono::steady_clock::time_point ring_short_at{}; // ...and when the check found it so
         bool as_is{false};      // nothing written: the frame (JitFrame::as_is) is shown as the layer composed it
+        bool lock_busy{false};  // presenter thread timed out waiting for gpu_mutex_; repeated last frame cleanly
         bool failed{false};     // writing was attempted and failed: outputs, an acquire or wait, or the GPU
         bool timed_out{false};  // ...an output image the runtime did not hand back in time
         std::string error;
@@ -1859,6 +1883,43 @@ class FrameGenPresenter {
     // no capture running meanwhile (a slow GPU is held for, a stuck one not).
     bool gpu_gate_enabled_{true};
     bool gpu_gate_armed_{false};
+    // Immediate GPU capture-backlog detector (arms within ~0.5-1 s when >1
+    // frame stays pending on a progressing GPU, across all multipliers/APIs).
+    struct GpuBacklogState {
+        std::uint64_t disruptions{0};
+        std::uint64_t last_pending_reached{0};
+        std::uint32_t waits{0};
+        std::uint32_t pending{0};
+        std::uint32_t pending_progress{0};
+        std::chrono::steady_clock::time_point since{};
+        std::chrono::steady_clock::time_point last_wait{};
+        std::chrono::steady_clock::time_point quiet_until{};
+    };
+    GpuBacklogState gpu_backlog_;
+    // Sustained first-use age safety guard & queue timing trace switches.
+    FrameGenSourceBudget source_budget_;
+    bool source_budget_override_{false};
+    bool trace_queue_{false};
+    bool continuous_dynamic_{false};
+    // Unified E4 GPU+analysis readiness slack tracker and gentle sub-slot phase
+    // alignment (aligns readiness just before synthesis enqueue without losing FPS).
+    struct E4SlackSample {
+        std::chrono::steady_clock::time_point at{};
+        double slack_ms{0.0};
+        std::uint32_t lead{0};
+        std::uint32_t multiplier{0};
+    };
+    std::deque<E4SlackSample> e4_slack_;
+    double phase_delay_ms_{0.0};
+    std::uint32_t cadence_held_streak_{0};
+    std::uint32_t e4_failed_lead_{0};
+    std::chrono::steady_clock::time_point e4_failed_until_{};
+    std::chrono::milliseconds e4_failed_backoff_{1500};
+    // Rolling hardware optical-flow latency samples for immediate latency-aware
+    // flow selection (avoids waiting for multi-window failure cascades on 8-11 ms OFA).
+    std::deque<double> hw_measure_lag_ms_;
+    std::deque<double> hw_ofa_ms_;
+    std::uint64_t interpolate_flow_budget_pixels_{0};
     // The last summary window's evidence for GPU-aware pacing, pending the
     // next window (NoteGpuEvidenceLocked).
     std::optional<GpuEvidence> summary_evidence_;
@@ -2399,6 +2460,13 @@ class FrameGenPresenter {
         std::chrono::steady_clock::time_point real_due{};
         std::chrono::steady_clock::time_point generated_due{};
         std::chrono::steady_clock::time_point capture_pending_from{};
+        std::chrono::steady_clock::time_point grant{};
+        std::uint32_t lead{0};
+        std::uint32_t deadline_lead{0};
+        std::uint32_t multiplier{2};
+        XrDuration period{0};
+        bool moved_first{false};
+        bool jit{false};
         bool hardware_flow{false};
     };
     std::deque<GpuDue> gpu_due_;
@@ -2438,6 +2506,7 @@ class FrameGenPresenter {
     // `runtime_end_margin_ms_` how long before the slot a frame goes.
     // `runtime_end_hold_ms_`: since the last summary, how long frames waited.
     void ResetRuntimeEndHoldLocked();
+    void ResetRunningStartWindowLocked();
     double runtime_end_block_ms_{0.0};
     std::uint32_t runtime_end_block_samples_{0};
     std::uint32_t runtime_end_warmup_{0};
@@ -2456,6 +2525,22 @@ class FrameGenPresenter {
     std::vector<double> runtime_end_hold_ms_;
     bool runtime_end_hold_{true}; // VECTORXR_FRAMEGEN_END_HOLD (on unless "off")
     bool logged_runtime_end_hold_{false};
+    // RunningStart runtimes (e.g. VDXR default) block briefly in xrWaitFrame
+    // (~15-20% of a refresh) and spend most of the refresh inside xrEndFrame
+    // holding the swapchain mutex. Opening a bounded pre-end swapchain window
+    // (< 31% of a refresh, well inside the RunningStart deadline and never
+    // arming runtime_end_hold_) prevents 5-10 ms xrAcquireSwapchainImage stalls
+    // on the application thread while keeping barrier shortening verified.
+    double running_start_end_ms_{0.0};
+    std::uint32_t running_start_warmup_{0};
+    std::deque<double> running_start_end_window_;
+    double running_start_window_ms_{0.0};
+    std::uint32_t running_start_shortened_{0};
+    std::uint32_t running_start_unshortened_{0};
+    std::uint32_t running_start_wait_paced_streak_{0};
+    bool running_start_barrier_confirmed_{false};
+    bool running_start_fixed_cost_{false};
+    double last_runtime_end_call_ms_{0.0};
     // Since the last summary, for the game's frames (ThreadedWaitLocked,
     // ThreadedEndJit):
     std::uint64_t told_lead_sum_{0};      // the leads told, summed

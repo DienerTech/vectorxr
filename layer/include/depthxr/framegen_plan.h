@@ -1512,6 +1512,9 @@ class FrameGenHistoryState {
     FrameGenViewRequest Effective(const FrameGenViewRequest& request) const;
     // `trusted`: the newest trust scores were written (kTrustUpdate ran).
     void Commit(bool synthesized, bool trusted = false);
+    // The flow textures may be rebuilt at the same level if a partial
+    // ring resize has to fall back to a full replacement.
+    void InvalidateFlow() { filtered_valid_ = {}; }
     void Invalidate();
 
     std::uint8_t Newest() const { return newest_; }

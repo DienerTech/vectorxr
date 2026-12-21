@@ -19,7 +19,9 @@
 
 #include "depthxr/config_parser.h"
 #include "depthxr/effects.h"
+#include "depthxr/framegen_flow_capacity.h"
 #include "depthxr/framegen_plan.h"
+#include "depthxr/framegen_source_budget.h"
 #include "depthxr/input_devices.h"
 #include "depthxr/logger.h"
 #include "depthxr/image_postfx.h"
@@ -9297,6 +9299,111 @@ void TestSessionGraphicsAdapterIds() {
            "No adapter with a device's IDs must say so and why: " + text);
 }
 
+void TestFrameGenFlowCapacity() {
+    using depthxr::FrameGenExtent;
+    using depthxr::FrameGenFlowCapacity;
+    // Fixed-res Star Citizen Kareah stereo backing (5190x4168 -> half 2595x2084):
+    // must cap at align8(ceil(source/2)) = 2600x2088 instead of the 512-px cliff 3072x2560.
+    const FrameGenExtent kareah = FrameGenFlowCapacity({2595, 2084}, {5190, 4168});
+    Expect(kareah.width == 2600 && kareah.height == 2088,
+           "Fixed-res stereo OFA capacity must cap at 2600x2088, got " + std::to_string(kareah.width) + "x" +
+               std::to_string(kareah.height));
+    const double pixel_ratio = (static_cast<double>(kareah.width) * kareah.height) / (2595.0 * 2084.0);
+    Expect(pixel_ratio <= 1.05, "Fixed-res OFA pixel ratio exceeded 1.05");
+
+    // Unknown source retains 512-texel DRS bucket.
+    const FrameGenExtent unknown = FrameGenFlowCapacity({2595, 2084});
+    Expect(unknown.width == 3072 && unknown.height == 2560, "Unknown source should keep 512-px DRS bucket");
+
+    // Odd backing dimensions round up safely before align8.
+    const FrameGenExtent odd = FrameGenFlowCapacity({1299, 1043}, {2597, 2085});
+    Expect(odd.width == 1304 && odd.height == 1048, "Odd backing dimensions did not round up and align8");
+
+    // DRS subrects inside a fixed backing image reuse identical bucket capacities (zero churn).
+    const FrameGenExtent drs_high = FrameGenFlowCapacity({2400, 1920}, {5190, 4168});
+    const FrameGenExtent drs_mid = FrameGenFlowCapacity({2100, 1680}, {5190, 4168});
+    Expect(drs_high.width == 2560 && drs_high.height == 2048, "DRS subrect below backing cap should bucket cleanly");
+    Expect(drs_mid.width == 2560 && drs_mid.height == 2048, "DRS subrects in same bucket should share capacity");
+
+    // Small extents clamp to floor (768x512); >8192 passes through unchanged.
+    const FrameGenExtent tiny = FrameGenFlowCapacity({400, 300}, {800, 600});
+    Expect(tiny.width == 768 && tiny.height == 512, "Small extents should clamp to floor 768x512");
+    const FrameGenExtent huge = FrameGenFlowCapacity({9000, 4096}, {18000, 8192});
+    Expect(huge.width == 9000 && huge.height == 4096, "Extents above 8192 should pass through unchanged");
+}
+
+void TestFrameGenSourceBudget() {
+    using depthxr::FrameGenSourceBudget;
+    using Ms = FrameGenSourceBudget::Ms;
+    const auto base = FrameGenSourceBudget::Clock::now();
+
+    // Disabled when configured to 0 ms.
+    FrameGenSourceBudget disabled;
+    disabled.Configure(Ms(0));
+    Expect(!disabled.Enabled() && !disabled.Held(), "0 ms source budget must be disabled");
+
+    FrameGenSourceBudget budget;
+    budget.Configure(FrameGenSourceBudget::kDefaultLimit);
+    budget.Start(base);
+    Expect(budget.Enabled() && !budget.Held() && budget.Limit() == Ms(120), "Default source budget should be 120 ms");
+
+    // Repeated source IDs and settle window (2 s) never trigger.
+    auto t = base;
+    std::uint64_t src = 1;
+    for (int i = 0; i < 40; ++i) {
+        t += Ms(45);
+        Expect(!budget.Observe(src++, t - Ms(200), t), "Settle window must not trigger standby");
+    }
+    // Duplicate source IDs ignored.
+    const std::uint64_t dup = src - 1;
+    for (int i = 0; i < 30; ++i) {
+        t += Ms(11);
+        Expect(!budget.Observe(dup, t - Ms(250), t), "Repeated source IDs must not trigger standby");
+    }
+
+    // One overloaded window followed by a healthy window must NOT trigger (hitch immunity).
+    for (int i = 0; i < 20; ++i) {
+        t += Ms(60);
+        Expect(!budget.Observe(src++, t - Ms(180), t), "Single overloaded window must not trigger yet");
+    }
+    for (int i = 0; i < 25; ++i) {
+        t += Ms(45);
+        Expect(!budget.Observe(src++, t - Ms(60), t), "Healthy second window must clear prior overload");
+    }
+
+    // Effective limit scaling (e.g. 4x at 156 ms) permits 135 ms sources cleanly.
+    for (int i = 0; i < 60; ++i) {
+        t += Ms(45);
+        Expect(!budget.Observe(src++, t - Ms(135), t, Ms(156)), "4x scaled effective limit should allow 135 ms age");
+    }
+
+    // Two consecutive overloaded 1 s windows trigger cleanly.
+    bool triggered = false;
+    for (int i = 0; i < 60; ++i) {
+        t += Ms(50);
+        if (budget.Observe(src++, t - Ms(190), t)) {
+            triggered = true;
+            break;
+        }
+    }
+    Expect(triggered && budget.Held(), "Sustained overload across two 1 s windows must trigger standby");
+
+    // Unhealthy passthrough resets recovery; sustained healthy fast passthrough recovers after hold.
+    for (int i = 0; i < 15; ++i) {
+        t += Ms(30);
+        Expect(!budget.Passthrough(t, false), "Unhealthy passthrough must not recover");
+    }
+    bool recovered = false;
+    for (int i = 0; i < 80; ++i) {
+        t += Ms(22);
+        if (budget.Passthrough(t, true)) {
+            recovered = true;
+            break;
+        }
+    }
+    Expect(recovered && !budget.Held(), "Sustained healthy passthrough must recover cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -9336,6 +9443,8 @@ int main() {
     TestFrameGenOsdRows();
     TestOsdPerformanceRow();
     TestFrameGenPlan();
+    TestFrameGenFlowCapacity();
+    TestFrameGenSourceBudget();
     TestFrameGenDepthGuard();
     TestFrameGenHistoryState();
     TestFrameGenEngineImageTracker();

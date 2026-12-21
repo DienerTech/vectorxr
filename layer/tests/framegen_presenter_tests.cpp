@@ -7952,7 +7952,12 @@ LeadRun RunLeadAfterHitches(bool probes, bool hitch_events = false) {
     runtime.paced = true;
     std::unique_ptr<App> owned;
     App* app = nullptr;
+    // Isolate FrameGenLeadPolicy's hitch-event & probe timing from Milestone 3's
+    // fast GPU-backlog wait gating (just as RunCeilingHitches does); fast GPU
+    // backlog arming is tested directly in TestM3ImmediateGpuBacklogArmsPromptlyAndIgnoresStalls.
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::kDynamic, app, runtime, owned);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     FrameGenLeadPolicy policy;
     policy.probe_after = probes ? 250ms : 600s;
     policy.judge = 200ms;
@@ -10450,10 +10455,12 @@ void TestQuadNoOpenFrameOnBlankingRuntime() {
     const int open_before = runtime.discarded;
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; std::chrono::steady_clock::now() - start < 1500ms; ++i) {
-        // The layer composes every second frame; the claimed frame after
-        // each fails to be written.
+        // The layer composes every second frame; hold compose_fail across two
+        // consecutive iterations (as TestQuadFailedWriteRepeatsLastShown does)
+        // so a claimed frame fails to be written regardless of whether E4 lead
+        // recovery has already settled to lead=3 (1-frame lag) or sits higher.
         app.force = i % 4 == 0 || i % 4 == 2 ? std::optional<FrameGenQuadRoute>(FrameGenQuadRoute::kBusy) : std::nullopt;
-        gpu.compose_fail = i % 4 == 1;
+        gpu.compose_fail = i % 4 == 1 || i % 4 == 2;
         app.Frame(4000us);
     }
     gpu.compose_fail = false;
@@ -16673,7 +16680,12 @@ void TestLeadCeilingKeepsLeadTheRingHolds() {
 // ring then holds the ceiling at 8.
 void TestLeadCeilingRespectsProvenLead() {
     const std::string name = "ring ceiling, proven lead";
+    // FakeGpu::capture_lag is a fixed non-queuing delay rather than a real GPU
+    // queue; isolate the ring-ceiling probe check from GPU-ahead wait gating
+    // (as TestLeadCeilingRetriesWhenLate does).
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     CeilingGame game(false, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     FrameGenLeadPolicy policy;
     policy.probe_after = 250ms;
     policy.judge = 300ms;
@@ -16898,7 +16910,12 @@ CeilingHitchRun RunCeilingHitches(bool on, bool hitch_events, bool proven_first 
                              (proven_first ? " (8 proven first)" : "") +
                              (stall_every != 112 ? " (every " + std::to_string(stall_every) + " frames)" : "") +
                              (on ? "" : " (off)");
+    // FakeGpu::capture_lag is a fixed non-queuing delay rather than a real GPU
+    // queue; isolate the ring-ceiling check from GPU-ahead wait gating (as
+    // TestLeadCeilingRetriesWhenLate does).
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "off");
     CeilingGame game(false, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2);
+    _putenv_s("VECTORXR_FRAMEGEN_GPU_AHEAD", "");
     FrameGenLeadPolicy policy;
     policy.hitch_events = hitch_events;
     policy.ring_ceiling = on;
@@ -17513,6 +17530,58 @@ class FrameGenFlowTestPeer {
     static void Pause(FrameGenPresenter& p) {
         std::scoped_lock lock(p.mutex_);
         ++p.totals_.pauses;
+    }
+    static void SetupE4(FrameGenPresenter& p, std::uint32_t lead, XrDuration period, bool gpu_gate_armed = false) {
+        std::scoped_lock lock(p.mutex_);
+        p.jit_ = true;
+        p.compositor_running_ = true;
+        p.gpu_gate_armed_ = gpu_gate_armed;
+        p.last_period_ = period;
+        p.slot_period_ = period;
+        p.lead_slots_ = lead;
+        p.lead_policy_.pinned_lead = 0;
+        p.lead_policy_.slack_hysteresis = true;
+        p.lead_calm_since_ = Clock::now() - std::chrono::seconds(30);
+    }
+    static void FeedE4Slack(FrameGenPresenter& p, Clock::time_point now, double slack_ms, std::uint32_t lead,
+                            std::uint32_t multiplier, XrDuration period) {
+        std::scoped_lock lock(p.mutex_);
+        p.NoteE4ReadySlackLocked(now, slack_ms, lead, multiplier, period);
+    }
+    static std::uint32_t LeadSlots(FrameGenPresenter& p) {
+        std::scoped_lock lock(p.mutex_);
+        return p.lead_slots_;
+    }
+    static void ScoreCleanWithSlack(FrameGenPresenter& p, double cpu_slack_ms, std::uint32_t multiplier) {
+        std::scoped_lock lock(p.mutex_);
+        p.UpdateLeadLocked(false, cpu_slack_ms, p.lead_slots_, multiplier);
+    }
+    static void FeedHardwareLag(FrameGenPresenter& p, Clock::time_point now, double lag_ms, double ofa_ms) {
+        std::scoped_lock lock(p.mutex_);
+        p.last_period_ = kPeriod;
+        p.slot_period_ = kPeriod;
+        FrameGenPresenter::PendingFrame frame;
+        frame.real_due = now + 20ms;
+        frame.generated_due = now + 10ms;
+        FrameGenAnalysisTiming timing;
+        timing.submission = 200 + p.totals_.analyses_timed;
+        timing.capture_end = now;
+        timing.start = now + std::chrono::microseconds(static_cast<std::int64_t>((lag_ms - ofa_ms) * 1000.0));
+        timing.hardware_start = timing.start;
+        timing.hardware_end = now + std::chrono::microseconds(static_cast<std::int64_t>(lag_ms * 1000.0));
+        timing.end = timing.hardware_end;
+        p.NoteGpuTimingLocked(timing.submission, frame, std::nullopt, {timing}, {}, true);
+        p.UpdateInterpolateFlowLocked(now, FrameGenSynthesisMode::kInterpolate, true);
+    }
+    static void SetBacklog(FrameGenPresenter& p, Clock::time_point now, std::uint64_t candidate, bool pending,
+                           std::uint32_t multiplier) {
+        std::scoped_lock lock(p.mutex_);
+        p.gpu_gate_enabled_ = true;
+        p.NoteWaitBacklogLocked(now, candidate, pending, multiplier);
+    }
+    static bool GpuGateArmed(FrameGenPresenter& p) {
+        std::scoped_lock lock(p.mutex_);
+        return p.gpu_gate_armed_;
     }
     static void Available(FrameGenPresenter& p, bool available) {
         std::scoped_lock lock(p.mutex_);
@@ -18327,6 +18396,163 @@ void TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon() {
     }
 }
 
+void TestM3LatencyBudgetSwitchesHardwareToShaderFast() {
+    using Clock = std::chrono::steady_clock;
+    // Fast hardware OFA (~1.5 ms) stays on hardware.
+    {
+        FrameGenPresenter p;
+        const auto t0 = Clock::now();
+        FrameGenFlowTestPeer::Prepare(p, t0);
+        for (int i = 0; i < 12; ++i) {
+            FrameGenFlowTestPeer::FeedHardwareLag(p, t0 + std::chrono::milliseconds(i * 33), 1.8, 1.5);
+        }
+        const auto st = FrameGenFlowTestPeer::Get(p);
+        Check(st.hardware, "M3: fast OFA (1.5 ms) must remain on hardware flow");
+        Check(st.fallbacks == 0, "M3: fast OFA must record zero fallbacks");
+    }
+    // Slow high-res hardware OFA (~9.5 ms lag, ~8.5 ms OFA) switches promptly to shader.
+    {
+        FrameGenPresenter p;
+        const auto t0 = Clock::now();
+        FrameGenFlowTestPeer::Prepare(p, t0);
+        for (int i = 0; i < 12; ++i) {
+            FrameGenFlowTestPeer::FeedHardwareLag(p, t0 + std::chrono::milliseconds(i * 33), 9.5, 8.5);
+        }
+        const auto st = FrameGenFlowTestPeer::Get(p);
+        Check(!st.hardware, "M3: slow OFA (8.5 ms > budget) must auto-switch to shader flow");
+        Check(st.fallbacks >= 1, "M3: slow OFA auto-switch must increment fallback count");
+        Check(st.reason.find("auto latency budget") != std::string::npos,
+              "M3: slow OFA auto-switch reason must mention auto latency budget (got '" + st.reason + "')");
+    }
+}
+
+void TestM3E4SlackFastMultiSlotDropAndBlindDropGuard() {
+    using Clock = std::chrono::steady_clock;
+    // 1. Multi-slot E4 recovery: 28 ms of readiness slack (> 2*period + 3.5 ms)
+    // drops multiple lead slots immediately in 6 samples (no 60 s wait).
+    {
+        FrameGenPresenter p;
+        FrameGenFlowTestPeer::SetupE4(p, 8, kPeriod);
+        const auto t0 = Clock::now();
+        for (int i = 0; i < 6; ++i) {
+            FrameGenFlowTestPeer::FeedE4Slack(p, t0 + std::chrono::milliseconds(i * 33), 28.0, 8, 3, kPeriod);
+        }
+        const std::uint32_t after = FrameGenFlowTestPeer::LeadSlots(p);
+        Check(after <= 6, "M3: E4 slack=28 ms at lead=8 must multi-slot drop to <=6 (got " + std::to_string(after) + ")");
+    }
+    // 2. Blind drop guard: when live E4 slack is 5.0 ms (< period + 1.5 ms) on
+    // an asynchronously GPU-gated workload, CPU-only step_down and calm probes
+    // must NOT drop lead_slots_ blindly.
+    {
+        FrameGenPresenter p;
+        FrameGenFlowTestPeer::SetupE4(p, 10, kPeriod, true);
+        const auto t0 = Clock::now();
+        for (int i = 0; i < 10; ++i) {
+            FrameGenFlowTestPeer::FeedE4Slack(p, t0 + std::chrono::milliseconds(i * 33), 5.0, 10, 3, kPeriod);
+        }
+        for (int i = 0; i < 25; ++i) {
+            FrameGenFlowTestPeer::ScoreCleanWithSlack(p, 25.0, 3);
+        }
+        const std::uint32_t after = FrameGenFlowTestPeer::LeadSlots(p);
+        Check(after == 10, "M3: live E4 slack=5.0 ms must block blind lead drop from 10 (got " + std::to_string(after) + ")");
+    }
+}
+
+void TestM3ImmediateGpuBacklogArmsPromptlyAndIgnoresStalls() {
+    // End-to-end GPU-bound workload (40 ms GPU > 33.3 ms 3x cadence, 3 frames
+    // ahead) must arm GPU capture gating in < 2.5 s instead of waiting 60 s.
+    {
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        gpu.game_gpu = 40ms;
+        gpu.frames_ahead = 3;
+        Runtime runtime;
+        runtime.paced = true;
+        SessionLog log("m3-gpu-backlog-fast");
+        std::unique_ptr<App> owned;
+        App* app = nullptr;
+        StartJit(presenter, gpu, FrameGenSynthesisMode::kInterpolate, FrameGenMultiplier::k3, app, runtime, owned,
+                 log.logger.get());
+        app->before_release = [&] { gpu.GameFrame(); };
+        for (int i = 0; i < 4; ++i) app->Frame();
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < 3800ms) {
+            app->Frame();
+            if (FrameGenFlowTestPeer::GpuGateArmed(presenter)) break;
+        }
+        const bool armed = FrameGenFlowTestPeer::GpuGateArmed(presenter);
+        presenter.Stop();
+        Check(armed, "M3: progressing GPU backlog must arm gpu_gate_armed_ within 3.8 s (vs legacy 60 s)");
+        Check(!log.Lines("holds the game's waits until its GPU catches up").empty(),
+              "M3: GPU backlog arming must log clear user diagnostic");
+    }
+    // Stalled / paused GPU where candidate mark never advances must NOT falsely arm.
+    {
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        gpu.hold_captures = true;
+        Runtime runtime;
+        runtime.paced = true;
+        std::unique_ptr<App> owned;
+        App* app = nullptr;
+        StartJit(presenter, gpu, FrameGenSynthesisMode::kInterpolate, FrameGenMultiplier::k3, app, runtime, owned,
+                 nullptr);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 12; ++i) {
+            FrameGenFlowTestPeer::SetBacklog(presenter, t0 + std::chrono::milliseconds(i * 100), 1, true, 3);
+        }
+        const bool armed = FrameGenFlowTestPeer::GpuGateArmed(presenter);
+        presenter.Stop();
+        Check(!armed, "M3: stalled non-advancing capture mark must not arm gpu_gate_armed_");
+    }
+}
+
+void TestM3RunningStartWindowSurvivesSingleWaitDip() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = false;
+    SessionLog log("m3-running-start-dip");
+    XrTime next_time = 1'000'000'000;
+    auto epoch = std::chrono::steady_clock::now();
+    std::int64_t tick = 0;
+    std::atomic<int> wait_idx{0};
+
+    FrameGenRuntimeCalls calls;
+    calls.wait = [&](XrSession, const XrFrameWaitInfo*, XrFrameState* state) {
+        const int idx = ++wait_idx;
+        // Occasional single-frame < 0.4 ms wait dip after confirmation must
+        // neither arm end-hold nor drop the RunningStart window.
+        const auto wait_dur = (idx > 25 && idx % 15 == 0) ? 350us : 1750us;
+        SleepPrecise(std::chrono::steady_clock::now() + wait_dur);
+        state->predictedDisplayTime = next_time;
+        next_time += kPeriod;
+        state->predictedDisplayPeriod = kPeriod;
+        state->shouldRender = XR_TRUE;
+        return XR_SUCCESS;
+    };
+    calls.begin = [&](XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; };
+    calls.submit = [&](XrSession, const XrFrameEndInfo*) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto refresh = std::chrono::nanoseconds(kPeriod);
+        const std::int64_t next_tick = std::max(tick + 1, (now - epoch) / refresh + 1);
+        tick = next_tick;
+        SleepPrecise(epoch + next_tick * refresh);
+        return XR_SUCCESS;
+    };
+
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kInterpolate, FrameGenMultiplier::k2, app, runtime, owned,
+             log.logger.get());
+    app->calls = calls;
+    for (int i = 0; i < 4; ++i) app->Frame();
+    RunWork(*app, 700ms, kLightWork);
+    presenter.Stop();
+    Check(log.Lines("holds frames in xrEndFrame").empty(),
+          "M3: RunningStart with occasional single-frame wait dip must never arm runtime_end_hold_");
+}
+
 // --group <name> runs one group of the tests below (GROUP marks where each
 // begins), so CTest can run the groups side by side; without it, all of them.
 const char* g_group = nullptr;
@@ -18685,6 +18911,11 @@ int main(int argc, char** argv) {
     RUN(TestWedgedWaitBoundedExitAndAbandon);
     RUN(TestQuadSplitFallbackBypassesSynthesis);
     RUN(TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon);
+    GROUP("m3");
+    RUN(TestM3LatencyBudgetSwitchesHardwareToShaderFast);
+    RUN(TestM3E4SlackFastMultiSlotDropAndBlindDropGuard);
+    RUN(TestM3ImmediateGpuBacklogArmsPromptlyAndIgnoresStalls);
+    RUN(TestM3RunningStartWindowSurvivesSingleWaitDip);
     GROUP("probe_burst");
     RUN(TestAutoProbeSurvivesTransitionBurst);
     // Auto's rules against a user's sessions (Star Citizen and Starfield,

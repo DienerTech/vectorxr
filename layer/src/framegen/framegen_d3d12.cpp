@@ -9,6 +9,7 @@
 #include "depthxr/framegen_flow_capacity.h"
 #include "depthxr/framegen_gpu.h"
 #include "depthxr/framegen_hardware_watch.h"
+#include "depthxr/framegen_trace.h"
 #include "depthxr/config_path.h"
 
 #ifdef DEPTHXR_NVOF
@@ -225,6 +226,7 @@ struct Texture {
     D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_COMMON};
     bool uav{false};
     std::shared_ptr<AliasedSlot> alias_slot;
+    UINT64 committed_bytes{0};
 };
 
 // Identifies the image a view's history was captured from at release time.
@@ -255,6 +257,14 @@ struct ViewResources {
     std::array<Texture, kFrameGenHistoryRingMax> filtered;
     // FrameGenTuning::cover: the flow filtered for extrapolation as well.
     std::array<Texture, kFrameGenHistoryRingMax> filtered_cover;
+    // During a change of flow grid (hardware <-> shader), old slots still belong
+    // to frames that used them. Each bit marks a slot to replace on its next capture.
+    unsigned pending_flow{};
+    struct RetiredFlow {
+        Texture filtered, cover;
+        UINT64 until;
+    };
+    std::vector<RetiredFlow> retired_flow;
     std::array<Texture, kFrameGenPyramidLevels + 1> luma_newest;
     std::array<Texture, kFrameGenPyramidLevels + 1> luma_previous;
     std::array<Texture, kFrameGenPyramidLevels + 1> flow;
@@ -1386,6 +1396,9 @@ class D3D12FrameGen final : public FrameGenGpu {
             }
         }
 #endif
+        // Includes the game queue's capture fence, so no displaced flow
+        // textures need to survive a completed drain.
+        for (auto& view : views_) view.retired_flow.clear();
         // Engine motion censuses that ran are read now (EngineStatus), and
         // the evidence and world fits, oldest first.
         ReadMotion();
@@ -1396,6 +1409,19 @@ class D3D12FrameGen final : public FrameGenGpu {
         for (FrameSlot* slot : pending) {
             ReadEngineEvidence(*slot);
             ReadWorldFits(*slot);
+        }
+        if (queue_trace_ && queue_trace_->Enabled()) {
+            for (FrameSlot* slot : pending) {
+                if (slot->analysis_pending && fence_ && fence_->GetCompletedValue() >= slot->fence_value) {
+                    CollectTiming(*slot, static_cast<std::size_t>(slot - slots_.data()));
+                }
+            }
+            for (std::size_t i = 0; i < synthesis_slots_.size(); ++i) {
+                const auto& slot = synthesis_slots_[i];
+                if (slot.timed_id && slot.fence && slot.fence->GetCompletedValue() >= slot.fence_value) {
+                    CollectSynthesisStamp(i);
+                }
+            }
         }
         return true;
     }
@@ -3414,6 +3440,11 @@ class D3D12FrameGen final : public FrameGenGpu {
 
     bool Execute(const std::vector<FrameGenViewSubmission>& views, const FrameGenTuning& tuning,
                  FrameGenExecuteResult& result, std::string& error) override {
+        const bool trace_host = tuning.analyze_only && queue_trace_ && queue_trace_->Enabled();
+        const auto stamp = [trace_host] {
+            return trace_host ? FrameGenTrace::Ns(std::chrono::steady_clock::now()) : std::int64_t{};
+        };
+        const auto host_begin = stamp();
         edges_filled_ = true;
         // Frames generated here go out beside the real frame as the game
         // submitted it: no color of the layer's on them alone.
@@ -3443,9 +3474,11 @@ class D3D12FrameGen final : public FrameGenGpu {
         source_copied_ = false;
         const std::size_t slot_index = static_cast<std::size_t>(submission_ % kFramesInFlight);
         FrameSlot& slot = slots_[slot_index];
+        const auto slot_wait = stamp();
         if (!WaitForSlot(slot, error)) {
             return false;
         }
+        const auto slot_ready = stamp();
         ReadTiming(slot, slot_index);
         if (slot.analysis_pending) {
             CollectTiming(slot, slot_index); // before its stamps are written again
@@ -3933,18 +3966,30 @@ class D3D12FrameGen final : public FrameGenGpu {
             present_->Signal(present_fence_.Get(), ++present_value_);
             work_->Wait(present_fence_.Get(), present_value_);
         }
-        if (timed && SUCCEEDED(work_->GetClockCalibration(&slot.calibration_gpu, &slot.calibration_cpu))) {
+        const auto before_calibration = stamp();
+        if (timed && FrameGenTrace::Calibrate(queue_trace_, FrameGenTrace::QueueClock::Analysis,
+                                               slot.calibration_gpu, slot.calibration_cpu, [&](auto* g, auto* c) {
+                                                   return SUCCEEDED(work_->GetClockCalibration(g, c));
+                                               })) {
             slot.timed_submission = submission_ + 1;
         }
         // An analysis is timed from the newest capture it waits for (none
         // when it copied an image itself), whose stamps the game's queue took.
         slot.capture_mark = source_copied_ ? 0 : last_capture_value_;
         if (effective_tuning.analyze_only && slot.timed_submission && capture_query_heap_ &&
-            FAILED(queue_->GetClockCalibration(&capture_calibration_gpu_, &capture_calibration_cpu_))) {
+            !FrameGenTrace::Calibrate(queue_trace_, FrameGenTrace::QueueClock::Capture,
+                                      capture_calibration_gpu_, capture_calibration_cpu_, [&](auto* g, auto* c) {
+                                          return SUCCEEDED(queue_->GetClockCalibration(g, c));
+                                      })) {
             capture_calibration_gpu_ = capture_calibration_cpu_ = 0;
         }
         result.submission = slot.timed_submission;
+        const auto before_submit = stamp();
         hr = SubmitWork(commands_.Get());
+        if (trace_host) {
+            queue_trace_->Record("q.commands", submission_ + 1, host_begin, slot_wait, slot_ready,
+                                 before_calibration, before_submit, stamp());
+        }
         for (std::size_t i = 0; i < views.size(); ++i) {
             MarkUsed(views_[i], fence_.Get(), fence_value_); // submitted even when its signal failed
         }
@@ -3956,6 +4001,22 @@ class D3D12FrameGen final : public FrameGenGpu {
         slot.fence_value = fence_value_;
         slot.timing_pending = timed;
         slot.analysis_pending = effective_tuning.analyze_only && slot.timed_submission != 0;
+        if (slot.analysis_pending && !flow_config_recorded_ && queue_trace_ && queue_trace_->Enabled()) {
+            queue_trace_->Record("q.flowcfg", slot.timed_submission, flow_handoff_);
+            flow_config_recorded_ = true;
+        }
+#ifdef DEPTHXR_NVOF
+        if (slot.analysis_pending && slot.hardware_timed && atlas_in_use_ && queue_trace_ && queue_trace_->Enabled()) {
+            const auto area = [](const std::vector<FrameGenExtent>& sizes) {
+                std::int64_t total = 0;
+                for (const auto& size : sizes) total += static_cast<std::int64_t>(size.width) * size.height;
+                return total;
+            };
+            queue_trace_->Record("q.atlas", slot.timed_submission, atlas_.extent.width, atlas_.extent.height,
+                                 area(atlas_.active_inputs), area(atlas_.inputs),
+                                 static_cast<std::int64_t>(atlas_.inputs.size()), 1);
+        }
+#endif
         slot.engine_pending = evidence_recorded;
         slot.world_pending = fits_recorded;
         ++submission_;
@@ -4041,6 +4102,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     bool SupportsJustInTime() const override { return just_in_time_; }
+    bool SoftwareAdapter() const override { return wait_scale_ > 1; }
 
     bool Measured(std::uint64_t frame_id) const override {
         const AnalyzedFrame* found = FindAnalyzed(frame_id);
@@ -4399,6 +4461,28 @@ class D3D12FrameGen final : public FrameGenGpu {
 
     std::uint64_t CaptureMark() const override { return last_capture_value_; }
 
+    void SetQueueTrace(FrameGenTrace* trace) override {
+        queue_trace_ = trace;
+        flow_config_recorded_ = false;
+        if (!trace || !present_ || !just_in_time_ || synthesis_queries_) return;
+        constexpr UINT count = static_cast<UINT>(kSynthesisSlots * 2);
+        D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, 0};
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = count * sizeof(UINT64);
+        buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(present_->GetTimestampFrequency(&synthesis_hz_)) || !synthesis_hz_ ||
+            FAILED(device_->CreateQueryHeap(&queries, IID_PPV_ARGS(&synthesis_queries_))) ||
+            FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&synthesis_readback_)))) {
+            synthesis_queries_.Reset();
+            synthesis_readback_.Reset();
+        }
+    }
+
     bool CaptureReached(std::uint64_t mark) const override {
         ID3D12Fence* fence = CaptureFence();
         return !mark || !fence || fence->GetCompletedValue() >= mark;
@@ -4408,6 +4492,16 @@ class D3D12FrameGen final : public FrameGenGpu {
     // device or a signal that failed (the fence would never get there) ends
     // the wait at once, as reached.
     bool WaitCapture(std::uint64_t mark, std::chrono::milliseconds timeout) const override {
+        return WaitCaptureImpl(mark, timeout, {}, nullptr);
+    }
+
+    bool WaitCaptureUntil(std::uint64_t mark, std::chrono::steady_clock::time_point deadline,
+                          void* timer) const override {
+        return WaitCaptureImpl(mark, {}, deadline, static_cast<HANDLE>(timer));
+    }
+
+    bool WaitCaptureImpl(std::uint64_t mark, std::chrono::milliseconds timeout,
+                         std::chrono::steady_clock::time_point deadline, HANDLE timer) const {
         ID3D12Fence* fence = CaptureFence();
         if (!mark || !fence || fence->GetCompletedValue() >= mark) {
             return true;
@@ -4415,7 +4509,9 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (signal_failed_ || !capture_wait_event_ || FAILED(fence->SetEventOnCompletion(mark, capture_wait_event_))) {
             return true;
         }
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        if (deadline == std::chrono::steady_clock::time_point{}) {
+            deadline = std::chrono::steady_clock::now() + timeout;
+        }
         while (fence->GetCompletedValue() < mark) {
             if (signal_failed_ || FAILED(device_->GetDeviceRemovedReason())) {
                 return true;
@@ -4423,6 +4519,19 @@ class D3D12FrameGen final : public FrameGenGpu {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
                 return false;
+            }
+            if (timer) {
+                const auto slice = std::min(deadline, now + std::chrono::milliseconds(10)) - now;
+                LARGE_INTEGER due{};
+                due.QuadPart = -std::max<std::int64_t>(
+                    1, std::chrono::duration_cast<std::chrono::nanoseconds>(slice).count() / 100);
+                HANDLE handles[] = {capture_wait_event_, timer};
+                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+                    WaitForMultipleObjects(2, handles, FALSE, 10) != WAIT_FAILED) {
+                    continue;
+                }
+                timer = nullptr;
+                continue;
             }
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
             WaitForSingleObject(capture_wait_event_, static_cast<DWORD>(std::min<long long>(left, 10)));
@@ -4469,6 +4578,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         FrameGenAnalysisTiming timing;
         timing.submission = slot.timed_submission;
         timing.capture_end = CaptureEnd(slot.capture_mark);
+        timing.capture_mark = slot.capture_mark;
         timing.start = clock(stamps[0]);
         if (slot.hardware_timed) {
             timing.hardware_start = clock(stamps[1]);
@@ -4476,6 +4586,12 @@ class D3D12FrameGen final : public FrameGenGpu {
             timing.hardware_call_ms = slot.hardware_call_ms;
         }
         timing.end = clock(stamps[kTimingStamps - 1]);
+        if (queue_trace_ && queue_trace_->Enabled()) {
+            queue_trace_->Record("gpu.analysis", timing.submission, timing.capture_mark,
+                                 FrameGenTrace::Ns(timing.capture_end), FrameGenTrace::Ns(timing.start),
+                                 FrameGenTrace::Ns(timing.hardware_start), FrameGenTrace::Ns(timing.hardware_end),
+                                 FrameGenTrace::Ns(timing.end));
+        }
         constexpr std::size_t kKeptTimings = 16;
         if (timings_.size() >= kKeptTimings) {
             timings_.erase(timings_.begin());
@@ -4521,18 +4637,25 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (!capture_readback_ || !capture_frequency_ || !capture_calibration_cpu_ || !QueryPerformanceFrequency(&frequency)) {
             return;
         }
-        const D3D12_RANGE range{(slot_index * 2 + 1) * sizeof(UINT64), (slot_index * 2 + 2) * sizeof(UINT64)};
+        const D3D12_RANGE range{slot_index * 2 * sizeof(UINT64), (slot_index * 2 + 2) * sizeof(UINT64)};
         void* mapped = nullptr;
         if (FAILED(capture_readback_->Map(0, &range, &mapped))) {
             return;
         }
-        UINT64 stamp = 0;
-        std::memcpy(&stamp, static_cast<const std::byte*>(mapped) + range.Begin, sizeof(stamp));
+        UINT64 stamps[2]{};
+        std::memcpy(stamps, static_cast<const std::byte*>(mapped) + range.Begin, sizeof(stamps));
         const D3D12_RANGE written{0, 0};
         capture_readback_->Unmap(0, &written);
-        capture_ends_[capture_end_next_++ % capture_ends_.size()] = {
-            slot.fence_value, SteadyTime(stamp, capture_calibration_gpu_, capture_calibration_cpu_, capture_frequency_,
-                                         frequency.QuadPart)};
+        const auto clock = [&](UINT64 stamp) {
+            return SteadyTime(stamp, capture_calibration_gpu_, capture_calibration_cpu_, capture_frequency_,
+                              frequency.QuadPart);
+        };
+        const auto finish = clock(stamps[1]);
+        capture_ends_[capture_end_next_++ % capture_ends_.size()] = {slot.fence_value, finish};
+        if (queue_trace_ && queue_trace_->Enabled() && stamps[0] && stamps[1] >= stamps[0]) {
+            queue_trace_->Record("gpu.capture", slot.fence_value, FrameGenTrace::Ns(clock(stamps[0])),
+                                 FrameGenTrace::Ns(finish));
+        }
     }
 
     // When the capture that signalled `value` finished on the GPU ({}: not
@@ -4542,7 +4665,8 @@ class D3D12FrameGen final : public FrameGenGpu {
             return {};
         }
         for (std::size_t i = 0; i < capture_slots_.size(); ++i) {
-            if (capture_slots_[i].timed && capture_slots_[i].fence_value == value) {
+            const auto mark = capture_slots_[i].fence_value;
+            if (capture_slots_[i].timed && (mark == value || (queue_trace_ && mark < value))) {
                 KeepCaptureEnd(capture_slots_[i], i);
             }
         }
@@ -4682,6 +4806,34 @@ class D3D12FrameGen final : public FrameGenGpu {
         return ok;
     }
 
+    void CollectSynthesisStamp(std::size_t slot_index) {
+        auto& slot = synthesis_slots_[slot_index];
+        const UINT first_stamp = static_cast<UINT>(slot_index * 2);
+        if (slot.timed_id && synthesis_readback_ && queue_trace_ && queue_trace_->Enabled()) {
+            UINT64 gpu{}, cpu{};
+            LARGE_INTEGER hz{};
+            const D3D12_RANGE range{first_stamp * sizeof(UINT64), (first_stamp + 2) * sizeof(UINT64)};
+            void* mapped = nullptr;
+            if (QueryPerformanceFrequency(&hz) &&
+                FrameGenTrace::Calibrate(queue_trace_, FrameGenTrace::QueueClock::Synthesis, gpu, cpu,
+                                         [&](auto* g, auto* c) { return SUCCEEDED(present_->GetClockCalibration(g, c)); }) &&
+                SUCCEEDED(synthesis_readback_->Map(0, &range, &mapped))) {
+                UINT64 stamps[2]{};
+                std::memcpy(stamps, static_cast<const std::byte*>(mapped) + range.Begin, sizeof(stamps));
+                const D3D12_RANGE written{0, 0};
+                synthesis_readback_->Unmap(0, &written);
+                if (stamps[0] && stamps[1] >= stamps[0]) {
+                    auto ns = [&](UINT64 t) {
+                        return FrameGenTrace::Ns(SteadyTime(t, gpu, cpu, synthesis_hz_, hz.QuadPart));
+                    };
+                    queue_trace_->Record("gpu.synth", slot.timed_id, slot.analyzed, slot.exact, slot.queued_ns,
+                                         ns(stamps[0]), ns(stamps[1]), slot.fence_value);
+                }
+            }
+        }
+        slot.timed_id = 0;
+    }
+
     // The frame functions' common body: `record` records a frame written
     // just in time on the synthesis list, into a synthesis slot's
     // descriptors; it is submitted on the present queue once real frame
@@ -4694,6 +4846,10 @@ class D3D12FrameGen final : public FrameGenGpu {
             error = "D3D12 Frame Generation synthesis did not finish in time";
             return false;
         }
+        const bool tracing = synthesis_queries_ && queue_trace_ && queue_trace_->Enabled();
+        const UINT first_stamp = static_cast<UINT>(slot_index * 2);
+        if (tracing && slot.timed_id) CollectSynthesisStamp(slot_index);
+        slot.timed_id = 0;
         HRESULT hr = slot.allocator->Reset();
         if (SUCCEEDED(hr)) hr = synthesis_commands_->Reset(slot.allocator.Get(), nullptr);
         if (FAILED(hr)) {
@@ -4713,9 +4869,15 @@ class D3D12FrameGen final : public FrameGenGpu {
         commands_->SetComputeRootSignature(root_signature_.Get());
         profile_labels_.clear();
         if (profiling_) commands_->EndQuery(profile_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (tracing) commands_->EndQuery(synthesis_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_stamp);
         drawing_frame_ = frame.id;
         bool ok = record(error);
         drawing_frame_ = 0;
+        if (tracing) {
+            commands_->EndQuery(synthesis_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_stamp + 1);
+            commands_->ResolveQueryData(synthesis_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first_stamp, 2,
+                                        synthesis_readback_.Get(), first_stamp * sizeof(UINT64));
+        }
         if (profiling_) {
             commands_->ResolveQueryData(profile_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0,
                                         static_cast<UINT>(profile_labels_.size() + 1), profile_readback_.Get(), 0);
@@ -4754,6 +4916,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         // next frame on its queue) are not waited for.
         ID3D12Fence* done = nullptr;
         UINT64 done_value = 0;
+        if (tracing) slot.queued_ns = FrameGenTrace::Ns(std::chrono::steady_clock::now());
         hr = exact ? SubmitPresent(synthesis_commands_.Get(), CaptureFence(), frame.capture_value, done, done_value)
                    : SubmitPresent(synthesis_commands_.Get(), fence_.Get(), frame.work_value, done, done_value);
         for (std::size_t i = 0; i < frame.views.size(); ++i) {
@@ -4767,6 +4930,12 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         slot.fence = done;
         slot.fence_value = done_value;
+        if (tracing) {
+            slot.timed_id = synthesis_count_ + 1;
+            slot.analyzed = frame.id;
+            slot.exact = exact;
+            queue_trace_->Record("q.synth", slot.timed_id, slot.analyzed, exact, slot.queued_ns, done_value);
+        }
         for (std::size_t i = 0; i < frame.views.size(); ++i) {
             ViewResources& view = views_[i];
             auto& read = done == present_fence_.Get() ? view.slot_read_present : view.slot_read;
@@ -5187,6 +5356,8 @@ class D3D12FrameGen final : public FrameGenGpu {
             commands_.Reset();
             capture_commands_.Reset();
             synthesis_commands_.Reset();
+            synthesis_queries_.Reset();
+            synthesis_readback_.Reset();
             query_heap_.Reset();
             readback_.Reset();
             capture_query_heap_.Reset();
@@ -5245,6 +5416,8 @@ class D3D12FrameGen final : public FrameGenGpu {
         commands_.Detach();
         capture_commands_.Detach();
         synthesis_commands_.Detach();
+        synthesis_queries_.Detach();
+        synthesis_readback_.Detach();
         for (auto& slot : synthesis_slots_) slot.allocator.Detach();
         if (separate_) {
             work_.Detach();
@@ -5281,42 +5454,50 @@ class D3D12FrameGen final : public FrameGenGpu {
     double LastGpuMilliseconds() const override { return last_gpu_ms_; }
     std::optional<FrameGenGpuWindow> LastGpuWindow() const override { return last_window_; }
     std::uint64_t WorkingMemoryBytes() const override {
-        std::uint64_t bytes = 0;
-        auto add = [&](const Texture& texture) {
-            // Placed aliased textures are accounted once via their backing heap.
-            if (!texture.resource || texture.alias_slot) return;
+        const bool tracing = queue_trace_ && queue_trace_->Enabled();
+        std::uint64_t bytes = 0, history = 0, filtered = 0, atlas_bytes = 0, retired = 0;
+        std::uint64_t heaps = synthesis_alias_heap_bytes_;
+        const auto size = [&](const Texture& texture) -> std::uint64_t {
+            if (!texture.resource || texture.alias_slot) return 0;
+            if (texture.committed_bytes) return texture.committed_bytes;
             const D3D12_RESOURCE_DESC desc = texture.resource->GetDesc();
-            bytes += device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+            return device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         };
+        const auto add = [&](const Texture& texture) { bytes += size(texture); };
         for (const ViewResources& view : views_) {
             ForEachTexture(view, add);
-            bytes += view.work_alias_heap_bytes;
+            heaps += view.work_alias_heap_bytes;
+            if (tracing) {
+                for (const auto& texture : view.history) history += size(texture);
+                for (const auto& texture : view.filtered) filtered += size(texture);
+                for (const auto& texture : view.filtered_cover) filtered += size(texture);
+                for (const auto& item : view.retired_flow) retired += size(item.filtered) + size(item.cover);
+            }
         }
         for (const SharedSynthesisHalf& shared : shared_synthesis_half_) {
             add(shared.shift_keys);
             add(shared.shift_map);
             add(shared.depth_stale);
         }
-        bytes += synthesis_alias_heap_bytes_;
+        bytes += heaps;
         for (const SharedComposeTarget& target : compose_targets_) {
             add(target.texture);
         }
 #ifdef DEPTHXR_NVOF
-        // Atlas matching owns images in addition to each view's packed
-        // input/output. Cached atlases still consume video memory while a
-        // different quality or view layout is active.
         const auto add_atlas = [&](const HardwareAtlas& atlas) {
-            add(atlas.newest);
-            add(atlas.previous);
-            add(atlas.flow);
+            atlas_bytes += size(atlas.newest) + size(atlas.previous) + size(atlas.flow);
         };
         add_atlas(atlas_);
         for (const HardwareAtlas& atlas : atlas_cache_) add_atlas(atlas);
+        bytes += atlas_bytes;
 #endif
         add(check_scores_);
         for (const MotionView& outputs : motion_views_) {
             add(outputs.census);
             add(outputs.samples);
+        }
+        if (tracing) {
+            queue_trace_->Record("q.vram", submission_, bytes, history, filtered, atlas_bytes, heaps, retired);
         }
         return bytes;
     }
@@ -5338,6 +5519,10 @@ class D3D12FrameGen final : public FrameGenGpu {
     static void ForEachOwnTexture(View& view, Visit&& visit) {
         for (auto* group : {&view.history, &view.filtered, &view.filtered_cover, &view.depth, &view.implicit_near}) {
             for (auto& texture : *group) visit(texture);
+        }
+        for (auto& retired : view.retired_flow) {
+            visit(retired.filtered);
+            visit(retired.cover);
         }
         for (auto& texture : view.trust) visit(texture);
         for (auto* group : {&view.luma_newest, &view.luma_previous, &view.flow}) {
@@ -5996,15 +6181,21 @@ class D3D12FrameGen final : public FrameGenGpu {
     // finished reading the ring slot it writes (the view's newest), and
     // returns the value its fence reaches when done in `value`.
     HRESULT SubmitCapture(ID3D12GraphicsCommandList* list, ViewResources& view, UINT64& value) {
+        const bool tracing = queue_trace_ && queue_trace_->Enabled();
+        const auto queued = tracing ? FrameGenTrace::Ns(std::chrono::steady_clock::now()) : 0;
+        UINT64 wait_work = 0;
+        UINT64 wait_present = 0;
         if (separate_) {
             const UINT64 read = view.slot_read[view.history_state.Newest()];
             if (read && fence_->GetCompletedValue() < read) {
+                wait_work = read;
                 queue_->Wait(fence_.Get(), read);
             }
         }
         if (present_fence_) {
             const UINT64 read = view.slot_read_present[view.history_state.Newest()];
             if (read && present_fence_->GetCompletedValue() < read) {
+                wait_present = read;
                 queue_->Wait(present_fence_.Get(), read);
             }
         }
@@ -6014,6 +6205,10 @@ class D3D12FrameGen final : public FrameGenGpu {
                                      : queue_->Signal(fence_.Get(), ++fence_value_);
         value = separate_ ? capture_value_ : fence_value_;
         last_capture_value_ = value; // CaptureMark
+        if (tracing && SUCCEEDED(hr)) {
+            queue_trace_->Record("q.capture", value, queued, wait_work, wait_present,
+                                 CaptureFence()->GetCompletedValue());
+        }
         MarkUsed(view, CaptureFence(), value);
         return hr;
     }
@@ -6051,6 +6246,8 @@ class D3D12FrameGen final : public FrameGenGpu {
                 continue; // nothing to free, or a later frame tries again
             }
             ForEachOwnTexture(view, [](Texture& texture) { texture = {}; });
+            view.pending_flow = 0;
+            view.retired_flow.clear();
             view.work_alias_heap.Reset();
             view.work_alias_heap_bytes = 0;
             view.work_alias_slot.reset();
@@ -6206,6 +6403,7 @@ class D3D12FrameGen final : public FrameGenGpu {
             texture = {};
             return false;
         }
+        texture.committed_bytes = device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         texture.view_format = view_format;
         texture.state = initial;
         texture.uav = uav;
@@ -6251,13 +6449,32 @@ class D3D12FrameGen final : public FrameGenGpu {
         const unsigned change = view.history_state.Configure(extent, source_desc.Format, submission.request.output,
                                                               final_level, ring);
         const auto levels = FrameGenPyramid(extent);
-        if (change != FrameGenHistoryState::kNone && !WaitIdle()) {
+        // Non-blocking rolling flow grid handoff on hardware <-> shader transitions:
+        // keep older ring slots alive until the capture fence retires them so we never
+        // call WaitIdle() under the presenter lock.
+        if (!view.retired_flow.empty()) {
+            const auto completed = CaptureFence()->GetCompletedValue();
+            std::erase_if(view.retired_flow, [completed](const auto& item) { return item.until <= completed; });
+        }
+        const bool resizing = change == FrameGenHistoryState::kFiltered || view.pending_flow;
+        const bool roll = flow_handoff_ && resizing && !(change & FrameGenHistoryState::kAll) &&
+                          tuning.analyze_only && tuning.cover && tuning.engine_mode == FrameGenEngineMode::kOff &&
+                          !view.engine_raw[0].resource && !view.engine_flow.resource && view.set_up &&
+                          view.filtered_cover[0].resource && commands_open_ && !copy_after_release_ &&
+                          view.capture.Matches(submission.source) && last_capture_value_ && !signal_failed_ &&
+                          view.retired_flow.size() < ring;
+        const bool rebuild = !roll && (change != FrameGenHistoryState::kNone || view.pending_flow);
+        const bool trace_resize = resizing && queue_trace_ && queue_trace_->Enabled();
+        const auto resize_start = trace_resize ? FrameGenTrace::Ns(std::chrono::steady_clock::now()) : 0;
+        if (rebuild && !WaitIdle()) {
             // Recent submissions still use the textures being replaced.
             view.history_state = {};
             error = "D3D12 Frame Generation GPU work did not finish before reallocation";
             return false;
         }
-        if (change != FrameGenHistoryState::kNone) {
+        if (rebuild) {
+            view.pending_flow = 0;
+            view.retired_flow.clear();
             // Analyzed frames refer to the textures being replaced.
             analyzed_.clear();
             for (auto& generation : view.slot_generation) ++generation;
@@ -6313,7 +6530,8 @@ class D3D12FrameGen final : public FrameGenGpu {
                 PruneUnusedSharedSynthesisHalf();
             }
         }
-        if (change != FrameGenHistoryState::kNone || !view.filtered[0].resource) {
+        if (rebuild || !view.filtered[0].resource) {
+            view.history_state.InvalidateFlow();
             view.filtered = {};
             view.filtered_cover = {}; // created when first needed (see EnsureCover)
             for (std::uint8_t slot = 0; slot < ring; ++slot) {
@@ -6330,6 +6548,32 @@ class D3D12FrameGen final : public FrameGenGpu {
                     return false;
                 }
             }
+        }
+        if (roll) {
+            if (change == FrameGenHistoryState::kFiltered) view.pending_flow = (1u << ring) - 1u;
+            const auto slot = view.history_state.Newest();
+            const unsigned bit = 1u << slot;
+            if (view.pending_flow & bit) {
+                Texture filtered, cover;
+                constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                if (!Create(filtered, levels[final_level], format, format, true, error) ||
+                    !Create(cover, levels[final_level], format, format, true, error)) {
+                    return false;
+                }
+                if (CaptureFence()->GetCompletedValue() < last_capture_value_) {
+                    view.retired_flow.push_back({std::move(view.filtered[slot]), std::move(view.filtered_cover[slot]),
+                                                 last_capture_value_});
+                }
+                view.filtered[slot] = std::move(filtered);
+                view.filtered_cover[slot] = std::move(cover);
+                view.pending_flow &= ~bit;
+            }
+        }
+        if (trace_resize) {
+            queue_trace_->Record("q.handoff", submission_ + 1, &view - views_.data(), final_level,
+                                 view.history_state.Newest(), roll ? static_cast<std::int64_t>(view.pending_flow) : -1,
+                                 static_cast<std::int64_t>(view.retired_flow.size()),
+                                 FrameGenTrace::Ns(std::chrono::steady_clock::now()) - resize_start);
         }
         // Engine motion vectors (stage 2): the raw fields the game's vectors
         // are resampled into at half resolution, made here only (CaptureMotion
@@ -7505,6 +7749,7 @@ class D3D12FrameGen final : public FrameGenGpu {
             texture = {};
             return false;
         }
+        texture.committed_bytes = device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         texture.view_format = view_format;
         texture.state = initial;
         texture.uav = uav;
@@ -7636,6 +7881,10 @@ class D3D12FrameGen final : public FrameGenGpu {
     SharedSynthesisHalf* EnsureSharedSynthesisHalf(FrameGenExtent half, bool need_depth_stale, std::string& error) {
         if (half.width == 0 || half.height == 0) {
             return nullptr;
+        }
+        if (auto* ready = FindSharedSynthesisHalf(half); ready && ready->shift_keys.resource &&
+            ready->shift_map.resource && (!need_depth_stale || ready->depth_stale.resource)) {
+            return ready;
         }
         if (alias_work_) {
             if (!EnsureSynthesisAliasHeap(half, need_depth_stale, error)) {
@@ -8372,8 +8621,15 @@ class D3D12FrameGen final : public FrameGenGpu {
         ComPtr<ID3D12CommandAllocator> allocator;
         ID3D12Fence* fence{nullptr}; // the fence its submission signals
         UINT64 fence_value{0};
+        std::uint64_t timed_id{0};
+        std::uint64_t analyzed{0};
+        std::int64_t queued_ns{0};
+        bool exact{false};
     };
     std::array<SynthesisSlot, kSynthesisSlots> synthesis_slots_;
+    ComPtr<ID3D12QueryHeap> synthesis_queries_;
+    ComPtr<ID3D12Resource> synthesis_readback_;
+    UINT64 synthesis_hz_{0};
     ComPtr<ID3D12GraphicsCommandList> synthesis_commands_;
     ComPtr<ID3D12GraphicsCommandList5> synthesis_commands5_;
     std::uint64_t synthesis_count_{0};
@@ -8387,6 +8643,13 @@ class D3D12FrameGen final : public FrameGenGpu {
     UINT descriptor_end_{0};
     ComPtr<ID3D12GraphicsCommandList> commands_;
     ComPtr<ID3D12GraphicsCommandList5> commands5_; // the same list, for variable-rate shading
+    FrameGenTrace* queue_trace_{nullptr};
+    bool flow_config_recorded_{false};
+    // Rolling non-blocking flow handoff is ON by default (VECTORXR_FRAMEGEN_FLOW_HANDOFF=0 disables for A/B).
+    const bool flow_handoff_ = [] {
+        const char* setting = std::getenv("VECTORXR_FRAMEGEN_FLOW_HANDOFF");
+        return !(setting && std::strcmp(setting, "0") == 0);
+    }();
     bool commands_open_{false};                     // Execute's list is recording (RunHardwareFlow closes it)
     UINT shading_tile_{0};                          // pixels per shading-rate tile side; 0: no variable-rate shading
     // The depth trust scores' format: half floats where the device reads

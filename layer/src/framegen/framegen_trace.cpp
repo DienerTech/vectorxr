@@ -67,6 +67,7 @@ void FrameGenTrace::Start(Logger& logger) {
         return;
     }
     enabled_.store(true, std::memory_order_release);
+    Record("clock", 0, Ns(start_)); // add to CSV ns to join absolute GPU and Lab times
     logger.Info(
         "Frame Generation trace (debug logging): writing " + PathToUtf8(path) +
         " (wait: id=app frame a=predictedDisplayTime b=period c=shouldRender; begin: a=result; "

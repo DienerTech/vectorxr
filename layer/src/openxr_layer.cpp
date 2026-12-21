@@ -3255,6 +3255,9 @@ XrResult OpenXrLayer::CreateSession(XrInstance instance,
                     vulkan_bridge_.SetLog([this](const std::string& message) { logger_.Error(message); });
                     vulkan_bridge_.SetInfoLog([this](const std::string& message) { logger_.Info(message); });
                     vulkan_bridge_.SetKeepDepthPrivate(!use_game_depth);
+                    vulkan_bridge_.SetQueueTrace(ReadResearchSwitch("VECTORXR_FRAMEGEN_QUEUE_TIMING") == "1"
+                                                     ? &framegen_.Trace()
+                                                     : nullptr);
                     const XrSessionCreateInfo* bridged = vulkan_bridge_.Begin(
                         instance, create_info, next_get_instance_proc_addr_, game, reason, bridge_description);
                     vulkan_queried_d3d12 = vulkan_bridge_.QueriedD3D12Requirements();
