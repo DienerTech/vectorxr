@@ -1048,7 +1048,8 @@ class D3D12FrameGen final : public FrameGenGpu {
         // GPU-aware pacing waits for captures on threads of their own: an
         // event of its own, so no other wait can wake them or be woken.
         capture_wait_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!event_ || !capture_wait_event_) {
+        measure_wait_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event_ || !capture_wait_event_ || !measure_wait_event_) {
             error = "D3D12 Frame Generation fence event failed";
             return false;
         }
@@ -4109,6 +4110,48 @@ class D3D12FrameGen final : public FrameGenGpu {
         return !found || !fence_ || fence_->GetCompletedValue() >= found->work_value;
     }
 
+    std::uint64_t MeasuredMark(std::uint64_t frame_id) const override {
+        const AnalyzedFrame* found = FindAnalyzed(frame_id);
+        return found && fence_ ? found->work_value : 0;
+    }
+
+    bool WaitMeasuredUntil(std::uint64_t mark, std::chrono::steady_clock::time_point deadline,
+                           void* timer) const override {
+        if (!mark || !fence_ || fence_->GetCompletedValue() >= mark) {
+            return true;
+        }
+        if (signal_failed_ || !measure_wait_event_ ||
+            FAILED(fence_->SetEventOnCompletion(mark, measure_wait_event_))) {
+            return true;
+        }
+        HANDLE wait_timer = static_cast<HANDLE>(timer);
+        while (fence_->GetCompletedValue() < mark) {
+            if (signal_failed_ || FAILED(device_->GetDeviceRemovedReason())) {
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            if (wait_timer) {
+                const auto slice = std::min(deadline, now + std::chrono::milliseconds(5)) - now;
+                LARGE_INTEGER due{};
+                due.QuadPart = -std::max<std::int64_t>(
+                    1, std::chrono::duration_cast<std::chrono::nanoseconds>(slice).count() / 100);
+                HANDLE handles[] = {measure_wait_event_, wait_timer};
+                if (SetWaitableTimer(wait_timer, &due, 0, nullptr, nullptr, FALSE) &&
+                    WaitForMultipleObjects(2, handles, FALSE, 10) != WAIT_FAILED) {
+                    continue;
+                }
+                wait_timer = nullptr;
+                continue;
+            }
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+            WaitForSingleObject(measure_wait_event_, static_cast<DWORD>(std::min<long long>(left, 5)));
+        }
+        return true;
+    }
+
     bool Captured(std::uint64_t frame_id) const override {
         const AnalyzedFrame* found = FindAnalyzed(frame_id);
         ID3D12Fence* fence = CaptureFence();
@@ -5378,8 +5421,12 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (capture_wait_event_ && !stalled_) {
             CloseHandle(capture_wait_event_);
         }
+        if (measure_wait_event_ && !stalled_) {
+            CloseHandle(measure_wait_event_);
+        }
         event_ = nullptr;
         capture_wait_event_ = nullptr;
+        measure_wait_event_ = nullptr;
     }
 
     // Detaches every object submitted work can reference: the views' images,
@@ -8798,6 +8845,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     // and the event WaitCapture waits on.
     UINT64 last_capture_value_{0};
     HANDLE capture_wait_event_{nullptr};
+    HANDLE measure_wait_event_{nullptr};
     // Analyses' timings (TakeTimings), with when the captures they waited
     // for finished: captures are timed on the game's queue, read once done
     // into a ring by fence value.

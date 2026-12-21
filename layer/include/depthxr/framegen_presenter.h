@@ -2535,6 +2535,7 @@ class FrameGenPresenter {
     std::uint32_t running_start_warmup_{0};
     std::deque<double> running_start_end_window_;
     double running_start_window_ms_{0.0};
+    double last_synth_motion_wait_ms_{0.0};
     std::uint32_t running_start_shortened_{0};
     std::uint32_t running_start_unshortened_{0};
     std::uint32_t running_start_wait_paced_streak_{0};

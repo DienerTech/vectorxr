@@ -1618,13 +1618,18 @@ std::uint32_t FrameGenPresenter::RingLeadFloorLocked(std::uint32_t multiplier) c
 }
 
 std::uint32_t FrameGenPresenter::LeadCapLocked(std::uint32_t multiplier) const {
+    const std::uint32_t base_mult =
+        (DynamicLocked() && dynamic_interval_slots_ > 0.0)
+            ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
+            : multiplier;
+    const std::uint32_t base_cap = 4 * base_mult;
     if (!RingCeilingLocked() || multiplier > 4 || !jit_) {
-        return 4 * multiplier;
+        return base_cap;
     }
     const std::uint32_t ceiling = lead_ring_[multiplier].ceiling;
     // A ceiling is never below the lead the ring holds at any capture time,
     // in the mode the run is in now.
-    return ceiling ? std::min(4 * multiplier, std::max(ceiling, RingLeadFloorLocked(multiplier))) : 4 * multiplier;
+    return ceiling ? std::min(base_cap, std::max(ceiling, RingLeadFloorLocked(multiplier))) : base_cap;
 }
 
 bool FrameGenPresenter::RingJudgedLocked(const LeadRing& ring, Clock::time_point now) const {
@@ -8482,18 +8487,25 @@ XrResult FrameGenPresenter::RuntimeEnd(const FrameGenRuntimeCalls& calls, XrSess
                    running_start_end_ms_ >= kEndPacedShare * period_ms) {
             // Bounded mutex-free swapchain window for RunningStart runtimes
             // (e.g. VDXR default) that spend >50% of a refresh inside xrEndFrame.
-            // Kept strictly below 0.31 * period so xrEndFrame still reaches the
-            // RunningStart deadline with wide margin and never arms end-hold.
-            running_start_gap_ms = std::min({3.6, 0.325 * period_ms, std::max(0.0, running_start_end_ms_ - 4.2)});
+            // Kept strictly below 0.29 * period (accounting for 0.5 ms Windows
+            // waitable-timer quantization) so steady pre-end hold stays below
+            // 0.35 * period and xrEndFrame always reaches RunningStart with margin.
+            const double synth_waited = std::exchange(last_synth_motion_wait_ms_, 0.0);
+            const double raw_gap_ms =
+                std::min({3.1, 0.285 * period_ms, std::max(0.0, running_start_end_ms_ - 4.2)});
+            running_start_gap_ms = std::max(0.0, raw_gap_ms - synth_waited);
             if (running_start_gap_ms >= 1.0) {
                 call_at = entered + std::chrono::duration_cast<Clock::duration>(
                                         std::chrono::duration<double, std::milli>(running_start_gap_ms));
-                running_start_window_ms_ = running_start_gap_ms;
+                running_start_window_ms_ = raw_gap_ms;
             } else {
-                running_start_window_ms_ = 0.0;
+                running_start_window_ms_ = raw_gap_ms;
             }
         } else if (!running_start_wait) {
+            last_synth_motion_wait_ms_ = 0.0;
             running_start_window_ms_ = 0.0;
+        } else {
+            last_synth_motion_wait_ms_ = 0.0;
         }
     }
     const bool rs_held = running_start_gap_ms >= 1.0 && call_at && *call_at > entered;
@@ -9260,18 +9272,25 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                     e4_failed_until_ = now + e4_failed_backoff_;
                 }
                 lead_probe_.reset();
-            } else if (hysteresis && lead_floor_ != 0 && lead_slots_ <= lead_floor_) {
-                // Late at the lowest lead known to hold: it holds no longer.
-                // Late there again lifts it no further than a refresh above
-                // the lowest a probe proved: a hitch no lead cures (Star
-                // Citizen's, every half minute) raised it a refresh each time,
-                // and the lead with it, past what the kept real frames cover
-                // (2026-10-13). A game that needs the raised lead fails the
-                // probes back to the proven lead, which then come less often
-                // (explore_wait).
-                const std::uint32_t most = lead_floor_proven_ != 0 ? lead_floor_proven_ + 1 : lead_slots_ + 1;
-                lead_floor_ = std::max(lead_floor_, std::min({lead_slots_ + 1, cap, most}));
-                lead_floor_failed_ = true;
+            } else {
+                if (hysteresis && lead_floor_ != 0 && lead_slots_ <= lead_floor_) {
+                    // Late at the lowest lead known to hold: it holds no longer.
+                    // Late there again lifts it no further than a refresh above
+                    // the lowest a probe proved: a hitch no lead cures (Star
+                    // Citizen's, every half minute) raised it a refresh each time,
+                    // and the lead with it, past what the kept real frames cover
+                    // (2026-10-13). A game that needs the raised lead fails the
+                    // probes back to the proven lead, which then come less often
+                    // (explore_wait).
+                    const std::uint32_t most = lead_floor_proven_ != 0 ? lead_floor_proven_ + 1 : lead_slots_ + 1;
+                    lead_floor_ = std::max(lead_floor_, std::min({lead_slots_ + 1, cap, most}));
+                    lead_floor_failed_ = true;
+                }
+                if (hysteresis && lead_slots_ < cap) {
+                    e4_failed_lead_ = lead_slots_;
+                    e4_failed_backoff_ = std::min(std::chrono::milliseconds(2500), lead_explore_after_);
+                    e4_failed_until_ = now + e4_failed_backoff_;
+                }
             }
             // At the cap nothing moves: not counted (the summary marks the cap).
             totals_.lead_ups += lead_slots_ < cap ? 1 : 0;
@@ -9299,8 +9318,14 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // slot from CPU-only slack if measured p10 readiness slack is below
         // one refresh.
         const auto e4_forbids_drop = [&]() -> bool {
-            if (!jit_ || !gpu_gate_armed_ || e4_slack_.size() < 6) {
+            if (!jit_ || !gpu_gate_armed_) {
                 return false;
+            }
+            if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
+                return true;
+            }
+            if (e4_slack_.size() < 6) {
+                return true;
             }
             const XrDuration grid = GameGridLocked();
             const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 0.0;
@@ -9313,11 +9338,11 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                 if (s.lead == lead_slots_) vals.push_back(s.slack_ms);
             }
             if (vals.size() < 6) {
-                return false;
+                return true;
             }
             std::sort(vals.begin(), vals.end());
             const double p10 = vals[vals.size() / 10];
-            return p10 + phase_delay_ms_ < period_ms + 1.5;
+            return p10 + phase_delay_ms_ < period_ms + 2.5;
         };
         const bool exploring = lead_floor_ != 0 && lead_slots_ <= lead_floor_ && lead_floor_failed_;
         if (step_down && lead_slots_ > 1 && !e4_forbids_drop() &&
@@ -9347,7 +9372,11 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
     // When live E4 GPU+analysis readiness telemetry is active on an
     // asynchronously GPU-gated workload, do not drop an entire refresh slot
     // blindly if measured p10 readiness slack is below one refresh.
-    if (jit_ && gpu_gate_armed_ && e4_slack_.size() >= 6) {
+    if (jit_ && gpu_gate_armed_) {
+        if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
+            lead_calm_since_ = now;
+            return;
+        }
         const XrDuration grid = GameGridLocked();
         const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 0.0;
         if (period_ms > 0.0) {
@@ -9356,13 +9385,15 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
             for (const E4SlackSample& s : e4_slack_) {
                 if (s.lead == lead_slots_) vals.push_back(s.slack_ms);
             }
-            if (vals.size() >= 6) {
-                std::sort(vals.begin(), vals.end());
-                const double p10 = vals[vals.size() / 10];
-                if (p10 + phase_delay_ms_ < period_ms + 1.5) {
-                    lead_calm_since_ = now;
-                    return;
-                }
+            if (vals.size() < 6) {
+                lead_calm_since_ = now;
+                return;
+            }
+            std::sort(vals.begin(), vals.end());
+            const double p10 = vals[vals.size() / 10];
+            if (p10 + phase_delay_ms_ < period_ms + 2.5) {
+                lead_calm_since_ = now;
+                return;
             }
         }
     }
@@ -9450,11 +9481,14 @@ void FrameGenPresenter::NoteE4ReadySlackLocked(Clock::time_point now, double sla
     if (lead_slots_ > min_lead && !lead_probe_ && vals.size() >= need_samples && min_slack > 2.0) {
         const bool cooled = !(e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_);
         const bool hysteresis = lead_policy_.slack_hysteresis;
+        const double clean_override_margin = gpu_gate_armed_ ? (1.5 * period_ms) : (period_ms + 2.5);
+        const bool all_clean_full_slot =
+            jit_interpolate_ && vals.size() >= 12 && (min_slack + phase_delay_ms_) > clean_override_margin;
         const bool proven_blocked =
-            hysteresis && lead_floor_proven_ != 0 && lead_slots_ <= lead_floor_proven_ &&
+            hysteresis && !all_clean_full_slot && lead_floor_proven_ != 0 && lead_slots_ <= lead_floor_proven_ &&
             lead_floor_failed_ && now - lead_calm_since_ < lead_explore_after_;
         const bool floor_blocked =
-            hysteresis && lead_floor_ != 0 && lead_slots_ <= lead_floor_ &&
+            hysteresis && !all_clean_full_slot && lead_floor_ != 0 && lead_slots_ <= lead_floor_ &&
             lead_floor_failed_ && now - lead_calm_since_ < lead_return_after_;
         if (effective_p10 > period_ms + 2.5 && cooled && !proven_blocked && !floor_blocked) {
             std::uint32_t drop = 1u;
@@ -9494,16 +9528,16 @@ void FrameGenPresenter::NoteE4ReadySlackLocked(Clock::time_point now, double sla
         double max_phi = std::max(
             0.0, std::min(0.35 * period_ms, app_latency_ms_ > 0.0 ? cadence_ms - app_latency_ms_ - 5.0 : 0.35 * period_ms));
         if (running_start_window_ms_ > 0.0) {
-            max_phi = std::min(max_phi, std::max(0.0, running_start_window_ms_ - 0.90));
+            max_phi = std::min(max_phi, std::max(0.0, running_start_window_ms_ - 0.80));
         } else if (runtime_end_held_frames_ == 0 && last_runtime_end_call_ms_ > 3.5) {
             max_phi = 0.0;
         }
         if (phase_delay_ms_ > max_phi) {
             phase_delay_ms_ = max_phi;
-        } else if (p10 < 1.8) {
-            phase_delay_ms_ = std::max(0.0, phase_delay_ms_ - std::max(0.75, 2.2 - p10));
-        } else if (p50 > 3.6 && p10 > 2.2) {
-            const double safe_trim = std::min(p50 - 3.0, p10 - 2.0);
+        } else if (p10 < 2.2) {
+            phase_delay_ms_ = std::max(0.0, phase_delay_ms_ - std::max(0.75, 2.6 - p10));
+        } else if (p50 > 4.0 && p10 > 2.6) {
+            const double safe_trim = std::min(p50 - 3.4, p10 - 2.4);
             phase_delay_ms_ = std::min(max_phi, phase_delay_ms_ + std::min(0.85, safe_trim * 0.45));
         }
     } else if (!phase_eligible) {
@@ -9804,7 +9838,7 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
         const XrDuration wait_period = GameGridLocked();
         double max_delay = std::max(0.0, static_cast<double>(wait_period) / 1e6 - 1.5);
         if (running_start_window_ms_ > 0.0) {
-            max_delay = std::min(max_delay, std::max(0.0, running_start_window_ms_ - 0.90));
+            max_delay = std::min(max_delay, std::max(0.0, running_start_window_ms_ - 0.80));
         } else if (runtime_end_held_frames_ == 0 && last_runtime_end_call_ms_ > 3.5) {
             max_delay = 0.0;
         }
@@ -9954,11 +9988,11 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
         // refresh), advance the grant origin to the current refresh slot
         // without artificially padding sub-refresh releases.
         std::uint64_t snap_slots = 0;
-        if (jit_ && phase_fresh && !dynamic && gpu_gate_armed_ && phase_delay_ms_ <= 0.25 && wait_return > phase_wall_) {
+        if (jit_ && phase_fresh && gpu_gate_armed_ && phase_delay_ms_ <= 0.25 && wait_return > phase_wall_) {
             const std::int64_t offset_ns =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(wait_return - phase_wall_).count();
-            if (offset_ns >= period && offset_ns < period * 2) {
-                snap_slots = static_cast<std::uint64_t>(offset_ns / period);
+            if (offset_ns >= (period * 19) / 20 && offset_ns < period * 2) {
+                snap_slots = static_cast<std::uint64_t>((offset_ns + period / 20) / period);
             }
         }
         frame.first_slot = slot_index_ + snap_slots + slots;
@@ -11191,9 +11225,12 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
         return false;
     }
     bool may_repeat = false;
+    bool shader_flow = false;
     {
         std::scoped_lock lock(mutex_);
         may_repeat = jit_started_ && !(gpu_ && gpu_->SoftwareAdapter());
+        shader_flow = interpolate_flow_active_ != "hardware";
+        last_synth_motion_wait_ms_ = 0.0;
     }
     const auto lock_budget = std::chrono::nanoseconds(std::max<XrDuration>(refresh_period / 3, 2'000'000));
     const auto lock_gpu = [&](std::uint64_t frame_id, int stage) -> std::unique_lock<std::timed_mutex> {
@@ -11224,6 +11261,46 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
         }
         if (!gpu_) {
             return false;
+        }
+        // When Balanced Shader Flow analysis is already in flight behind a
+        // completed capture, wait briefly (<= 2.4 ms, deducted from any
+        // RunningStart pre-end window) on its GPU fence instead of emitting a
+        // motion-late fallback and paying a full +1 refresh latency penalty.
+        if (shader_flow && !source->as_is && !JitCopyOnly(*source, choice) && !gpu_->SoftwareAdapter() &&
+            Clock::now() >= source->motion_not_before && !gpu_->Measured(source->analyzed) &&
+            gpu_->Captured(source->analyzed)) {
+            const std::uint64_t mmark = gpu_->MeasuredMark(source->analyzed);
+            if (mmark != 0) {
+                FrameGenGpu* const gpu = gpu_.get();
+                const auto wait_budget = std::chrono::nanoseconds(
+                    std::min<XrDuration>(2'400'000, std::max<XrDuration>(500'000, refresh_period / 4)));
+                gpu_lock.unlock();
+                const auto wait_begin = Clock::now();
+                thread_local struct MeasureTimer {
+                    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                           TIMER_ALL_ACCESS);
+                    ~MeasureTimer() {
+                        if (handle) CloseHandle(handle);
+                    }
+                } measure_timer;
+                (void)gpu->WaitMeasuredUntil(mmark, wait_begin + wait_budget, measure_timer.handle);
+                const double waited_ms = Milliseconds(Clock::now() - wait_begin);
+                {
+                    std::scoped_lock lock(mutex_);
+                    last_synth_motion_wait_ms_ = waited_ms;
+                }
+                gpu_lock = lock_gpu(source->id, 1);
+                if (!gpu_lock) {
+                    std::scoped_lock lock(mutex_);
+                    AddSample(synth_lock_ms_, lock_wait_ms);
+                    ++repeated_;
+                    write.lock_busy = true;
+                    return false;
+                }
+                if (!gpu_) {
+                    return false;
+                }
+            }
         }
         // Interpolating, a frame between two real frames whose newer one's
         // motion is not measured yet gives way to the fallback (the older one

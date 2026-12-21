@@ -489,6 +489,15 @@ class FrameGenGpu {
     // them anything submitted after them to the same queue. (Its exact copy
     // only needs its capture.)
     virtual bool Measured(std::uint64_t /*frame*/) const { return true; }
+    // Work-fence mark identifying `frame`'s motion measurement (0: unavailable).
+    // Under the caller's GPU lock.
+    virtual std::uint64_t MeasuredMark(std::uint64_t /*frame*/) const { return 0; }
+    // High-resolution bounded wait for an in-flight motion measurement whose
+    // capture is already complete. Thread-safe without the caller's GPU lock.
+    virtual bool WaitMeasuredUntil(std::uint64_t /*mark*/, std::chrono::steady_clock::time_point /*deadline*/,
+                                   void* /*timer*/) const {
+        return true;
+    }
     // Whether its images' capture has run on the GPU by now: its exact copy
     // written before then waits for that (and the game's frame before it).
     virtual bool Captured(std::uint64_t /*frame*/) const { return true; }
