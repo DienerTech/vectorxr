@@ -28,6 +28,12 @@
     "aspect": "{field} должно иметь значение {values}",
     "monitor": "{field} должно быть текстом не длиннее {max} символов"
   },
+  "cropFill": {
+    "style": "{field} должно быть helmet, visor, halo, color или image",
+    "fit": "{field} должно быть stretch, cover или contain",
+    "tint": "{field} должно быть цветом вида #RRGGBB",
+    "imagePath": "{field} должно быть полным путём к файлу PNG, например D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} должно включать хотя бы одну клавишу",
     "chordUnsupportedKey": "{field} содержит неподдерживаемую клавишу: {key}",
@@ -71,13 +77,16 @@
   "version": "version должно быть равно {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo и Frame Generation одновременно включены для {targets}. Frame Generation берёт на себя темп кадров; Turbo остаётся выключенным в сеансах, где работает Frame Generation.",
+    "cropQuadviewsOverlap": "Performance Crop и Quadviews одновременно включены для {targets}. В играх на Direct3D 11 или 12 Performance Crop обрезает периферийные виды. Остаётся выключенным с собственными четырьмя видами шлема (Varjo) и в других играх с включённым Quadviews.",
     "mirrorFillNoMonitorDefault": "Стабилизированное окно-зеркало: «Заполнить монитор» включено в профиле по умолчанию, но монитор не выбран. Зеркало открывается как обычное окно, пока монитор не выбран.",
     "mirrorFillNoMonitorProfile": "Стабилизированное окно-зеркало: «Заполнить монитор» включено в профиле {profile}, но монитор не выбран. Зеркало открывается как обычное окно, пока монитор не выбран.",
     "moreApplications_one": "ещё {count}",
     "moreApplications_few": "ещё {count}",
     "moreApplications_many": "ещё {count}",
     "moreApplications_other": "ещё {count}",
-    "applicationsWithoutProfile": "приложения без своего профиля"
+    "applicationsWithoutProfile": "приложения без своего профиля",
+    "cropDefaultProfile": "профиль по умолчанию",
+    "cropFillImageMissing": "Для заполнения Performance Crop выбрана своя картинка в: {targets}, но файл PNG не выбран. Обрезанная область остаётся чёрной, пока вы его не выберете."
   },
   "store": {
     "loadBlocked": "Не удалось загрузить параметры, поэтому сохранение отключено, чтобы не затронуть файл на диске: {error}. Исправьте файл и снова откройте VectorXR, импортируйте конфигурацию или выполните сброс до значений по умолчанию.",

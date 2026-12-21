@@ -37,6 +37,10 @@
       "trackSeenApps": {
         "title": "検出した XR アプリを追跡する",
         "description": "起動した OpenXR アプリの実行可能ファイル名と初回/最終検出時刻を記録し、「検出」ページから簡単に登録できるようにします。すべてのデータはこの PC 内にのみ保存されます。"
+      },
+      "launchWithWindows": {
+        "title": "Windows と一緒に起動",
+        "description": "Windows にサインインすると自動的に VectorXR をシステムトレイに最小化して起動します。オンの間はトレイアイコンも有効になります。この PC にのみ保存されます。"
       }
     },
     "logging": {
@@ -81,6 +85,7 @@
   },
   "fileTypes": {
     "jsonConfig": "JSON 構成",
-    "wavAudio": "WAV オーディオ"
+    "wavAudio": "WAV オーディオ",
+    "pngImage": "PNG 画像"
   }
 }

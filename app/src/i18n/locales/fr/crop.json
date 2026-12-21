@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "Retire les bords de la vue de chaque œil que vous regardez rarement, pour que le jeu rende des images plus petites avec moins de pixels. Réglez-le par jeu et comparez la fréquence d'images.",
+  "restartNote": "Prend effet au prochain démarrage du jeu.",
+  "restartToApply": {
+    "label": "Redémarrez le jeu pour appliquer :",
+    "body": "{label} le jeu fixe la taille de ses images à son démarrage ; activer ou désactiver Performance Crop et chaque modification de cette page prennent donc effet à son prochain lancement."
+  },
+  "notes": {
+    "title": "Avant de l’utiliser",
+    "summary": "Bordures noires, HUD rognés et quand cela aide",
+    "borders": {
+      "label": "Bordures noires.",
+      "body": "{label} Les bords rognés apparaissent noirs dans le casque et vous voyez moins sur les côtés, en haut et en bas. Faites une pause si c'est inconfortable."
+    },
+    "hud": {
+      "label": "HUD rogné.",
+      "body": "{label} Les éléments du HUD et les instruments proches des bords de la vue peuvent être coupés."
+    },
+    "fps": {
+      "label": "Aucun gain de FPS garanti.",
+      "body": "{label} Cela n’aide que si le jeu rend à la taille réduite demandée par VectorXR et si le GPU limite la fréquence d’images."
+    },
+    "quadviews": {
+      "label": "Avec Quadviews.",
+      "body": "{label} Dans les jeux Direct3D 11 ou 12, où VectorXR crée lui-même les vues quadruples, Performance Crop rogne les vues périphériques et les vues de focalisation restent dans la zone rognée. Il reste désactivé avec les vues quadruples propres à un casque (Varjo) et dans les autres jeux où Quadviews est activé."
+    },
+    "runtime": {
+      "label": "Prise en charge du runtime.",
+      "body": "{label} Nécessite un runtime OpenXR qui autorise un champ de vision modifié."
+    },
+    "conflicts": {
+      "label": "Autres couches de champ de vision.",
+      "body": "{label} Performance Crop reste désactivé tant qu’OpenXR-Layer-crop-fov est chargé. Avec Quad-Views-Foveated, il reste désactivé dans les jeux Direct3D 11, lorsque cette couche est au-dessus de VectorXR dans l’ordre des couches ou que ses réglages modifient le champ de vision. Avec OpenXR Toolkit, laissez son remplacement du champ de vision désactivé : deux changements du champ de vision s’additionnent. Si OpenXR Toolkit est sous VectorXR dans l’ordre des couches, son rendu fovéal et sa mise à l’échelle s’appliquent à l’image non recadrée et la taille de rendu est réduite deux fois : placez-le au-dessus de VectorXR ou désactivez ces fonctions."
+    }
+  },
+  "status": {
+    "heading": "Jeux en cours",
+    "unavailable": "L’état du runtime est temporairement indisponible.",
+    "noSession": "Aucune application VR en cours"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Actif · images plus petites",
+    "fullSize": "Activé, mais le jeu a gardé des images pleine taille",
+    "pending": "En attente des images du jeu",
+    "immutable": "Indisponible : le runtime garde le champ de vision fixe",
+    "noQuery": "Non appliqué : le jeu n’a jamais demandé les tailles de vue",
+    "quadviews": "Désactivé : indisponible avec les vues quadruples de ce jeu",
+    "layerConflict": "Désactivé : une autre couche de champ de vision est chargée",
+    "restart": "Redémarrez le jeu pour appliquer",
+    "notStereo": "Désactivé : le jeu ne rend pas de vue stéréo",
+    "off": "Désactivé",
+    "needsLayer": "Nécessite la couche VectorXR mise à jour",
+    "unknown": "État indisponible"
+  },
+  "defaultProfile": {
+    "heading": "Profil par défaut",
+    "appliesTo": "S’applique aux jeux sans profil personnalisé activé",
+    "toggleOn": "Profil par défaut activé",
+    "toggleOff": "Profil par défaut désactivé",
+    "offNote": "Désactivé pour les jeux sans profil personnalisé. Les profils personnalisés ci-dessous l’activent toujours pour leurs jeux.",
+    "onWarning": {
+      "label": "Activé pour chaque jeu sans profil personnalisé,",
+      "body": "{label} y compris ceux dont le HUD est proche des bords. Le plus sûr est de le laisser désactivé et d’ajouter un profil pour chaque jeu vérifié."
+    }
+  },
+  "customProfiles": {
+    "heading": "Profils personnalisés",
+    "description": "Activez Performance Crop par jeu. Le premier profil activé correspondant l’emporte.",
+    "add": "Ajouter un profil",
+    "empty": "Aucun profil personnalisé pour l’instant. Ajoutez un profil pour activer Performance Crop pour un jeu.",
+    "duplicateApplication": "{application} est déjà ciblée par le profil {profile}. Le premier profil actif l’emporte."
+  },
+  "summary": {
+    "kept": "{width} % × {height} %",
+    "none": "Aucun rognage"
+  },
+  "fields": {
+    "presets": {
+      "heading": "Préréglages",
+      "intro": "Un point de départ ; ajustez les bords ci-dessous.",
+      "buttonTitle": "Règle les bords haut, bas et extérieur",
+      "mild": "Léger",
+      "cockpit": "Cockpit",
+      "simRacing": "Sim racing"
+    },
+    "edges": "Bords rognés",
+    "percentOfImage": "% de l’image de l’œil retiré",
+    "valueLabel": "{edge}, pourcentage",
+    "top": {
+      "label": "Haut",
+      "help": "Retiré en haut des images des deux yeux."
+    },
+    "bottom": {
+      "label": "Bas",
+      "help": "Retiré en bas des images des deux yeux."
+    },
+    "vertical": {
+      "label": "Haut et bas",
+      "help": "Retire la même quantité en haut et en bas des images des deux yeux."
+    },
+    "linked": {
+      "label": "Lier haut et bas",
+      "help": "Un seul réglage définit le haut et le bas ensemble. L’activer règle le bas sur la valeur du haut."
+    },
+    "outer": {
+      "label": "Bords extérieurs",
+      "help": "Retiré du bord gauche de l’œil gauche et du bord droit de l’œil droit."
+    },
+    "advanced": "Avancé",
+    "inner": {
+      "label": "Côté nez",
+      "help": "Retiré du bord intérieur de chaque œil, près du nez. Les deux yeux voient cette zone, rognez-la donc avec prudence."
+    },
+    "result": {
+      "heading": "Résultat",
+      "kept": "Image conservée : {width} % en largeur × {height} % en hauteur",
+      "pixels": "Pixels rendus estimés : {percent} %",
+      "note": "De l’image complète de l’œil, quand le jeu rend à la taille demandée par VectorXR.",
+      "diagram": "La zone conservée de l’image de chaque œil",
+      "leftEye": "Œil gauche",
+      "rightEye": "Œil droit"
+    }
+  },
+  "fill": {
+    "heading": "Remplir la zone rognée",
+    "intro": "Affiche une image dans la zone rognée au lieu du noir : un casque, un cadre de visière, un halo de course, une couleur unie ou votre propre image.",
+    "live": "S’applique pendant que le jeu tourne",
+    "toggleOn": "Remplissage activé",
+    "toggleOff": "Remplissage désactivé",
+    "offNote": "Désactivé : la zone rognée reste noire.",
+    "style": {
+      "legend": "Image",
+      "helmet": {
+        "label": "Casque",
+        "description": "L’ouverture d’un casque : un bord éclairé autour de la vue, puis une coque plus sombre."
+      },
+      "visor": {
+        "label": "Visière",
+        "description": "Un cadre de visière sombre avec une ligne claire autour de la vue et des nervures en dessous."
+      },
+      "halo": {
+        "label": "Halo de course",
+        "description": "Un cockpit sombre avec la barre du halo qui s’arque au-dessus de la vue."
+      },
+      "color": {
+        "label": "Couleur unie",
+        "description": "La couleur de teinte seule."
+      },
+      "image": {
+        "label": "Votre propre image",
+        "description": "Un fichier PNG à vous, étendu sur toute la vue des deux yeux."
+      }
+    },
+    "tint": {
+      "label": "Teinte",
+      "help": "Multiplie les couleurs de l’image. Le blanc les laisse inchangées.",
+      "colorAria": "Couleur de teinte",
+      "hexAria": "Teinte en couleur hexadécimale, par exemple #FFFFFF"
+    },
+    "opacity": {
+      "label": "Opacité",
+      "help": "À quel point l’image apparaît sur le noir de la zone rognée."
+    },
+    "brightness": {
+      "label": "Luminosité",
+      "help": "100 laisse l’image inchangée ; 200 la double."
+    },
+    "softness": {
+      "label": "Douceur du bord",
+      "help": "À quelle distance de l’image du jeu l’image apparaît depuis le noir. À 0, elle commence juste au bord."
+    },
+    "rounding": {
+      "label": "Arrondi des coins",
+      "help": "À quel point les coins de l’ouverture sont arrondis. 0 donne le rectangle rogné, 100 un ovale. Le jeu rend toujours le rectangle ; le remplissage recouvre ses coins.",
+      "needsFill": "L’arrondi des coins nécessite le remplissage : avec des bords noirs, il n’y a rien à arrondir."
+    },
+    "valueLabel": "{name}, pourcentage",
+    "image": {
+      "title": "Fichier image",
+      "none": "Aucune image choisie",
+      "choose": "Choisir un PNG…",
+      "clear": "Effacer",
+      "pickerFailed": "Impossible d’ouvrir le sélecteur de fichiers.",
+      "notPng": "L’image doit être un fichier PNG."
+    },
+    "fit": {
+      "legend": "Ajustement",
+      "stretch": {
+        "label": "Étirer",
+        "description": "Les bords de l’image rejoignent ceux de la vue ; ses proportions peuvent changer."
+      },
+      "cover": {
+        "label": "Couvrir",
+        "description": "Conserve les proportions de l’image et couvre toute la vue ; des parties sont coupées."
+      },
+      "contain": {
+        "label": "Contenir",
+        "description": "Conserve les proportions de l’image et l’affiche en entier, avec du noir à côté."
+      }
+    },
+    "preview": {
+      "heading": "Aperçu",
+      "diagram": "Le remplissage autour de la zone conservée de l’image de chaque œil",
+      "note": "Un casque générique. En VR, l’image suit la vue de votre propre casque.",
+      "placeholder": "{file} s’affiche dans le casque ; l’aperçu montre un motif de substitution.",
+      "noPicture": "Aucune image choisie : la zone rognée reste noire."
+    },
+    "notes": {
+      "live": "Les changements s’appliquent pendant que le jeu tourne ; aucun redémarrage n’est nécessaire.",
+      "cropOnly": "Affiché seulement tant que Performance Crop est appliqué au jeu.",
+      "layer": "C’est une couche propre à VectorXR autour de l’image du jeu, fondue par-dessus avec une ouverture à l’emplacement de l’image du jeu, et elle suit l’image du jeu lors de la reprojection : elle n’apparaît donc ni dans les captures d’écran ni dans la fenêtre miroir, et Netteté et couleur ne la modifie pas."
+    }
+  }
+}

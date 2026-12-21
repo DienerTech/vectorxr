@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Capturas de tela",
-    "intro": "Salva a imagem de cada olho exatamente como o jogo a renderizou, em resolução total, como um arquivo PNG. O arquivo é gravado em segundo plano, então o jogo não trava.",
+    "intro": "Salva a imagem de cada olho em resolução total como um arquivo PNG: o quadro que o jogo renderizou, com Nitidez e cor aplicado quando está ativado. O arquivo é gravado em segundo plano, então o jogo não trava.",
     "binding": {
       "label": "Fazer captura de tela",
       "description": "Salva uma captura de tela cada vez que é pressionada, em todos os jogos.",

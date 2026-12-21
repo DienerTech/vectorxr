@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Zrzuty ekranu",
-    "intro": "Zapisuje obraz każdego oka dokładnie tak, jak wyrenderowała go gra, w pełnej rozdzielczości, jako plik PNG. Plik jest zapisywany w tle, więc gra się nie zacina.",
+    "intro": "Zapisuje obraz każdego oka w pełnej rozdzielczości jako plik PNG: klatkę wyrenderowaną przez grę, z zastosowaną funkcją Ostrość i kolor, gdy jest włączona. Plik jest zapisywany w tle, więc gra się nie zacina.",
     "binding": {
       "label": "Wykonaj zrzut ekranu",
       "description": "Zapisuje zrzut ekranu przy każdym naciśnięciu, w każdej grze.",

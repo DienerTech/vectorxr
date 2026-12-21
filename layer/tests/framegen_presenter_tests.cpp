@@ -376,6 +376,13 @@ struct GpuLog {
     std::vector<Composed> composed;
     std::map<std::uint64_t, FrameGenComposition> analysis_compositions;
     std::atomic<int> composed_analyses{0};
+    // Sharpening & Color: the backend gives the frames it writes just in
+    // time the color (AppliesOutputColor), and the analyses and Executes
+    // whose tuning carried one: of quad views it composes, and of stereo
+    // views (never: those come processed from the layer).
+    bool applies_color{false};
+    std::atomic<int> colored_composed{0};
+    std::atomic<int> colored_stereo{0};
     // Views are set up by an Execute whose views were not captured at their
     // release, as Direct3D 12's are: until then a view's captures fail, and
     // an Execute for another ring size (FrameGenHistoryRing) sets them up
@@ -548,6 +555,7 @@ class FakeGpu final : public FrameGenGpu {
         ++log_->executes;
         log_->last = views;
         log_->tuning = tuning;
+        if (tuning.color.Changes()) ++(tuning.composition ? log_->colored_composed : log_->colored_stereo);
         result.submission = ++submission_;
         // The views' history ring, as the real backend sizes it.
         const std::uint8_t ring_size =
@@ -694,6 +702,7 @@ class FakeGpu final : public FrameGenGpu {
         return true;
     }
     bool SupportsJustInTime() const override { return log_->jit; }
+    bool AppliesOutputColor() const override { return log_->applies_color; }
     bool Captured(std::uint64_t frame) const override {
         std::scoped_lock lock(analyzed_mutex_);
         const auto it = std::find_if(analyzed_.begin(), analyzed_.end(), [&](const Analyzed& a) { return a.id == frame; });
@@ -1266,6 +1275,8 @@ struct Runtime {
         std::scoped_lock lock(g_xr_mutex);
         return throttle_switches;
     }
+    std::atomic<int> begin_calls{0};
+    std::atomic<int> end_calls{0};
     std::vector<XrTime> submitted_times;
     std::vector<std::chrono::steady_clock::time_point> submitted_at;
     std::vector<std::vector<XrSwapchain>> submitted_swapchains;
@@ -1378,6 +1389,7 @@ struct Runtime {
             return report(next_display.fetch_add(period), period);
         };
         calls.begin = [this](XrSession, const XrFrameBeginInfo*) {
+            ++begin_calls;
             if (outstanding_waits.load() != 1) ordering_violation = true;
             --outstanding_waits;
             if (const int stall = stall_next_begin_us.exchange(0)) {
@@ -1399,6 +1411,7 @@ struct Runtime {
             return XR_SUCCESS;
         };
         calls.submit = [this](XrSession, const XrFrameEndInfo* info) {
+            ++end_calls;
             HoldIf(&Runtime::hold_submits);
             if (const int sleep = submit_sleep_us + stall_next_submit_us.exchange(0)) {
                 SleepPrecise(std::chrono::steady_clock::now() + std::chrono::microseconds(sleep));
@@ -1558,6 +1571,10 @@ struct App {
     // The eyes move sideways at this many m/s: each frame is rendered from
     // where they are at the display time it was given.
     double eye_speed{0.0};
+    // As a game behind the layer's locate hooks under over-prediction
+    // dampening: rendered from where the eyes are at the frame's pose time
+    // (FrameGenPresenter::PoseTimeFor), not at the display time it was given.
+    bool render_at_pose_time{false};
     std::mutex periods_mutex;
     std::map<XrTime, XrDuration> periods;
     // Run before each begin and each release: the game's own GPU work
@@ -1614,12 +1631,13 @@ struct App {
         }
     }
 
-    XrResult End(XrTime display_time, bool layers = true) {
+    XrResult End(XrTime display_time, bool layers = true, const FrameGenQuadFrame* quad = nullptr) {
         XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
         info.next = end_next;
         info.displayTime = display_time;
+        const XrTime rendered_for = render_at_pose_time ? presenter.PoseTimeFor(display_time) : display_time;
         for (auto& view : views) {
-            view.pose.position.x = static_cast<float>(eye_speed * static_cast<double>(display_time - 1'000'000'000) * 1e-9);
+            view.pose.position.x = static_cast<float>(eye_speed * static_cast<double>(rendered_for - 1'000'000'000) * 1e-9);
         }
         if (end_offset_periods) {
             std::scoped_lock lock(periods_mutex);
@@ -1630,7 +1648,7 @@ struct App {
         info.layerCount = layers ? static_cast<std::uint32_t>(this->layers.size()) : 0;
         info.layers = layers ? this->layers.data() : nullptr;
         if (before_end) before_end(info.displayTime);
-        return presenter.EndFrame(kSession, &info, calls);
+        return presenter.EndFrame(kSession, &info, calls, quad);
     }
 
     XrFrameState Frame(bool layers = true) {
@@ -2022,6 +2040,46 @@ void TestEdgeFillMargins() {
               !ParseFrameGenEdgeFillDegrees("") && !ParseFrameGenEdgeFillDegrees("20") &&
               !ParseFrameGenEdgeFillDegrees("-1,2") && !ParseFrameGenEdgeFillDegrees("on"),
           "edge fill margins: the research switch's values");
+}
+
+// Sharpening & Color with stereo views: the layer's own pass processed the
+// images before Frame Generation captured them, so no frame Frame Generation
+// writes from them carries the color values (it would be applied twice),
+// written inline or just in time, on a backend that could apply them or not;
+// and the status never says Frame Generation applies it.
+void TestOutputColorNotForStereoFrames() {
+    FrameGenColor color;
+    color.active = true;
+    color.gain[0] = 1.2f;
+    color.gain[2] = 0.8f;
+    color.contrast = 1.3f;
+    color.brightness = -0.05f;
+    color.saturation = 1.5f;
+    color.sharpen_peak = -0.1f;
+    {
+        FrameGenResolvedSettings settings;
+        settings.enabled = true;
+        settings.synthesis_mode = FrameGenSynthesisMode::kInterpolate;
+        settings.multiplier = FrameGenMultiplier::k2;
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        gpu.applies_color = true;
+        Runtime runtime;
+        StartPresenter(presenter, gpu, FrameGenSynthesisMode::kInterpolate);
+        presenter.Configure(settings);
+        App app(presenter, runtime);
+        for (int i = 0; i < 6; ++i) app.Frame();
+        Check(gpu.executes > 0 && !gpu.tuning.color.Changes(), "output color: none until one is set");
+        presenter.SetOutputColor(color);
+        const int executes = gpu.executes;
+        for (int i = 0; i < 4; ++i) app.Frame();
+        Check(gpu.executes > executes && !gpu.tuning.color.Changes() && gpu.colored_stereo == 0,
+              "output color: frames generated inline from stereo views carry none (the layer processed them)");
+        Check(!presenter.Status().applies_color, "output color: not reported as applied by Frame Generation (inline)");
+        presenter.Configure(settings); // a config reload changes nothing
+        app.Frame();
+        Check(!gpu.tuning.color.Changes() && gpu.colored_stereo == 0, "output color: none after a config reload either");
+    }
 }
 
 // Edge fill on the frames written inline (Interpolate at 2x): generated
@@ -3145,6 +3203,33 @@ void TestTeardownPresenterReleasedBySessionEnd() {
     presenter.Stop();
     Check(std::chrono::steady_clock::now() - start < 500ms && !presenter.PresenterAbandoned(),
           "held wait: the session stops normally");
+
+    // P3: when MarkSessionEnding() signals xrEndSession before the parked wait
+    // is released, the presenter thread must exit with ZERO additional runtime
+    // BeginFrame / EndFrame calls reaching the ended session.
+    {
+        FrameGenPresenter ended_presenter;
+        GpuLog ended_gpu;
+        Runtime ended_rt;
+        ended_rt.paced = true;
+        StartThreaded(ended_presenter, ended_gpu, FrameGenMultiplier::k2);
+        ended_presenter.SetTeardownWait(200ms);
+        App ended_app(ended_presenter, ended_rt);
+        for (int i = 0; i < 12; ++i) ended_app.Frame();
+        Check(ended_presenter.Status().threaded, "P3 ended session: presenting from its own thread");
+        ended_rt.HoldWaits();
+        Check(ended_rt.WaitHeld(2000ms), "P3 ended session: presenter parked in xrWaitFrame");
+        Check(!ended_presenter.ResetFrames(), "P3 ended session: ResetFrames gives up while parked");
+        ended_presenter.MarkSessionEnding();
+        const int begins_before = ended_rt.begin_calls.load();
+        const int ends_before = ended_rt.end_calls.load();
+        ended_rt.ReleaseHolds();
+        Check(ended_presenter.ResetFrames(), "P3 ended session: presenter stops once released");
+        Check(ended_rt.begin_calls.load() == begins_before && ended_rt.end_calls.load() == ends_before,
+              "P3 ended session: zero runtime BeginFrame/EndFrame calls may follow MarkSessionEnding()");
+        ended_presenter.Stop();
+    }
+
     // The next session presents from its own thread again.
     Runtime next;
     next.paced = true;
@@ -3778,8 +3863,12 @@ EyeProbeRun RunEyeProbe(const std::string& name, FrameGenSynthesisMode mode, boo
         std::unique_ptr<App> owned;
         App* app = nullptr;
         if (on) _putenv_s("VECTORXR_FRAMEGEN_SYNTH_EYE_PROBE", "1");
+        // The pose probe asks the same runtime call: off here, so every call
+        // counted is the eye probe's.
+        _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "0");
         StartJit(presenter, gpu, mode, FrameGenMultiplier::k2, app, runtime, owned, log.logger.get());
         _putenv_s("VECTORXR_FRAMEGEN_SYNTH_EYE_PROBE", "");
+        _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "");
         // As the layer at xrBeginSession, after Start.
         if (begun != XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) presenter.SetRuntimeViewConfiguration(begun);
         {
@@ -3993,6 +4082,48 @@ void TestEyeProbe() {
               std::any_of(slow.summaries.begin(), slow.summaries.end(),
                           [](const std::string& line) { return line.find("/stopped") != std::string::npos; }),
           "eye probe: stopping is logged, and the summaries say so");
+}
+
+// Sharpening & Color with stereo views written just in time (as
+// TestOutputColorNotForStereoFrames inline): real frames' copies and
+// generated frames alike carry no color values, on a backend that would
+// apply them.
+void TestJitOutputColorNotForStereoFrames() {
+    FrameGenColor color;
+    color.active = true;
+    color.gain[0] = 1.2f;
+    color.contrast = 1.3f;
+    color.saturation = 1.5f;
+    for (const FrameGenSynthesisMode mode : {FrameGenSynthesisMode::kExtrapolate, FrameGenSynthesisMode::kInterpolate}) {
+        const std::string name = mode == FrameGenSynthesisMode::kExtrapolate ? "extrapolate" : "interpolate";
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        gpu.applies_color = true;
+        Runtime runtime;
+        runtime.paced = true;
+        std::unique_ptr<App> owned;
+        App* app = nullptr;
+        StartJit(presenter, gpu, mode, FrameGenMultiplier::k2, app, runtime, owned);
+        presenter.SetOutputColor(color);
+        for (int i = 0; i < 3; ++i) app->Frame();
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < 600ms) {
+            const XrFrameState state = app->Wait();
+            app->Begin();
+            std::this_thread::sleep_for(4ms);
+            app->Release();
+            Check(XR_SUCCEEDED(app->End(state.predictedDisplayTime)), "output color (" + name + "): end");
+        }
+        const FrameGenStatus status = presenter.Status();
+        Check(status.threaded && gpu.analyzes > 10 && status.generated > 0,
+              "output color (" + name + "): frames are written just in time");
+        Check(gpu.colored_stereo == 0 && gpu.colored_composed == 0 && !gpu.tuning.color.Changes(),
+              "output color (" + name + "): no frame written just in time from stereo views carries the color (" +
+                  std::to_string(gpu.colored_stereo.load()) + ")");
+        Check(!status.applies_color,
+              "output color (" + name + "): not reported as applied by Frame Generation (just in time)");
+        presenter.Stop();
+    }
 }
 
 // Extrapolate at 3x, each generated frame written right before its refresh:
@@ -9457,6 +9588,77 @@ void TestQuadClaimAndCompose() {
     Check(!runtime.ordering_violation && !g_release_violation, "quad: calls stayed ordered");
 }
 
+// Sharpening & Color with quad views Frame Generation composes: the four
+// views go to it as the game rendered them (the layer's pass leaves a claimed
+// frame alone), so every frame it analyses with a composition carries the
+// color values for the eyes it composes, and the status says it applies them.
+// A frame the layer composed instead is shown as it is (the layer's pass gave
+// it the color) and is never analysed as stereo views with the color: nothing
+// gets it twice. Cleared, the next frames carry none.
+void TestQuadOutputColor() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    gpu.applies_color = true;
+    Runtime runtime;
+    runtime.paced = true;
+    StartQuad(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2);
+    FrameGenColor color;
+    color.active = true;
+    color.gain[1] = 1.25f;
+    color.contrast = 0.8f;
+    color.saturation = 1.4f;
+    color.sharpen_peak = -0.12f;
+    presenter.SetOutputColor(color);
+    QuadApp app(presenter, runtime);
+    for (int i = 0; i < 3; ++i) app.Frame();
+    app.Run(300ms);
+    const int analyses_before = gpu.composed_analyses;
+    const int colored_before = gpu.colored_composed;
+    const std::size_t first_frame = app.ended.size();
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; std::chrono::steady_clock::now() - start < 900ms; ++i) {
+        // Every fifth frame the layer composes (as when the claim finds it busy).
+        app.force = i % 5 == 4 ? std::optional<FrameGenQuadRoute>(FrameGenQuadRoute::kBusy) : std::nullopt;
+        app.Frame(4000us);
+    }
+    app.force.reset();
+    app.Run(100ms);
+    const FrameGenStatus status = presenter.Status();
+    Check(status.quad && status.threaded && app.Routed(FrameGenQuadRoute::kClaimed, first_frame) > 20 &&
+              app.Routed(FrameGenQuadRoute::kBusy, first_frame) >= 5,
+          "quad color: Frame Generation composes the quad views, the layer some frames between");
+    const int analyses = gpu.composed_analyses - analyses_before;
+    const int colored = gpu.colored_composed - colored_before;
+    Check(analyses > 20 && colored == analyses,
+          "quad color: every frame analysed with its composition carries the color (" + std::to_string(colored) +
+              " of " + std::to_string(analyses) + ")");
+    Check(gpu.tuning.color == color && gpu.tuning.color.sharpen_peak == -0.12f,
+          "quad color: the values are the ones set, the sharpening's weight with them");
+    Check(gpu.colored_stereo == 0,
+          "quad color: no frame of stereo views carries it (the frames the layer composed came with theirs): " +
+              std::to_string(gpu.colored_stereo.load()));
+    Check(status.applies_color, "quad color: the status says Frame Generation applies the color");
+    presenter.SetOutputColor(FrameGenColor{});
+    app.Run(200ms);
+    Check(!gpu.tuning.color.Changes() && gpu.tuning.color == FrameGenColor{}, "quad color: cleared again");
+    // Sharpening alone (no color math) reaches the composed eyes too, and
+    // never a frame of stereo views.
+    FrameGenColor sharpen_only;
+    sharpen_only.sharpen_peak = -0.2f;
+    presenter.SetOutputColor(sharpen_only);
+    const int sharpened_before = gpu.colored_composed;
+    app.Run(300ms);
+    Check(gpu.colored_composed > sharpened_before && gpu.tuning.color == sharpen_only && gpu.colored_stereo == 0,
+          "quad color: sharpening alone is carried by the frames analysed with their composition");
+    presenter.SetOutputColor(FrameGenColor{});
+    app.Run(200ms);
+    Check(gpu.tuning.color == FrameGenColor{}, "quad color: cleared after the sharpening too");
+    gpu.applies_color = false;
+    presenter.Stop();
+    Check(!presenter.Status().applies_color, "quad color: stopped, nothing is applied");
+    Check(!runtime.ordering_violation && !g_release_violation, "quad color: calls stayed ordered");
+}
+
 // The views are set up from the first engaged frame (the backend sets a view
 // up when its release was not captured): its claim reports it uncaptured,
 // the layer composes it, it is shown as it is at its own refresh, and the
@@ -10683,8 +10885,8 @@ void TestQuadComposeStallOnce() {
 // --- Runtime motion smoothing --------------------------------------------------------
 
 constexpr const char* kHalvingLogged = "the runtime held Frame Generation's frames to every";
-constexpr const char* kHalvingDetail = "Runtime holds frames to half rate: check its smoothing";
-constexpr const char* kHalvingReason = "the runtime holds frames to half rate: check its smoothing";
+constexpr const char* kHalvingDetail = "Runtime holds frames to half rate: check its smoothing or frame rate cap";
+constexpr const char* kHalvingReason = "the runtime holds frames to half rate: check its smoothing or frame rate cap";
 constexpr const char* kHalvingStandDown = "the runtime holds frames to half rate";
 
 
@@ -11839,6 +12041,513 @@ void TestCrossThreadOverlapStillDemotes() {
 // Each press on logs one engagement and nothing else does. Switched from
 // Dynamic standing by to fixed 2x, the engagement is logged too (it was not:
 // the state read active throughout).
+// --- over-prediction dampening and the pose probe --------------------------------
+
+void ResetLocate(double speed, float offset_y) {
+    std::scoped_lock lock(g_locate.mutex);
+    g_locate.calls.clear();
+    g_locate.configuration = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    g_locate.speed = speed;
+    g_locate.offset_y = offset_y;
+    g_locate.flags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
+                     XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+    g_locate.frozen = false;
+    g_locate.result = XR_SUCCESS;
+    g_locate.sleep_us = 0;
+    g_locate.check_lock = true;
+    g_locate.presenter = nullptr;
+}
+
+FrameGenResolvedSettings DampeningSettings(FrameGenSynthesisMode mode, int /*percent*/) {
+    FrameGenResolvedSettings settings;
+    settings.enabled = true;
+    settings.synthesis_mode = mode;
+    settings.multiplier = FrameGenMultiplier::k2;
+    return settings;
+}
+
+// What an inline session (an unpaced runtime: every time follows from the
+// calls alone) told the game, located its head at, and submitted.
+struct DampeningRun {
+    std::vector<XrTime> told;
+    std::vector<XrDuration> periods;
+    std::vector<XrTime> pose;
+    std::vector<XrTime> submitted;
+    std::vector<std::vector<XrCompositionLayerProjectionView>> views;
+    std::vector<std::vector<XrSwapchain>> swapchains;
+};
+
+DampeningRun RunDampening(FrameGenSynthesisMode mode, int percent, int frames) {
+    DampeningRun run;
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    StartPresenter(presenter, gpu, mode);
+    presenter.Configure(DampeningSettings(mode, percent));
+    App app(presenter, runtime);
+    app.eye_speed = 0.5;
+    for (int i = 0; i < frames; ++i) {
+        const XrFrameState state = app.Wait();
+        run.told.push_back(state.predictedDisplayTime);
+        run.periods.push_back(state.predictedDisplayPeriod);
+        run.pose.push_back(presenter.PoseTimeFor(state.predictedDisplayTime));
+        app.Begin();
+        app.Release();
+        Check(XR_SUCCEEDED(app.End(state.predictedDisplayTime)), "dampening: end");
+        // Asked again after the frame ended: the same answer.
+        Check(presenter.PoseTimeFor(state.predictedDisplayTime) == run.pose.back(),
+              "dampening: a display time's pose time is the same each time it is asked");
+    }
+    presenter.Stop();
+    std::scoped_lock lock(g_xr_mutex);
+    run.submitted = runtime.submitted_times;
+    run.views = runtime.submitted_views;
+    run.swapchains = runtime.submitted_swapchains;
+    return run;
+}
+
+// Over-prediction dampening (FrameGenSettings::prediction_dampening): a
+// frame's head is located earlier than the display time it is told, by a
+// share of the lead Frame Generation adds; what the game is told, what the
+// runtime is given (display times, poses, images) and the content timeline
+// do not change at all. The strength ramps 5 points a frame.
+void TestPredictionDampening() {
+    for (const FrameGenSynthesisMode mode : {FrameGenSynthesisMode::kExtrapolate, FrameGenSynthesisMode::kInterpolate}) {
+        const std::string name =
+            std::string("dampening (") + (mode == FrameGenSynthesisMode::kExtrapolate ? "extrapolate" : "interpolate") + ")";
+        const int frames = 30;
+        const DampeningRun off = RunDampening(mode, 0, frames);
+        const DampeningRun on = RunDampening(mode, 100, frames);
+        const DampeningRun half = RunDampening(mode, 50, frames);
+        Check(off.pose == off.told, name + ": off, every frame's head is located at the time it is told");
+        for (const DampeningRun* run : {&on, &half}) {
+            Check(run->told == off.told && run->periods == off.periods,
+                  name + ": the game is told the same display times and periods");
+            Check(run->submitted == off.submitted, name + ": the runtime gets the same display times");
+            // Which of the app's images or Frame Generation's own each
+            // refresh shows (the output swapchains' handles are a session's).
+            bool same_kinds = run->swapchains.size() == off.swapchains.size();
+            for (std::size_t i = 0; same_kinds && i < off.swapchains.size(); ++i) {
+                same_kinds = run->swapchains[i].size() == off.swapchains[i].size();
+                for (std::size_t v = 0; same_kinds && v < off.swapchains[i].size(); ++v) {
+                    const auto own = [](XrSwapchain swapchain) { return swapchain != kLeft && swapchain != kRight; };
+                    same_kinds = own(run->swapchains[i][v]) == own(off.swapchains[i][v]);
+                }
+            }
+            Check(same_kinds, name + ": and real and generated frames in the same refreshes");
+            bool same = run->views.size() == off.views.size();
+            for (std::size_t i = 0; same && i < off.views.size(); ++i) {
+                same = run->views[i].size() == off.views[i].size();
+                for (std::size_t v = 0; same && v < off.views[i].size(); ++v) {
+                    same = std::memcmp(&run->views[i][v].pose, &off.views[i][v].pose, sizeof(XrPosef)) == 0 &&
+                           std::memcmp(&run->views[i][v].fov, &off.views[i][v].fov, sizeof(XrFovf)) == 0 &&
+                           std::memcmp(&run->views[i][v].subImage.imageRect, &off.views[i][v].subImage.imageRect,
+                                       sizeof(XrRect2Di)) == 0;
+                }
+            }
+            Check(same, name + ": and the same poses, fields of view and image regions, bit for bit");
+        }
+        // Three frames pass straight through (told the runtime's own time);
+        // from the fourth the game is told one refresh on (2x), and the
+        // strength steps up 5 points a frame to the setting.
+        double strength_on = 0.0;
+        double strength_half = 0.0;
+        for (int i = 0; i < frames; ++i) {
+            const int engaged = i - 2; // the 1st engaged frame is frame 3
+            const bool lead = on.periods[i] == 2 * kPeriod;
+            Check(lead == (engaged >= 1), name + ": frames engage from the fourth");
+            if (lead) {
+                strength_on = FrameGenDampeningSlew(strength_on, 1.0);
+                strength_half = FrameGenDampeningSlew(strength_half, 0.5);
+            }
+            Check(std::abs(strength_on - std::min(1.0, 0.05 * std::max(engaged, 0))) < 1e-9,
+                  name + ": 5 points a frame up to the setting");
+            const XrTime expected_on = on.told[i] - std::llround(strength_on * kPeriod);
+            const XrTime expected_half = half.told[i] - std::llround(strength_half * kPeriod);
+            Check(on.pose[i] == expected_on, name + ": 100%, frame " + std::to_string(i) + " is located " +
+                                                 std::to_string(on.told[i] - on.pose[i]) + " ns early, expected " +
+                                                 std::to_string(on.told[i] - expected_on));
+            Check(half.pose[i] == expected_half, name + ": 50%, frame " + std::to_string(i) + " is located " +
+                                                     std::to_string(half.told[i] - half.pose[i]) + " ns early");
+        }
+        Check(on.pose.back() == on.told.back() - kPeriod, name + ": at 100% the head is located at the runtime's own time");
+    }
+
+    // The table, the ramp down and up, a pause, and a new session.
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate);
+    presenter.Configure(DampeningSettings(FrameGenSynthesisMode::kExtrapolate, 100));
+    App app(presenter, runtime);
+    XrFrameState state{};
+    for (int i = 0; i < 3 + 20; ++i) state = app.Frame();
+    const XrTime told = state.predictedDisplayTime;
+    Check(presenter.PoseTimeFor(told) == told - kPeriod && std::abs(presenter.Status().dampening - 1.0) < 1e-9 &&
+              std::abs(presenter.Status().dampening_ms - 11.111111) < 1e-3,
+          "dampening: ramped in after 20 engaged frames");
+    // One reported period on (MSFS), and just beside the time told: moved
+    // back as far. Far from any frame told: as asked.
+    Check(presenter.PoseTimeFor(told + 2 * kPeriod) == told + kPeriod && presenter.PoseTimeFor(told + 7) == told + 7 - kPeriod,
+          "dampening: a time near a frame told moves back as far as the frame");
+    Check(presenter.PoseTimeFor(told + 100 * kPeriod) == told + 100 * kPeriod && presenter.PoseTimeFor(1) == 1,
+          "dampening: a time far from every frame told stays");
+    // The setting lowered live: down 5 points a frame.
+    presenter.Configure(DampeningSettings(FrameGenSynthesisMode::kExtrapolate, 80));
+    double lowered = 1.0;
+    for (int i = 1; i <= 6; ++i) {
+        state = app.Frame();
+        lowered = FrameGenDampeningSlew(lowered, 0.8);
+        const double expected = lowered;
+        Check(std::abs(lowered - std::max(0.8, 1.0 - 0.05 * i)) < 1e-9, "dampening: down 5 points a frame");
+        Check(state.predictedDisplayPeriod == 2 * kPeriod &&
+                  presenter.PoseTimeFor(state.predictedDisplayTime) ==
+                      state.predictedDisplayTime - std::llround(expected * kPeriod),
+              "dampening: a lower setting ramps down to it (frame " + std::to_string(i) + ")");
+    }
+    // Turned off by its key: frames pass straight through, told the
+    // runtime's own time, so there is no lead to take back; the strength
+    // steps down meanwhile and back up once frames are generated again.
+    Check(!presenter.Toggle(), "dampening: toggled off");
+    for (int i = 1; i <= 4; ++i) {
+        state = app.Frame();
+        Check(state.predictedDisplayPeriod == kPeriod && presenter.PoseTimeFor(state.predictedDisplayTime) == state.predictedDisplayTime,
+              "dampening: a frame passed straight through is located at the time told");
+        Check(std::abs(presenter.Status().dampening - (0.8 - 0.05 * i)) < 1e-9, "dampening: the strength steps down while off");
+    }
+    Check(presenter.Toggle(), "dampening: toggled on");
+    double strength = presenter.Status().dampening;
+    int engaged = 0;
+    for (int i = 0; i < 12; ++i) {
+        state = app.Frame();
+        const double now = presenter.Status().dampening;
+        if (state.predictedDisplayPeriod == 2 * kPeriod) {
+            ++engaged;
+            Check(std::abs(now - std::min(0.8, strength + 0.05)) < 1e-9, "dampening: the strength steps up again once engaged");
+            Check(presenter.PoseTimeFor(state.predictedDisplayTime) == state.predictedDisplayTime - std::llround(now * kPeriod),
+                  "dampening: and the frame is located by it");
+        } else {
+            Check(presenter.PoseTimeFor(state.predictedDisplayTime) == state.predictedDisplayTime,
+                  "dampening: frames before engagement are located at the time told");
+        }
+        strength = now;
+    }
+    Check(engaged >= 6 && std::abs(strength - 0.8) < 1e-9, "dampening: back at the setting (" + std::to_string(engaged) + " engaged)");
+    // A pause (the runtime rejects a frame): nothing is dampened until
+    // frames are generated again, and then from 0.
+    runtime.fail_next_submit = true;
+    state = app.Wait();
+    app.Begin();
+    app.Release();
+    app.End(state.predictedDisplayTime);
+    Check(presenter.Status().state == FrameGenState::kPaused && presenter.Status().dampening == 0.0,
+          "dampening: a pause drops the strength");
+    state = app.Frame();
+    Check(presenter.PoseTimeFor(state.predictedDisplayTime) == state.predictedDisplayTime && presenter.Status().dampening == 0.0,
+          "dampening: paused frames are located at the time told");
+    // A new session: the frames told before are forgotten.
+    Check(presenter.ResetFrames(), "dampening: frames reset");
+    Check(presenter.PoseTimeFor(told) == told && presenter.PoseTimeFor(state.predictedDisplayTime) == state.predictedDisplayTime &&
+              presenter.Status().dampening == 0.0,
+          "dampening: a reset clears the pose times and the strength");
+    presenter.Stop();
+}
+
+constexpr std::chrono::milliseconds kNoSummary{1'000'000'000'000}; // never within a test
+
+double SummaryNumber(const std::string& line, const std::string& name, int index) {
+    const std::size_t at = line.find(", " + name + "=");
+    if (at == std::string::npos) return std::nan("");
+    std::size_t start = at + name.size() + 3;
+    for (int i = 0; i < index; ++i) {
+        start = line.find('/', start);
+        if (start == std::string::npos) return std::nan("");
+        ++start;
+    }
+    if (line.compare(start, 1, "-") == 0 && !std::isdigit(static_cast<unsigned char>(line[start + 1]))) return std::nan("");
+    return std::strtod(line.c_str() + start, nullptr);
+}
+
+std::vector<std::string> SummaryLines(HorizonLog& log) {
+    const std::filesystem::path path = log.logger->ActiveLogPath();
+    log.Summaries(); // closes the log
+    std::ifstream file(path);
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(file, line);) {
+        if (line.find("Frame Generation: multiplier=") != std::string::npos) lines.push_back(line);
+    }
+    return lines;
+}
+
+// The pose probe: each real frame's first eye as the game rendered it,
+// against the runtime's answer for the refresh it is shown in, asked when
+// that refresh is waited for, in the frame's own space, holding none of the
+// presenter's locks. The summaries carry p50/p95 of the error, of its part
+// along the head's motion (overshoot positive) and of its change from frame
+// to frame. With dampening the rendered pose trails the head by the time
+// taken back; off, it measures the runtime's own prediction error.
+void TestPoseProbe() {
+    // The probe costs the runtime a locate for each real frame, so it runs
+    // only while it has a reader: over-prediction dampening on (settings
+    // change while the session runs), or its switch. Inline, an unpaced
+    // runtime, no trace.
+    {
+        const std::string name = "pose probe (default)";
+        ResetLocate(0.5, 0.001f);
+        HorizonLog log("poseprobe-default");
+        std::size_t off_calls = 0;
+        std::size_t on_calls = 0;
+        std::size_t off_again_calls = 0;
+        {
+            FrameGenPresenter presenter;
+            GpuLog gpu;
+            Runtime runtime;
+            StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, kFormat, kAppUsage, FrameGenMultiplier::k2,
+                           log.logger.get());
+            presenter.SetSummaryInterval(kNoSummary);
+            App app(presenter, runtime);
+            for (int i = 0; i < 20; ++i) app.Frame();
+            presenter.SetSummaryInterval(0ms);
+            app.Frame();
+            presenter.SetSummaryInterval(kNoSummary);
+            const auto calls = [] {
+                std::scoped_lock lock(g_locate.mutex);
+                return g_locate.calls.size();
+            };
+            off_calls = calls();
+            presenter.Stop();
+        }
+        Check(off_calls == 0, name + ": without a trace or probe switch the runtime is never asked (" +
+                                  std::to_string(off_calls) + ")");
+        (void)on_calls;
+        (void)off_again_calls;
+        const std::vector<std::string> lines = SummaryLines(log);
+        Check(lines.size() == 1 && lines[0].find(", pose") == std::string::npos &&
+                  lines[0].find("dampening") == std::string::npos,
+              name + ": not asking, the summaries carry none of its fields");
+    }
+
+    // The rest with its switch on, whatever the settings say.
+    _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "1");
+    // Inline, an unpaced runtime: every number follows from the calls. The
+    // runtime answers 1 mm above the eyes' path, which moves 0.5 m/s.
+    for (const int percent : {0}) {
+        const std::string name = "pose probe (inline, " + std::to_string(percent) + "%)";
+        ResetLocate(0.5, 0.001f);
+        HorizonLog log("poseprobe-inline-" + std::to_string(percent));
+        std::vector<XrTime> real;
+        std::vector<LocateCall> calls;
+        {
+            FrameGenPresenter presenter;
+            GpuLog gpu;
+            Runtime runtime;
+            StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, kFormat, kAppUsage, FrameGenMultiplier::k2,
+                           log.logger.get());
+            presenter.Configure(DampeningSettings(FrameGenSynthesisMode::kExtrapolate, percent));
+            presenter.SetSummaryInterval(kNoSummary);
+            {
+                std::scoped_lock lock(g_locate.mutex);
+                g_locate.presenter = &presenter;
+            }
+            App app(presenter, runtime);
+            app.eye_speed = 0.5;
+            app.render_at_pose_time = true;
+            // Past engagement and the ramp, then a window of its own.
+            for (int i = 0; i < 3 + 24; ++i) {
+                const XrFrameState state = app.Frame();
+                if (state.predictedDisplayPeriod == 2 * kPeriod) real.push_back(state.predictedDisplayTime);
+            }
+            presenter.SetSummaryInterval(0ms);
+            real.push_back(app.Frame().predictedDisplayTime);
+            presenter.SetSummaryInterval(kNoSummary);
+            for (int i = 0; i < 30; ++i) real.push_back(app.Frame().predictedDisplayTime);
+            presenter.SetSummaryInterval(0ms);
+            real.push_back(app.Frame().predictedDisplayTime);
+            presenter.Stop();
+            std::scoped_lock lock(g_locate.mutex);
+            g_locate.presenter = nullptr;
+            calls = g_locate.calls;
+        }
+        Check(calls.size() == real.size(), name + ": one locate for each real frame generated from (" +
+                                               std::to_string(calls.size()) + " of " + std::to_string(real.size()) + ")");
+        bool at_refresh = calls.size() == real.size();
+        for (std::size_t i = 0; at_refresh && i < calls.size(); ++i) {
+            at_refresh = calls[i].time == real[i] && calls[i].space == kSpace && calls[i].capacity == 2 &&
+                         calls[i].configuration == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        }
+        Check(at_refresh, name + ": each at the frame's own refresh (the display time it was told), in its space");
+        Check(std::all_of(calls.begin(), calls.end(), [](const LocateCall& call) { return call.presenter_free; }),
+              name + ": the presenter's lock is free during the locate");
+        const std::vector<std::string> lines = SummaryLines(log);
+        Check(lines.size() == 2, name + ": two summaries (" + std::to_string(lines.size()) + ")");
+        if (lines.size() == 2) {
+            const std::string& line = lines[1];
+            const double behind = percent == 100 ? -0.5 * 11.111111 : 0.0; // mm: 0.5 m/s over the refresh taken back
+            const double error = std::sqrt(behind * behind + 1.0);
+            for (const int index : {0, 1}) {
+                Check(std::abs(SummaryNumber(line, "poseAheadMm", index) - behind) < 0.01,
+                      name + ": the pose's part along the head's motion: " + line);
+                Check(std::abs(SummaryNumber(line, "poseErrMm", index) - error) < 0.01, name + ": the pose's error: " + line);
+                Check(std::abs(SummaryNumber(line, "poseJitterMm", index)) < 0.01, name + ": a steady error has no jitter");
+                Check(std::abs(SummaryNumber(line, "poseErrDeg", index)) < 1e-6, name + ": no turn between the poses");
+            }
+            Check(std::isnan(SummaryNumber(line, "poseAheadDeg", 0)), name + ": a head not turning has no turn to measure along");
+            Check(SummaryNumber(line, "poseFrames", 0) == 31.0, name + ": the window's frames: " + line);
+            Check(line.find("poseLocate=calls:31/failed:0/slow:0/missed:0,") != std::string::npos, name + ": the locates: " + line);
+            Check(line.find(percent == 100 ? ", dampening=100%/11.1ms" : ", dampening=0%/0.0ms") != std::string::npos,
+                  name + ": the dampening: " + line);
+        }
+    }
+
+    // Off by its switch: the runtime is never asked and the summaries carry
+    // none of its fields. A runtime with no answer: counted, never scored.
+    for (const bool off : {true, false}) {
+        ResetLocate(0.5, 0.0f);
+        if (!off) {
+            std::scoped_lock lock(g_locate.mutex);
+            g_locate.flags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+        }
+        HorizonLog log(off ? "poseprobe-off" : "poseprobe-untracked");
+        std::size_t calls = 0;
+        {
+            FrameGenPresenter presenter;
+            GpuLog gpu;
+            Runtime runtime;
+            if (off) _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "0");
+            StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, kFormat, kAppUsage, FrameGenMultiplier::k2,
+                           log.logger.get());
+            _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "1");
+            // Its switch off wins over dampening.
+            if (off) presenter.Configure(DampeningSettings(FrameGenSynthesisMode::kExtrapolate, 50));
+            presenter.SetSummaryInterval(kNoSummary);
+            App app(presenter, runtime);
+            for (int i = 0; i < 12; ++i) app.Frame();
+            presenter.SetSummaryInterval(0ms);
+            app.Frame();
+            presenter.Stop();
+            std::scoped_lock lock(g_locate.mutex);
+            calls = g_locate.calls.size();
+        }
+        const std::vector<std::string> lines = SummaryLines(log);
+        Check(lines.size() == 1, "pose probe: one summary");
+        if (off) {
+            Check(calls == 0, "pose probe: off, the runtime is never asked (" + std::to_string(calls) + ")");
+            Check(lines.size() == 1 && lines[0].find(", pose") == std::string::npos && lines[0].find("dampening") == std::string::npos,
+                  "pose probe: off, the summaries carry none of its fields");
+        } else {
+            Check(calls == 10, "pose probe: an untracked head is still asked for (" + std::to_string(calls) + ")");
+            Check(lines.size() == 1 && lines[0].find("poseFrames=0, poseLocate=calls:10/failed:10/") != std::string::npos &&
+                      lines[0].find("poseErrMm=-,") != std::string::npos,
+                  "pose probe: an untracked answer is counted, never scored: " + (lines.empty() ? std::string() : lines[0]));
+        }
+    }
+
+    // Slow answers stop it for the session.
+    {
+        ResetLocate(0.5, 0.0f);
+        {
+            std::scoped_lock lock(g_locate.mutex);
+            g_locate.sleep_us = 4000;
+        }
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        Runtime runtime;
+        StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate);
+        App app(presenter, runtime);
+        for (int i = 0; i < 20; ++i) app.Frame();
+        presenter.Stop();
+        std::scoped_lock lock(g_locate.mutex);
+        Check(g_locate.calls.size() == 8, "pose probe: eight slow answers stop it for the session (" +
+                                              std::to_string(g_locate.calls.size()) + " calls)");
+    }
+
+    // Just in time, on a paced runtime: asked from the presenter thread as
+    // its waits reach each real frame's refresh; with dampening the game's
+    // head trails by the time taken back, and what is shown keeps its times.
+    for (const int percent : {0}) {
+        const std::string name = "pose probe (just in time, " + std::to_string(percent) + "%)";
+        ResetLocate(0.5, 0.001f);
+        HorizonLog log("poseprobe-jit-" + std::to_string(percent));
+        std::set<XrTime> real;
+        std::vector<LocateCall> calls;
+        const DWORD app_thread = GetCurrentThreadId();
+        XrDuration least_back = std::numeric_limits<XrDuration>::max();
+        XrDuration most_back = 0;
+        {
+            FrameGenPresenter presenter;
+            GpuLog gpu;
+            Runtime runtime;
+            runtime.paced = true;
+            std::unique_ptr<App> owned;
+            App* app = nullptr;
+            StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned,
+                     log.logger.get());
+            presenter.Configure(DampeningSettings(FrameGenSynthesisMode::kExtrapolate, percent));
+            {
+                std::scoped_lock lock(g_locate.mutex);
+                g_locate.presenter = &presenter;
+            }
+            presenter.SetSummaryInterval(300ms);
+            app->eye_speed = 0.5;
+            app->render_at_pose_time = true;
+            for (int i = 0; i < 3; ++i) app->Frame();
+            const auto start = std::chrono::steady_clock::now();
+            int frames = 0;
+            while (std::chrono::steady_clock::now() - start < 1200ms) {
+                const XrFrameState state = app->Wait();
+                const XrDuration back = state.predictedDisplayTime - presenter.PoseTimeFor(state.predictedDisplayTime);
+                if (++frames > 25) {
+                    least_back = std::min(least_back, back);
+                    most_back = std::max(most_back, back);
+                }
+                app->Begin();
+                std::this_thread::sleep_for(4ms);
+                app->Release();
+                Check(XR_SUCCEEDED(app->End(state.predictedDisplayTime)), name + ": end");
+                real.insert(state.predictedDisplayTime);
+            }
+            presenter.Stop();
+            std::scoped_lock lock(g_locate.mutex);
+            g_locate.presenter = nullptr;
+            calls = g_locate.calls;
+        }
+        Check(calls.size() > 20, name + ": the runtime is asked for real frames (" + std::to_string(calls.size()) + ")");
+        Check(std::all_of(calls.begin(), calls.end(), [&](const LocateCall& call) {
+                  return real.count(call.time) == 1 && call.space == kSpace && call.presenter_free;
+              }),
+              name + ": each locate is at a real frame's own display time, in its space, holding no lock");
+        Check(std::any_of(calls.begin(), calls.end(), [&](const LocateCall& call) { return call.thread != app_thread; }),
+              name + ": asked from the presenter thread");
+        if (percent == 0) {
+            Check(most_back == 0, name + ": off, every frame's head is located at the time it is told");
+        } else {
+            // The game is told a refresh or more past the runtime's own time
+            // for a wait returning now: all of that is taken back.
+            Check(least_back > kPeriod / 2 && most_back < 6 * kPeriod,
+                  name + ": the head is located a refresh or more earlier (" + std::to_string(least_back) + " to " +
+                      std::to_string(most_back) + " ns)");
+        }
+        const std::vector<std::string> lines = log.Summaries();
+        Check(lines.size() >= 2, name + ": summaries");
+        if (lines.size() >= 2) {
+            const std::string& line = lines.back();
+            Check(SummaryNumber(line, "poseFrames", 0) > 5.0, name + ": frames scored: " + line);
+            if (percent == 0) {
+                Check(std::abs(SummaryNumber(line, "poseErrMm", 0) - 1.0) < 0.01 &&
+                          std::abs(SummaryNumber(line, "poseAheadMm", 0)) < 0.01,
+                      name + ": the runtime's answer 1 mm off the eyes' path, nothing along it: " + line);
+            } else {
+                Check(SummaryNumber(line, "poseAheadMm", 0) < -0.5 * (kPeriod / 2) * 1e-6 &&
+                          SummaryNumber(line, "poseAheadMm", 1) < 0.0,
+                      name + ": the rendered pose trails the head: " + line);
+                Check(line.find(", dampening=100%/") != std::string::npos, name + ": the dampening: " + line);
+            }
+        }
+    }
+    _putenv_s("VECTORXR_FRAMEGEN_POSE_PROBE", "");
+    ResetLocate(0.0, 0.0f);
+}
+
 void TestToggleOffLogsNoEngagement() {
     const std::string name = "toggle off logs no engagement";
     SessionLog log("toggle-engaged");
@@ -12120,10 +12829,10 @@ void TestRuntimeHalvingStandsDown() {
         const std::vector<std::string> lines = log.Lines(kHalvingLogged);
         Check(lines.size() == 1 && lines.front().find(test.evidence) != std::string::npos &&
                   lines.front().find("Settings that can do this: SteamVR's Motion Smoothing (Settings > Video), and "
-                                     "the game's Motion Smoothing and Throttling Behavior in SteamVR's "
-                                     "Per-Application Video Settings; Pimax Play's Smart Smoothing and Lock Frame "
-                                     "Rate to Half Refresh Rate (Device settings > Frame rate); Virtual Desktop's "
-                                     "SSW; Meta's ASW.") != std::string::npos &&
+                                     "the game's Motion Smoothing and Throttling Behavior / frame rate cap in "
+                                     "SteamVR's Per-Application Video Settings; Pimax Play's Smart Smoothing and Lock "
+                                     "Frame Rate to Half Refresh Rate (Device settings > Frame rate); Virtual "
+                                     "Desktop's SSW; Meta's ASW.") != std::string::npos &&
                   lines.front().find("keep the runtime at full refresh") != std::string::npos &&
                   lines.front().find("probably") == std::string::npos,
               name + ": logged once (" + std::to_string(lines.size()) + " lines" +
@@ -12179,9 +12888,11 @@ void TestRuntimeHalvingRecovers() {
 // it back. Without a push Dynamic stands down a second after engaging and
 // the runtime stays at half rate; pushing through for 4 s
 // (VECTORXR_FRAMEGEN_HALVING_PUSH), it returns, the report clears, and Dynamic
-// stays engaged at every refresh.
+// stays engaged at every refresh. A profile's recoverFromHalfRate does the same,
+// for up to 20 s, with the switch not set.
 void TestRuntimeHalvingPush() {
-    for (const bool push : {false, true}) {
+    for (const int variant : {0, 1}) {
+        const bool push = variant != 0;
         const std::string name = push ? "halving push" : "halving, no push";
         FrameGenPresenter presenter;
         GpuLog gpu;
@@ -14988,7 +15699,7 @@ void TestOsdRuntimeHalving() {
           "halving standing by, Pimax: " + text.row + " | " + text.detail + " | " + text.reason);
     for (const auto& [runtime, remedy] : std::vector<std::pair<std::string, std::string>>{
              {"PimaxXR (Unofficial)", "turn off Smart Smoothing in Pimax Play"},
-             {"SteamVR/OpenXR", "turn off Motion Smoothing in SteamVR"},
+             {"SteamVR/OpenXR", "turn off Motion Smoothing and per-application throttling in SteamVR"},
              {"VirtualDesktop", "turn off SSW in Virtual Desktop"},
              {"Oculus", "turn off ASW"},
              {"Varjo OpenXR Runtime", ""}}) {
@@ -16416,6 +17127,61 @@ class FrameGenLeadTestPeer {
 };
 } // namespace depthxr
 
+std::string LeadStateText(const FrameGenLeadTestPeer::State& state);
+
+// VECTORXR_FRAMEGEN_LEAD=share: a game whose frames are late one at a time,
+// one in 33 at a lead of 5 (a frame running about 18 ms long, as a GPU-bound
+// DCS at 37 to 44 fps, 2026-11-20) and never at 6. The default policy keeps
+// 5: two late frames in ten never come. With the late share at 2%, the third
+// late frame in 100 steps it to 6. Frames with a refresh to spare there step
+// it down to 5 as a probe, which the next three late frames undo; the lead
+// before it then holds. A profile's leadForLateFrames does the same with the
+// policy's share at 0 (the switch not set).
+void TestLeadLateShare() {
+    using Peer = FrameGenLeadTestPeer;
+    for (const int variant : {0, 1}) {
+        const bool share = variant != 0;
+        const std::string name = share ? "late share" : "late share off";
+        FrameGenLeadPolicy policy;
+        policy.late_share = share ? 0.02 : 0.0;
+        FrameGenPresenter presenter;
+        Peer::Prepare(presenter, policy);
+        Peer::Set(presenter, 5, 0, 0, false, std::chrono::steady_clock::now());
+        int late_frames = 0;
+        // On time with 4 ms to spare (not a refresh), one in 33 late below 6.
+        const auto run = [&](int frames, double slack_ms) {
+            for (int i = 0; i < frames; ++i) {
+                const bool late = Peer::Get(presenter).lead < 6 && i % 33 == 16;
+                late_frames += late ? 1 : 0;
+                Peer::Frame(presenter, late, slack_ms);
+            }
+        };
+        run(300, 4.0);
+        const Peer::State settled = Peer::Get(presenter);
+        if (!share) {
+            Check(settled.lead == 5 && late_frames == 9,
+                  name + ": isolated late frames keep the lead (" + LeadStateText(settled) + ", " +
+                      std::to_string(late_frames) + " late)");
+            continue;
+        }
+        Check(settled.lead == 6 && late_frames == 3,
+              name + ": the third late frame in 100 steps the lead up (" + LeadStateText(settled) + ", " +
+                  std::to_string(late_frames) + " late)");
+        // A refresh to spare at 6: a step down, judged as a probe.
+        run(10, 13.0);
+        const Peer::State probed = Peer::Get(presenter);
+        Check(probed.lead == 5 && probed.probe, name + ": spare time steps down (" + LeadStateText(probed) + ")");
+        late_frames = 0;
+        run(100, 4.0);
+        const Peer::State failed = Peer::Get(presenter);
+        Check(failed.lead == 6 && failed.floor == 6 && failed.downs_undone == 1 && late_frames == 3,
+              name + ": late that often again, the step down fails and 6 holds (" + LeadStateText(failed) + ")");
+        run(50, 13.0);
+        Check(Peer::Get(presenter).lead == 6,
+              name + ": spare time no longer steps below it at once (" + LeadStateText(Peer::Get(presenter)) + ")");
+    }
+}
+
 std::string LeadStateText(const FrameGenLeadTestPeer::State& state) {
     return "lead " + std::to_string(state.lead) + ", floor " + std::to_string(state.floor) + "/" +
            std::to_string(state.proven) + (state.floor_failed ? " failed" : "") + ", ceiling " +
@@ -17133,6 +17899,434 @@ void TestStopDuringRuntimeWait() {
     Check(FrameGenFlowTestPeer::OpenFrames(presenter) == 0, "stop in wait: no frame is kept for the next session");
 }
 
+// 1.13: Frame Generation receives rendered pre-restore view geometry sidecar
+// for synthesis while submitting the untouched runtime projection views.
+void TestRenderedViewsSidecarForSynthesis() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate);
+    App app(presenter, runtime);
+    app.eye_speed = 0.0;
+    const auto end_with_sidecar = [&](XrTime display_time) {
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        info.displayTime = display_time;
+        for (auto& view : app.views) {
+            view.pose.position.x = 10.0f;
+            view.fov = {-0.8f, 0.8f, 0.8f, -0.8f};
+        }
+        info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        info.layerCount = static_cast<std::uint32_t>(app.layers.size());
+        info.layers = app.layers.data();
+        std::vector<FrameGenViewGeometry> rendered(2);
+        for (auto& g : rendered) {
+            g.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+            g.position = {1.5f, 0.0f, 0.0f};
+            g.angle_left = -0.6f;
+            g.angle_right = 0.6f;
+            g.angle_up = 0.7f;
+            g.angle_down = -0.7f;
+        }
+        Check(XR_SUCCEEDED(presenter.EndFrame(kSession, &info, app.calls, nullptr, rendered)), "sidecar end");
+    };
+    for (int i = 0; i < 6; ++i) {
+        const XrFrameState state = app.Wait();
+        app.Begin();
+        app.Release();
+        end_with_sidecar(state.predictedDisplayTime);
+    }
+    Check(gpu.executes >= 2 && gpu.last.size() == 2, "1.13: FrameGen executed with stereo views");
+    Check(std::abs(gpu.last[0].request.newest.position[0] - 1.5f) < 1e-4f &&
+              std::abs(gpu.last[0].request.previous.position[0] - 1.5f) < 1e-4f &&
+              std::abs(gpu.last[0].request.newest.angle_left - (-0.6f)) < 1e-4f,
+          "1.13: synthesis must use rendered sidecar pose and FOV, not restored runtime submission geometry");
+    bool saw_restored_submit = false;
+    {
+        std::scoped_lock lock(g_xr_mutex);
+        for (const auto& sub_views : runtime.submitted_views) {
+            if (!sub_views.empty() && std::abs(sub_views[0].pose.position.x - 10.0f) < 1e-4f &&
+                std::abs(sub_views[0].fov.angleLeft - (-0.8f)) < 1e-4f) {
+                saw_restored_submit = true;
+            }
+        }
+    }
+    Check(saw_restored_submit, "1.13: runtime submission must keep untouched restored projection views");
+    presenter.Stop();
+}
+
+// 2.6: ResetFrames clears last_returned_time_ so a restarted session on an
+// earlier OpenXR clock does not clamp display times to old + 1 ns.
+void TestResetFramesClearsDisplayTimeFloor() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.next_display = 50'000'000'000;
+    StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate);
+    App app(presenter, runtime);
+    XrTime high_time = 0;
+    for (int i = 0; i < 5; ++i) {
+        high_time = app.Frame().predictedDisplayTime;
+    }
+    Check(high_time >= 50'000'000'000, "2.6: high initial display time established");
+    Check(presenter.ResetFrames(), "2.6: ResetFrames succeeds");
+    runtime.next_display = 1'000'000'000;
+    const XrFrameState restarted = app.Wait();
+    Check(restarted.predictedDisplayTime >= 1'000'000'000 && restarted.predictedDisplayTime < 2'000'000'000,
+          "2.6: restarted session display time must not clamp to prior floor (" +
+              std::to_string(restarted.predictedDisplayTime) + ")");
+    app.Begin();
+    app.Release();
+    Check(XR_SUCCEEDED(app.End(restarted.predictedDisplayTime)), "2.6: restarted frame ends cleanly");
+    presenter.Stop();
+}
+
+// 2.19b: When xrEndSession is refused, ResetFrames(false) keeps the display
+// time floor so the still-running session's next xrWaitFrame stays strictly
+// monotonic; ClearDisplayTimeFloor() drops it once xrEndSession succeeds.
+void TestResetFramesPreservesDisplayTimeFloorUntilCleared() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.next_display = 50'000'000'000;
+    StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate);
+    App app(presenter, runtime);
+    XrTime high_time = 0;
+    for (int i = 0; i < 5; ++i) {
+        high_time = app.Frame().predictedDisplayTime;
+    }
+    Check(high_time >= 50'000'000'000, "2.19b: high initial display time established");
+    Check(presenter.ResetFrames(/*clear_clock_floor=*/false), "2.19b: ResetFrames(false) succeeds");
+    runtime.next_display = high_time;
+    const XrFrameState resumed = app.Wait();
+    Check(resumed.predictedDisplayTime > high_time,
+          "2.19b: continued frame after refused EndSession stays strictly monotonic (" +
+              std::to_string(resumed.predictedDisplayTime) + " vs " + std::to_string(high_time) + ")");
+    app.Begin();
+    app.Release();
+    Check(XR_SUCCEEDED(app.End(resumed.predictedDisplayTime)), "2.19b: resumed frame ends cleanly");
+    Check(presenter.ResetFrames(/*clear_clock_floor=*/false), "2.19b: second ResetFrames(false) succeeds");
+    presenter.ClearDisplayTimeFloor();
+    runtime.next_display = 1'000'000'000;
+    const XrFrameState restarted = app.Wait();
+    Check(restarted.predictedDisplayTime >= 1'000'000'000 && restarted.predictedDisplayTime < 2'000'000'000,
+          "2.19b: ClearDisplayTimeFloor drops floor after EndSession succeeds (" +
+              std::to_string(restarted.predictedDisplayTime) + ")");
+    app.Begin();
+    app.Release();
+    Check(XR_SUCCEEDED(app.End(restarted.predictedDisplayTime)), "2.19b: restarted frame ends cleanly");
+    presenter.Stop();
+}
+
+// 2.9: End-paced runtimes (defer_frame_wait=1) return xrWaitFrame immediately
+// and block in xrEndFrame on the refresh barrier; unreported half-rate smoothing
+// must be detected from inter-completion cadence without false triggers at 1x.
+void TestEndPacedHalfRateDetection() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = false;
+    std::atomic<int> barrier_ticks{1};
+    auto barrier_epoch = std::chrono::steady_clock::now();
+    std::int64_t last_barrier_tick = 0;
+    XrTime next_time = 1'000'000'000;
+
+    FrameGenRuntimeCalls calls;
+    calls.wait = [&](XrSession, const XrFrameWaitInfo*, XrFrameState* state) {
+        state->predictedDisplayTime = next_time;
+        next_time += kPeriod;
+        state->predictedDisplayPeriod = kPeriod;
+        state->shouldRender = XR_TRUE;
+        return XR_SUCCESS;
+    };
+    calls.begin = [&](XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; };
+    calls.submit = [&](XrSession, const XrFrameEndInfo*) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto refresh = std::chrono::nanoseconds(kPeriod);
+        const int ticks = barrier_ticks.load();
+        const std::int64_t next_tick = std::max(last_barrier_tick + ticks, (now - barrier_epoch) / refresh + 1);
+        last_barrier_tick = next_tick;
+        SleepPrecise(barrier_epoch + next_tick * refresh);
+        return XR_SUCCESS;
+    };
+
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned, nullptr);
+    presenter.SetHalvingWindow(500ms);
+    app->calls = calls;
+    for (int i = 0; i < 4; ++i) app->Frame();
+    Check(presenter.Status().threaded, "2.9: presenter must be threaded for end-paced halving test");
+    RunWork(*app, 1200ms, kLightWork);
+    Check(!presenter.Status().runtime_halving, "2.9: normal 1x end-paced cadence must not trigger halving");
+
+    barrier_ticks = 2;
+    RunWork(*app, 1400ms, kLightWork);
+    Check(presenter.Status().runtime_halving, "2.9: unreported 2x end-paced smoothing must trigger runtime_halving");
+
+    barrier_ticks = 1;
+    RunWork(*app, 1400ms, kLightWork);
+    Check(!presenter.Status().runtime_halving, "2.9: returning to 1x end-paced cadence must clear runtime_halving");
+    presenter.Stop();
+}
+
+// 1.1 / 2.5: A RunningStart runtime whose xrWaitFrame blocks ~1.75 ms (15.7%
+// of a 90 Hz refresh) must NOT be misclassified as wait_immediate and must not
+// latch runtime_end_hold_.
+void TestRunningStartWaitDoesNotArmEndHold() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = false;
+    SessionLog log("running-start-no-end-hold");
+    XrTime next_time = 1'000'000'000;
+    auto epoch = std::chrono::steady_clock::now();
+    std::int64_t tick = 0;
+
+    FrameGenRuntimeCalls calls;
+    calls.wait = [&](XrSession, const XrFrameWaitInfo*, XrFrameState* state) {
+        SleepPrecise(std::chrono::steady_clock::now() + 1750us);
+        state->predictedDisplayTime = next_time;
+        next_time += kPeriod;
+        state->predictedDisplayPeriod = kPeriod;
+        state->shouldRender = XR_TRUE;
+        return XR_SUCCESS;
+    };
+    calls.begin = [&](XrSession, const XrFrameBeginInfo*) { return XR_SUCCESS; };
+    calls.submit = [&](XrSession, const XrFrameEndInfo*) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto refresh = std::chrono::nanoseconds(kPeriod);
+        const std::int64_t next_tick = std::max(tick + 1, (now - epoch) / refresh + 1);
+        tick = next_tick;
+        SleepPrecise(epoch + next_tick * refresh);
+        return XR_SUCCESS;
+    };
+
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned,
+             log.logger.get());
+    app->calls = calls;
+    for (int i = 0; i < 4; ++i) app->Frame();
+    RunWork(*app, 500ms, kLightWork);
+    presenter.Stop();
+    Check(log.Lines("holds frames in xrEndFrame").empty(),
+          "1.1: RunningStart 1.75 ms xrWaitFrame must not arm runtime_end_hold_");
+}
+
+// 2.6: Backward XrTime clock jump clears last_returned_time_ immediately so
+// pass-through frames do not stall at +1 ns increments.
+void TestBackwardClockJumpClearsDisplayTimeFloor() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = true;
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned, nullptr);
+    for (int i = 0; i < 4; ++i) app->Frame();
+    RunWork(*app, 300ms, kLightWork);
+    Check(presenter.Status().threaded, "2.6: threaded before backward jump");
+
+    // Jump runtime clock backwards by 500 ms.
+    {
+        std::scoped_lock lock(g_xr_mutex);
+        runtime.display_base -= 500'000'000;
+        runtime.clock_floor = 0;
+    }
+    int plus_one_steps = 0;
+    XrTime prev = 0;
+    for (int i = 0; i < 12; ++i) {
+        const XrFrameState st = app->Frame();
+        if (prev != 0 && st.predictedDisplayTime == prev + 1) {
+            ++plus_one_steps;
+        }
+        prev = st.predictedDisplayTime;
+    }
+    Check(plus_one_steps == 0,
+          "2.6: backward clock jump must not cause +1 ns display-time stall (saw " + std::to_string(plus_one_steps) + ")");
+    presenter.Stop();
+    Check(!runtime.begun, "2.6: stopping presenter must not leave a runtime frame open");
+}
+
+// 2.7: A runtime xrWaitFrame hanging for >2 s on the presenter thread must
+// bound the app's xrWaitFrame, abandon the wedged presenter thread, and keep
+// subsequent calls bounded without issuing concurrent runtime waits.
+void TestWedgedWaitBoundedExitAndAbandon() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = true;
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned, nullptr);
+    for (int i = 0; i < 6; ++i) app->Frame();
+    Check(presenter.Status().threaded, "2.7: threaded before wedged wait");
+    runtime.HoldWaits();
+    Check(runtime.WaitHeld(2000ms), "2.7: presenter thread wedged inside runtime xrWaitFrame");
+    const auto start = std::chrono::steady_clock::now();
+    const XrFrameState st = app->Wait();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    Check(elapsed < 4000ms,
+          "2.7: app xrWaitFrame must return boundedly when presenter is wedged (" + std::to_string(Seconds(elapsed)) +
+              " s)");
+    Check(presenter.PresenterAbandoned() && st.shouldRender == XR_FALSE,
+          "2.7: wedged presenter must be abandoned and return shouldRender=FALSE");
+    app->Begin();
+    Check(XR_SUCCEEDED(app->End(st.predictedDisplayTime)), "2.7: synthetic frame ends cleanly");
+    const auto second_start = std::chrono::steady_clock::now();
+    const XrFrameState st2 = app->Wait();
+    Check(std::chrono::steady_clock::now() - second_start < 500ms && st2.shouldRender == XR_FALSE,
+          "2.7: subsequent app WaitFrame stays bounded while abandoned thread is still wedged");
+    app->Begin();
+    Check(XR_SUCCEEDED(app->End(st2.predictedDisplayTime)), "2.7: second synthetic frame ends cleanly");
+
+    // P1: re-enabling after abandonment must NEVER restart a presenter thread.
+    presenter.SetConfigured(false);
+    presenter.SetConfigured(true);
+    const XrFrameState st3 = app->Wait();
+    Check(st3.shouldRender == XR_FALSE && !presenter.Status().threaded,
+          "P1: re-enabling after abandonment must not restart presenter or issue inline wait");
+    app->Begin();
+    Check(XR_SUCCEEDED(app->End(st3.predictedDisplayTime)), "P1: third synthetic frame ends cleanly");
+
+    // P1 late recovery while session stays active: releasing the wedged wait
+    // balances that runtime frame cleanly and lets inline pass-through resume
+    // with zero ordering violations and zero concurrent waits.
+    runtime.ReleaseHolds();
+    Check(PresenterStops(presenter, 2000ms), "2.7: abandoned presenter thread exits once runtime releases hold");
+    for (int i = 0; i < 4; ++i) {
+        const XrFrameState recovered = app->Wait();
+        Check(recovered.shouldRender == XR_TRUE, "P1: inline pass-through resumes after late abandoned exit");
+        app->Begin();
+        app->Release();
+        Check(XR_SUCCEEDED(app->End(recovered.predictedDisplayTime)), "P1: recovered inline frame ends cleanly");
+    }
+    Check(!runtime.ordering_violation && !presenter.Status().threaded,
+          "P1: late recovery preserved strict runtime ordering and kept presenter off");
+    presenter.Stop();
+
+    // P1 (2.7b): disabling FrameGen (mode transition) while presenter is wedged
+    // in xrWaitFrame must abandon cleanly and NOT fall through to inline wait!
+    {
+        FrameGenPresenter mode_presenter;
+        GpuLog mode_gpu;
+        Runtime mode_rt;
+        mode_rt.paced = true;
+        std::unique_ptr<App> mode_owned;
+        App* mode_app = nullptr;
+        StartJit(mode_presenter, mode_gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2,
+                 mode_app, mode_rt, mode_owned, nullptr);
+        mode_presenter.SetTeardownWait(250ms);
+        for (int i = 0; i < 6; ++i) mode_app->Frame();
+        Check(mode_presenter.Status().threaded, "2.7b: threaded before disable during stall");
+        mode_rt.HoldWaits();
+        Check(mode_rt.WaitHeld(2000ms), "2.7b: presenter wedged inside runtime xrWaitFrame");
+        mode_presenter.SetConfigured(false);
+        const auto t0 = std::chrono::steady_clock::now();
+        const XrFrameState mst = mode_app->Wait();
+        Check(std::chrono::steady_clock::now() - t0 < 4000ms, "2.7b: disable-during-stall wait stayed bounded");
+        Check(mode_presenter.PresenterAbandoned() && mst.shouldRender == XR_FALSE,
+              "2.7b: disable-during-stall abandoned wedged presenter without concurrent inline wait");
+        mode_app->Begin();
+        Check(XR_SUCCEEDED(mode_app->End(mst.predictedDisplayTime)), "2.7b: synthetic frame ended cleanly");
+        mode_presenter.Stop();
+        mode_rt.ReleaseHolds();
+        Check(PresenterStops(mode_presenter, 2000ms), "2.7b: abandoned presenter exited on release");
+        Check(!mode_rt.ordering_violation, "2.7b: zero runtime ordering violations");
+    }
+}
+
+// P8: Emergency 3-layer Quadviews split fallback (focus, peripheral, focus)
+// must bypass FrameGen synthesis so layer 0 is never synthesized underneath
+// raw layers 1 and 2, while preserving frame ownership and visible submission.
+void TestQuadSplitFallbackBypassesSynthesis() {
+    FrameGenPresenter presenter;
+    GpuLog gpu;
+    Runtime runtime;
+    runtime.paced = true;
+    std::unique_ptr<App> owned;
+    App* app = nullptr;
+    StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned, nullptr);
+    for (int i = 0; i < 6; ++i) app->Frame();
+    Check(presenter.Status().threaded, "P8: threaded before split fallback frame");
+    const int analyzes_before = gpu.analyzes.load();
+    const XrFrameState st = app->Wait();
+    app->Begin();
+    app->Release();
+    FrameGenQuadFrame split_quad{};
+    split_quad.route = FrameGenQuadRoute::kDeclined;
+    split_quad.split_fallback = true;
+    const XrResult res = app->End(st.predictedDisplayTime, true, &split_quad);
+    Check(XR_SUCCEEDED(res), "P8: split fallback EndFrame must succeed");
+    Check(gpu.analyzes.load() == analyzes_before,
+          "P8: split fallback frame must bypass FrameGen analysis/synthesis");
+    presenter.Stop();
+    Check(!runtime.ordering_violation, "P8: runtime ordering stayed clean");
+}
+
+// E1-5: A presenter thread wedged inside the runtime while the app is in
+// ThreadedEnd's slot_cv_ wait (non-JIT or stereo JIT after unsupported
+// composition forces pass_through) must bound the wait, abandon the wedged
+// presenter thread, and return XR_SUCCESS instead of deadlocking forever.
+void TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon() {
+    for (const bool jit_passthrough : {false, true}) {
+        const std::string tag = jit_passthrough ? "E1-5 (jit pass_through)" : "E1-5 (non-jit)";
+        FrameGenPresenter presenter;
+        GpuLog gpu;
+        Runtime runtime;
+        runtime.paced = true;
+        std::unique_ptr<App> owned;
+        App* app = nullptr;
+        if (jit_passthrough) {
+            StartJit(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::k2, app, runtime, owned,
+                     nullptr);
+        } else {
+            gpu.threaded = true;
+            gpu.jit = false;
+            StartPresenter(presenter, gpu, FrameGenSynthesisMode::kExtrapolate, kFormat, kAppUsage,
+                           FrameGenMultiplier::k2, nullptr);
+            owned = std::make_unique<App>(presenter, runtime);
+            app = owned.get();
+        }
+        for (int i = 0; i < 6; ++i) app->Frame();
+        Check(presenter.Status().threaded, tag + ": threaded before wedged end");
+        XrBaseInStructure unknown_ext{static_cast<XrStructureType>(1000999999), nullptr};
+        XrFrameState st{};
+        if (jit_passthrough) {
+            // Pipeline a second wait (as MSFS 2024 does) before ending frame 1
+            // with an unsupported xrEndFrame extension chain: frame 1 latches
+            // unsupported_composition_=true, so frame 2 enters ThreadedEnd with
+            // frame.jit==true && pass_through==true and waits on slot_cv_.
+            const XrFrameState st1 = app->Wait();
+            app->Begin();
+            st = app->Wait();
+            app->Release();
+            app->end_next = &unknown_ext;
+            Check(XR_SUCCEEDED(app->End(st1.predictedDisplayTime)), tag + ": frame 1 end");
+            app->end_next = nullptr;
+            app->Begin();
+            app->Release();
+        } else {
+            st = app->Wait();
+            app->Begin();
+            app->Release();
+        }
+        runtime.HoldWaits();
+        Check(runtime.WaitHeld(2000ms), tag + ": presenter thread wedged inside runtime xrWaitFrame");
+        const auto start = std::chrono::steady_clock::now();
+        const XrResult end_result = app->End(st.predictedDisplayTime);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        Check(XR_SUCCEEDED(end_result), tag + ": xrEndFrame must return cleanly after bounded slot wait");
+        Check(elapsed < 4000ms,
+              tag + ": xrEndFrame must not block unboundedly in slot_cv_ wait (" + std::to_string(Seconds(elapsed)) +
+                  " s)");
+        Check(presenter.PresenterAbandoned(), tag + ": wedged presenter thread must be abandoned");
+        presenter.Stop();
+        runtime.ReleaseHolds();
+        Check(PresenterStops(presenter, 2000ms), tag + ": abandoned presenter thread exits once runtime releases hold");
+    }
+}
+
 // --group <name> runs one group of the tests below (GROUP marks where each
 // begins), so CTest can run the groups side by side; without it, all of them.
 const char* g_group = nullptr;
@@ -17181,6 +18375,7 @@ void RunPolicyTests() {
     RUN(TestLeadResetOnRestart);
     RUN(TestLeadStepsDownAfterHitches);
     RUN(TestLeadDoesNotFlap);
+    RUN(TestLeadLateShare);
     GROUP("policy_late");
     RUN(TestLeadCeilingKeepsLeadTheRingHolds);
     RUN(TestLeadCeilingRespectsProvenLead);
@@ -17317,6 +18512,7 @@ int main(int argc, char** argv) {
     RUN(TestOutputsKeptAcrossMultipliers);
     RUN(TestEdgeFillMargins);
     RUN(TestEdgeFill);
+    RUN(TestOutputColorNotForStereoFrames);
     RUN(TestDepthCapture);
     RUN(TestEyePredictionSwitch);
     RUN(TestEngineMotionCensus);
@@ -17341,9 +18537,11 @@ int main(int argc, char** argv) {
     RUN(TestThreadedInterpolation);
     RUN(TestJitExtrapolation);
     RUN(TestStereoJitOutputReleasePause);
+    RUN(TestJitOutputColorNotForStereoFrames);
     RUN(TestJitEdgeFill);
     RUN(TestJitEyeShiftReported);
     RUN(TestEyeProbe);
+    RUN(TestPoseProbe);
     RUN(TestJitDynamicExtrapolation);
     RUN(TestJitStaleMotion);
     RUN(TestJitInterpolateCoversLateMotion);
@@ -17438,6 +18636,7 @@ int main(int argc, char** argv) {
     RUN(TestQuadClaimAndCompose);
     RUN(TestQuadSetupThroughComposedFrame);
     RUN(TestQuadFallbackShownAsIs);
+    RUN(TestQuadOutputColor);
     RUN(TestQuadNeverSubmitsFourViews);
     RUN(TestQuadClaimAheadOfDroppedFrames);
     RUN(TestQuadKeepsRealFramesInset);
@@ -17477,6 +18676,15 @@ int main(int argc, char** argv) {
     }
     RUN(TestAutoGpuBoundProbeReturnsPromptly);
     RUN(TestAutoProbeAllowsLatencyAndShortHitch);
+    RUN(TestRenderedViewsSidecarForSynthesis);
+    RUN(TestResetFramesClearsDisplayTimeFloor);
+    RUN(TestResetFramesPreservesDisplayTimeFloorUntilCleared);
+    RUN(TestEndPacedHalfRateDetection);
+    RUN(TestRunningStartWaitDoesNotArmEndHold);
+    RUN(TestBackwardClockJumpClearsDisplayTimeFloor);
+    RUN(TestWedgedWaitBoundedExitAndAbandon);
+    RUN(TestQuadSplitFallbackBypassesSynthesis);
+    RUN(TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon);
     GROUP("probe_burst");
     RUN(TestAutoProbeSurvivesTransitionBurst);
     // Auto's rules against a user's sessions (Star Citizen and Starfield,

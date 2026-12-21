@@ -1,0 +1,113 @@
+{
+  "title": "선명도 및 색상",
+  "intro": "게임 이미지가 헤드셋에 도달하기 전에 선명하게 하고 밝기, 대비, 채도, 색 균형을 조정합니다. 모든 게임에 또는 게임별로 설정하세요.",
+  "liveNote": "변경 사항은 저장하는 즉시 실행 중인 게임에 적용됩니다. 다시 시작할 필요가 없습니다.",
+  "notes": {
+    "title": "알아 두기",
+    "summary": "지원되는 게임, 부하, Frame Generation",
+    "support": {
+      "label": "지원되는 게임.",
+      "body": "{label} D3D11 및 D3D12 게임에서 작동합니다. Vulkan 게임은 아직 지원되지 않습니다."
+    },
+    "cost": {
+      "label": "적은 부하.",
+      "body": "{label} 설정 중 하나라도 중립이 아닌 동안 눈마다 약간의 GPU 시간과 비디오 메모리를 사용합니다. 모든 설정이 중립이면 아무것도 실행되지 않습니다."
+    },
+    "framegen": {
+      "label": "Frame Generation 사용 시.",
+      "body": "{label} 이미지는 Frame Generation에 전달되기 전에 선명화되고 색상이 조정됩니다. 그래서 실제 프레임과 생성된 프레임이 일치하고, Frame Generation이 일시 중지되거나 대기해도 화면이 달라지지 않습니다. Frame Generation이 Quadviews의 뷰를 직접 합성하는 경우에는 합성한 이미지에 같은 선명화와 색상 설정을 Frame Generation이 적용합니다."
+    },
+    "osd": {
+      "label": "화면 표시(OSD).",
+      "body": "{label} 화면 표시(OSD)는 영향을 받지 않습니다."
+    },
+    "screenshots": {
+      "label": "스크린샷.",
+      "body": "{label} 스크린샷에는 처리된 이미지가 저장됩니다."
+    }
+  },
+  "status": {
+    "heading": "실행 중인 게임",
+    "unavailable": "런타임 상태를 일시적으로 사용할 수 없습니다.",
+    "noSession": "실행 중인 VR 애플리케이션 없음"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "활성",
+    "pending": "첫 프레임을 기다리는 중",
+    "framegen": "Frame Generation이 적용",
+    "framegenNoSharpening": "Frame Generation이 색상 적용 · 선명화 없음",
+    "unsupported": "이 게임의 그래픽 API에서는 지원되지 않음",
+    "failed": "실패 · 게임의 원래 이미지가 표시됨",
+    "off": "꺼짐",
+    "needsLayer": "업데이트된 VectorXR 레이어가 필요합니다",
+    "unknown": "상태를 사용할 수 없음"
+  },
+  "defaultProfile": {
+    "heading": "기본 프로필",
+    "appliesTo": "활성화된 사용자 지정 프로필이 없는 게임에 적용",
+    "toggleOn": "기본 프로필 켜짐",
+    "toggleOff": "기본 프로필 꺼짐",
+    "offNote": "사용자 지정 프로필이 없는 게임에서는 꺼져 있습니다. 아래 사용자 지정 프로필은 해당 게임에서 계속 켭니다."
+  },
+  "customProfiles": {
+    "heading": "사용자 지정 프로필",
+    "description": "게임별로 선명도와 색상을 설정합니다. 처음으로 일치하는 활성 프로필이 우선합니다.",
+    "add": "프로필 추가",
+    "empty": "아직 사용자 지정 프로필이 없습니다. 프로필을 추가해 게임의 선명도와 색상을 설정하세요.",
+    "duplicateApplication": "{application}은(는) 이미 프로필 {profile}의 대상입니다. 첫 번째 활성 프로필이 우선합니다."
+  },
+  "summary": {
+    "none": "효과 없음",
+    "sharpening": "선명도 {value}",
+    "color": "색상 조정됨",
+    "both": "선명도 {value} · 색상 조정됨"
+  },
+  "fields": {
+    "neutralNote": "모두 중립입니다. 이미지는 그대로이며 아무것도 실행되지 않습니다.",
+    "scaleNote": "각 설정의 범위는 0에서 100까지입니다.",
+    "resetAll": "모두 초기화",
+    "resetAllTitle": "모든 설정을 중립으로 되돌립니다",
+    "resetSetting": "{setting} 초기화",
+    "valueLabel": "{setting}, 0에서 100",
+    "sharpening": {
+      "heading": "선명화"
+    },
+    "sharpness": {
+      "label": "선명도",
+      "help": "대비 적응형 선명화입니다. 0은 끔, 100은 가장 강함입니다.",
+      "off": "끔"
+    },
+    "frameGenNote": "Frame Generation과 함께 사용할 수 있습니다. Frame Generation이 Quadviews의 뷰를 직접 합성하는 경우에도 마찬가지입니다.",
+    "sharpeningUnavailable": "지금 {application}에서는 선명화가 적용되지 않습니다: {reason}",
+    "sharpeningUnavailableNoReason": "지금 {application}에서는 선명화가 적용되지 않습니다.",
+    "color": {
+      "heading": "색상"
+    },
+    "brightness": {
+      "label": "밝기",
+      "help": "50은 변화 없음입니다. 낮추면 이미지가 어두워지고 높이면 밝아집니다."
+    },
+    "contrast": {
+      "label": "대비",
+      "help": "50은 변화 없음입니다. 0은 대비를 절반으로, 100은 두 배로 만듭니다."
+    },
+    "saturation": {
+      "label": "채도",
+      "help": "50은 변화 없음입니다. 0은 회색조이고 100은 색을 두 배로 만듭니다."
+    },
+    "balance": {
+      "heading": "색 균형",
+      "help": "각 색상 채널의 강도입니다. 50은 변화 없음, 0은 절반, 100은 1.5배입니다."
+    },
+    "gainRed": {
+      "label": "빨강"
+    },
+    "gainGreen": {
+      "label": "초록"
+    },
+    "gainBlue": {
+      "label": "파랑"
+    }
+  }
+}

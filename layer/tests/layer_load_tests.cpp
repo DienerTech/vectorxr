@@ -6,6 +6,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +40,8 @@ constexpr const char* kRuntimeDlls[] = {"msvcp140.dll",  "vcruntime140.dll",  "v
 // succeed (the x64 calling convention lets one that takes nothing stand in
 // for one that takes arguments: the caller owns them).
 int g_instances = 0;
+int g_create_calls = 0;
+std::vector<std::string> g_last_create_extensions;
 int g_destroyed = 0;
 XrInstance g_last_destroyed = XR_NULL_HANDLE;
 // The next instance's handle when set: a handle the runtime gives again.
@@ -73,9 +76,26 @@ XrResult XRAPI_CALL RtDestroyInstance(XrInstance instance) {
     return XR_SUCCESS;
 }
 
-XrResult XRAPI_CALL RtEnumerateInstanceExtensions(const char*, std::uint32_t, std::uint32_t* count,
-                                                   XrExtensionProperties*) {
-    *count = 0;
+std::vector<const char*> g_advertised_extensions;
+
+XrResult XRAPI_CALL RtEnumerateInstanceExtensions(const char*, std::uint32_t capacity, std::uint32_t* count,
+                                                   XrExtensionProperties* properties) {
+    *count = static_cast<std::uint32_t>(g_advertised_extensions.size());
+    if (capacity > 0 && properties) {
+        const std::uint32_t n = (std::min)(capacity, *count);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            properties[i] = {XR_TYPE_EXTENSION_PROPERTIES};
+            std::strncpy(properties[i].extensionName, g_advertised_extensions[i], XR_MAX_EXTENSION_NAME_SIZE - 1);
+            properties[i].extensionVersion = 1;
+        }
+    }
+    return XR_SUCCESS;
+}
+
+XrResult XRAPI_CALL RtEnumerateViewConfigurations(XrInstance, XrSystemId, std::uint32_t capacity,
+                                                 std::uint32_t* count, XrViewConfigurationType* types) {
+    *count = 1;
+    if (capacity && types) types[0] = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     return XR_SUCCESS;
 }
 
@@ -86,12 +106,22 @@ XrResult XRAPI_CALL RtGetInstanceProperties(XrInstance, XrInstanceProperties* pr
 
 XrResult XRAPI_CALL RtCreateApiLayerInstance(const XrInstanceCreateInfo* info, const depthxr::XrApiLayerCreateInfo*,
                                              XrInstance* instance) {
-    // The runtime has no quad views: an instance asking it for them is
-    // refused (VectorXR's instance creation keeps them from it).
+    ++g_create_calls;
+    g_last_create_extensions.clear();
+    // Record every forwarded extension before deciding whether to refuse the
+    // request, so tests can assert the complete forwarded list on refusal.
+    bool refuse = false;
     for (std::uint32_t i = 0; info->enabledExtensionNames && i < info->enabledExtensionCount; ++i) {
-        if (std::string_view(info->enabledExtensionNames[i]) == "XR_VARJO_quad_views") {
-            return XR_ERROR_EXTENSION_NOT_PRESENT;
+        if (info->enabledExtensionNames[i]) {
+            g_last_create_extensions.emplace_back(info->enabledExtensionNames[i]);
+            if (std::string_view(info->enabledExtensionNames[i]) == "XR_VARJO_quad_views" ||
+                std::string_view(info->enabledExtensionNames[i]) == "XR_VXR_INTENTIONAL_MISSING_EXT_2_28") {
+                refuse = true;
+            }
         }
+    }
+    if (refuse) {
+        return XR_ERROR_EXTENSION_NOT_PRESENT;
     }
     ++g_instances;
     *instance = g_reuse_handle != XR_NULL_HANDLE ? g_reuse_handle
@@ -114,6 +144,8 @@ XrResult XRAPI_CALL RtGetInstanceProcAddr(XrInstance instance, const char* name,
         *function = reinterpret_cast<PFN_xrVoidFunction>(RtDestroyInstance);
     } else if (requested == "xrGetInstanceProperties") {
         *function = reinterpret_cast<PFN_xrVoidFunction>(RtGetInstanceProperties);
+    } else if (requested == "xrEnumerateViewConfigurations") {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(RtEnumerateViewConfigurations);
     } else if (requested == "xrPollEvent") {
         *function = reinterpret_cast<PFN_xrVoidFunction>(RtPollEvent);
     } else if (requested == "xrGetSystem") {
@@ -138,10 +170,11 @@ const std::vector<const char*> kGameExtensions = {"XR_KHR_composition_layer_dept
 // xrCreateInstance through the layer, as the layer above it calls it, with
 // `below` as the name of the layer the stand-in runtime sits behind.
 XrResult CreateInstance(CreateFn create, const char* application, const char* below, XrInstance& instance,
-                        const std::vector<const char*>& extensions = kGameExtensions) {
+                        const std::vector<const char*>& extensions = kGameExtensions,
+                        XrVersion version = XR_MAKE_VERSION(1, 0, 0)) {
     XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(info.applicationInfo.applicationName, application, XR_MAX_APPLICATION_NAME_SIZE - 1);
-    info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    info.applicationInfo.apiVersion = version;
     info.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
     info.enabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
     depthxr::XrApiLayerNextInfo runtime{};
@@ -246,6 +279,14 @@ int wmain(int argc, wchar_t** argv) {
     {
         std::error_code error;
         std::filesystem::remove_all(app_data, error);
+        std::filesystem::create_directories(app_data);
+        const auto config = app_data / "settings.json";
+        std::ofstream(config) << R"({"version":3,"core":{"enabled":true,"trackSeenApps":false},)"
+                              << R"("applications":[],"modules":{"depthxr":{"enabled":false},)"
+                              << R"("pivotxr":{"enabled":false},"quadviews":{"enabled":true},)"
+                              << R"("turbo":{"enabled":false},"framegen":{"enabled":false}}})";
+        SetEnvironmentVariableW(L"VECTORXR_CONFIG_PATH", config.c_str());
+        SetEnvironmentVariableW(L"XR_RUNTIME_JSON", (app_data / "stand-in.json").c_str());
         const HMODULE layer = LoadLibraryW(layer_path.c_str());
         Expect(layer != nullptr, "instances: the layer loads");
         const auto negotiate =
@@ -419,6 +460,103 @@ int wmain(int argc, wchar_t** argv) {
         Expect(CreateInstance(create, "Game", "XR_APILAYER_CHEEKY_foveated_dlss", with_cheeky) == XR_SUCCESS,
                "instances: an instance above Cheeky Foveated DLSS is created");
         destroy_through_layer(with_cheeky, "the instance above Cheeky Foveated DLSS");
+        // DCS requests both Varjo extensions. Pimax OpenXR advertises foveation
+        // independently, but its view configuration list contains only stereo.
+        {
+            g_advertised_extensions = {"XR_KHR_D3D11_enable", "XR_VARJO_foveated_rendering",
+                                       "XR_EXT_eye_gaze_interaction"};
+            XrInstance dcs = XR_NULL_HANDLE;
+            Expect(CreateInstance(create, "DCS", "XR_APILAYER_TEST_stand_in_runtime", dcs,
+                                  {"XR_KHR_D3D11_enable", "XR_VARJO_quad_views",
+                                   "XR_VARJO_foveated_rendering"}) == XR_SUCCESS,
+                   "Pimax: DCS instance with emulated Quadviews is created");
+            const auto enumerate = reinterpret_cast<PFN_xrEnumerateViewConfigurations>(
+                Function(get, dcs, "xrEnumerateViewConfigurations"));
+            XrViewConfigurationType types[2]{};
+            std::uint32_t count = 0;
+            Expect(enumerate && enumerate(dcs, 1, 2, &count, types) == XR_SUCCESS && count == 2 &&
+                       types[0] == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO &&
+                       types[1] == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                   "Pimax: DCS sees emulated quad views first and stereo second");
+            const auto forwarded = [](const char* name) {
+                return std::find(g_last_create_extensions.begin(), g_last_create_extensions.end(), name) !=
+                       g_last_create_extensions.end();
+            };
+            Expect(!forwarded("XR_VARJO_quad_views") && forwarded("XR_VARJO_foveated_rendering") &&
+                       forwarded("XR_EXT_eye_gaze_interaction"),
+                   "Pimax: preserve foveation and request gaze for emulation");
+            destroy_through_layer(dcs, "the Pimax DCS instance");
+            g_advertised_extensions.clear();
+        }
+        // A default-on profile must never surprise a 1.0 stereo application.
+        // 1.1 can enumerate the core inset but still gets stereo first.
+        for (const char* graphics : {"XR_KHR_D3D11_enable", "XR_KHR_D3D12_enable"}) {
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool explicit_quad = mode == 1;
+                const bool core_inset = mode == 2;
+                g_advertised_extensions = {graphics, "XR_EXT_eye_gaze_interaction"};
+                std::vector<const char*> extensions{graphics};
+                if (explicit_quad) {
+                    extensions.push_back("XR_VARJO_quad_views");
+                    extensions.push_back("XR_VARJO_foveated_rendering");
+                }
+                XrInstance app = XR_NULL_HANDLE;
+                Expect(CreateInstance(create, "Direct3D", "XR_APILAYER_TEST_stand_in_runtime", app, extensions,
+                                      XR_MAKE_VERSION(1, core_inset ? 1 : 0, 0)) == XR_SUCCESS,
+                       "Direct3D instance created on a stereo runtime");
+                const auto enumerate = reinterpret_cast<PFN_xrEnumerateViewConfigurations>(
+                    Function(get, app, "xrEnumerateViewConfigurations"));
+                XrViewConfigurationType types[2]{};
+                std::uint32_t count = 0;
+                Expect(enumerate && enumerate(app, 1, 2, &count, types) == XR_SUCCESS &&
+                           count == (mode ? 2u : 1u) &&
+                           types[explicit_quad ? 1 : 0] == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
+                           (!mode || types[explicit_quad ? 0 : 1] == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO),
+                       std::string(graphics) + " view configuration order, mode " + std::to_string(mode));
+                destroy_through_layer(app, "the Direct3D instance");
+            }
+        }
+        g_advertised_extensions.clear();
+        // Vulkan still needs a runtime-native provider.
+        {
+            XrInstance vk_qv = XR_NULL_HANDLE;
+            const std::vector<const char*> vk_qv_exts = {
+                "XR_KHR_vulkan_enable", "XR_VARJO_quad_views", "XR_VARJO_foveated_rendering"};
+            const int calls_before = g_create_calls;
+            const XrResult r = CreateInstance(create, "VulkanApp", "XR_APILAYER_TEST_stand_in_runtime", vk_qv,
+                                              vk_qv_exts);
+            bool forwarded_quad = false;
+            bool forwarded_foveated = false;
+            for (const std::string& ext : g_last_create_extensions) {
+                if (ext == "XR_VARJO_quad_views") forwarded_quad = true;
+                if (ext == "XR_VARJO_foveated_rendering") forwarded_foveated = true;
+            }
+            Expect(r == XR_ERROR_EXTENSION_NOT_PRESENT && vk_qv == XR_NULL_HANDLE && forwarded_quad &&
+                       forwarded_foveated && g_create_calls == calls_before + 1,
+                   "1.11: Vulkan instance must forward XR_VARJO_* untouched without emulated stripping or retry");
+        }
+        // 2.28: When a complete, trusted pre-instance scan already proves an
+        // app-required extension is missing, CreateApiLayerInstance must not
+        // retry into a potentially unloaded lower DLL even when VectorXR
+        // injected optional extensions (eye gaze / D3D12).
+        {
+            g_advertised_extensions = {
+                "XR_KHR_D3D11_enable", "XR_KHR_D3D12_enable", "XR_EXT_eye_gaze_interaction"};
+            XrInstance missing = XR_NULL_HANDLE;
+            const std::vector<const char*> missing_exts = {
+                "XR_KHR_D3D11_enable", "XR_VARJO_quad_views", "XR_VXR_INTENTIONAL_MISSING_EXT_2_28"};
+            const int calls_before = g_create_calls;
+            const XrResult r = CreateInstance(create, "MissingExtApp", "XR_APILAYER_TEST_stand_in_runtime", missing,
+                                              missing_exts);
+            g_advertised_extensions.clear();
+            bool injected_gaze = false;
+            for (const std::string& ext : g_last_create_extensions) {
+                if (ext == "XR_EXT_eye_gaze_interaction") injected_gaze = true;
+            }
+            Expect(r == XR_ERROR_EXTENSION_NOT_PRESENT && missing == XR_NULL_HANDLE && injected_gaze &&
+                       g_create_calls == calls_before + 1,
+                   "2.28: missing app extension must not trigger a second CreateApiLayerInstance retry");
+        }
         // With every instance gone the runtime's DLL may be unloaded (MSFS 2024
         // leaving VR, issue 138): nothing taken from it is called again.
         {

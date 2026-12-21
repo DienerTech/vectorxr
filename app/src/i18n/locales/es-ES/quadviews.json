@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "Conmutador de visualización de diagnóstico",
-      "description": "Muestra u oculta la vista de calibración de Quadviews durante el juego. Empieza oculta en cada sesión y solo está disponible cuando VectorXR sintetiza Quadviews mediante su compositor D3D11.",
+      "description": "Muestra u oculta la vista de calibración de Quadviews durante el juego. Empieza oculta en cada sesión y solo está disponible cuando VectorXR sintetiza Quadviews mediante su compositor D3D11/D3D12.",
       "noneText": "No hay ningún atajo en el visor asignado. Puedes seguir controlando la visualización desde la página de Quadviews."
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "Visualización de diagnóstico",
       "emulation": "En los visores sin compatibilidad física con cuatro vistas mediante pantallas de doble panel (p. ej., Quest Pro, Pimax Crystal), Quadviews de VectorXR usa el modo de emulación estándar y se aplican todos los ajustes. Estas notas de compatibilidad solo se aplican a los entornos de ejecución de Varjo.",
       "diagnosticUnsupportedLead": "La visualización de diagnóstico no es compatible actualmente con los visores Varjo.",
-      "diagnosticUnsupported": "{lead} El entorno de ejecución de Varjo controla la composición nativa de cuatro vistas, así que el compositor D3D11 sintetizado de VectorXR no se ejecuta allí."
+      "diagnosticUnsupported": "{lead} El entorno de ejecución de Varjo controla la composición nativa de cuatro vistas, así que el compositor D3D11/D3D12 sintetizado de VectorXR no se ejecuta allí."
     }
   },
   "fields": {

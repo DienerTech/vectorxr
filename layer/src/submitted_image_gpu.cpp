@@ -6,7 +6,9 @@
 
 #include "depthxr/d3d11_predication.h"
 #include "depthxr/submitted_image.h"
+#include "quadviews_d3d12.h"
 #include "submitted_image_mirror.h"
+#include "submitted_image_process.h"
 #include "submitted_image_vulkan.h"
 
 #include <algorithm>
@@ -67,8 +69,9 @@ class D3D11Images final : public SubmittedImageGpu {
     std::unordered_map<XrSwapchain, std::vector<ComPtr<ID3D11Texture2D>>> swapchains_;
     std::unordered_map<std::uint64_t, Ticket> tickets_;
     std::uint64_t next_ticket_{1};
+    std::unique_ptr<D3D11PostFx> postfx_;
     std::unique_ptr<D3D11Mirror> mirror_;
-    bool context_states_;
+    bool context_states_{true};
     // What a quad views eye is drawn into with its focus view for a
     // screenshot (ReadbackComposed): kept while a picture fits in it, let go
     // of with the session.
@@ -146,13 +149,13 @@ class D3D11Images final : public SubmittedImageGpu {
         const auto found = swapchains_.find(swapchain);
         if (found == swapchains_.end()) return;
         for (const ComPtr<ID3D11Texture2D>& texture : found->second) {
+            if (postfx_) postfx_->Forget(texture.Get());
             if (mirror_) mirror_->Forget(texture.Get());
         }
     }
 
   public:
-    explicit D3D11Images(ID3D11Device* device, bool context_states = true)
-        : device_(device), context_states_(context_states) {
+    D3D11Images(ID3D11Device* device, bool context_states) : device_(device), context_states_(context_states) {
         device->GetImmediateContext(&context_);
     }
     ~D3D11Images() override { Reset(); }
@@ -174,12 +177,36 @@ class D3D11Images final : public SubmittedImageGpu {
             }
             textures.emplace_back(d3d11[i].texture);
         }
+        ForgetViews(swapchain);
         swapchains_[swapchain] = std::move(textures);
         return true;
     }
     void Forget(XrSwapchain swapchain) override {
         ForgetViews(swapchain);
         swapchains_.erase(swapchain);
+    }
+    XrSwapchainUsageFlags PreferredProcessUsage() const override { return XR_SWAPCHAIN_USAGE_SAMPLED_BIT; }
+    bool SupportsProcess() const override { return true; }
+    bool BeginProcess(std::string& error) override {
+        if (!postfx_) postfx_ = std::make_unique<D3D11PostFx>(device_.Get(), context_.Get(), context_states_);
+        return postfx_->Begin(error);
+    }
+    bool Process(const SubmittedView& view, const LayerSwapchainTarget& target, const PostFxConstants& constants,
+                 std::string& error) override {
+        const auto source = swapchains_.find(view.swapchain);
+        const auto drawn = swapchains_.find(target.swapchain);
+        if (!postfx_ || source == swapchains_.end() || view.image_index >= source->second.size() ||
+            drawn == swapchains_.end() || target.image_index >= drawn->second.size()) {
+            error = "the swapchain's images are not known";
+            return false;
+        }
+        return postfx_->Draw(source->second[view.image_index].Get(), view,
+                             ClassifyFormat(SubmittedImageApi::kD3D11, view.format),
+                             drawn->second[target.image_index].Get(), target, constants, error);
+    }
+    bool EndProcess(std::string&) override {
+        if (postfx_) postfx_->End();
+        return true;
     }
     bool SupportsMirror() const override { return true; }
     MirrorDrawResult DrawMirror(const SubmittedView& view, const MirrorDraw& draw, std::string& error) override {
@@ -197,12 +224,16 @@ class D3D11Images final : public SubmittedImageGpu {
             }
             target = drawn->second[draw.target_image].Get();
         }
-        if (!mirror_) mirror_ = std::make_unique<D3D11Mirror>(device_.Get(), context_.Get(), context_states_);
+        if (!postfx_) postfx_ = std::make_unique<D3D11PostFx>(device_.Get(), context_.Get(), context_states_);
+        if (!mirror_) mirror_ = std::make_unique<D3D11Mirror>(device_.Get(), context_.Get());
         const MirrorDrawResult prepared = mirror_->Prepare(draw, error);
         if (prepared != MirrorDrawResult::kShown) return prepared;
+        // The post-processing pass's guard of the game's context state.
+        if (!postfx_->Begin(error)) return MirrorDrawResult::kFailed;
         const bool drawn = mirror_->Draw(source->second[view.image_index].Get(), view,
                                          ClassifyFormat(SubmittedImageApi::kD3D11, view.format), target, draw, error,
                                          FocusImage(draw.focus));
+        postfx_->End();
         if (!drawn) return MirrorDrawResult::kFailed;
         return target ? MirrorDrawResult::kShown : mirror_->Present(error);
     }
@@ -269,19 +300,36 @@ class D3D11Images final : public SubmittedImageGpu {
             composed_width_ = width;
             composed_height_ = height;
         }
+        struct ReleaseComposed {
+            ComPtr<ID3D11Texture2D>& texture;
+            std::uint32_t& width;
+            std::uint32_t& height;
+            ~ReleaseComposed() {
+                texture.Reset();
+                width = 0;
+                height = 0;
+            }
+        } release_composed{composed_, composed_width_, composed_height_};
         MirrorDraw draw;
         draw.width = width;
         draw.height = height;
         draw.homography = MirrorWholeView();
         draw.focus = focus;
-        if (!mirror_) mirror_ = std::make_unique<D3D11Mirror>(device_.Get(), context_.Get(), context_states_);
+        if (!postfx_) postfx_ = std::make_unique<D3D11PostFx>(device_.Get(), context_.Get(), context_states_);
+        if (!mirror_) mirror_ = std::make_unique<D3D11Mirror>(device_.Get(), context_.Get());
+        // The post-processing pass's guard of the game's context state.
+        if (!postfx_->Begin(error)) return 0;
         const bool drawn = mirror_->Draw(found->second[view.image_index].Get(), view,
                                          ClassifyFormat(SubmittedImageApi::kD3D11, view.format), composed_.Get(), draw,
                                          error, focus_image);
+        postfx_->End();
         if (!drawn) return 0;
         D3D11_TEXTURE2D_DESC desc{};
         composed_->GetDesc(&desc);
         const D3D11_BOX box{0, 0, 0, width, height, 1};
+        // D3D11 retains the underlying allocation until the queued copy retires;
+        // release_composed drops our reference right after queueing so ~150 MiB
+        // is not pinned for the rest of the session.
         return Copy(composed_.Get(), 0, box, ClassifyFormat(SubmittedImageApi::kD3D11, kComposedFormat),
                     kComposedFormat, desc, error);
     }
@@ -341,6 +389,8 @@ class D3D11Images final : public SubmittedImageGpu {
             if (ticket.mapped) context_->Unmap(ticket.staging.Get(), 0);
         }
         tickets_.clear();
+        if (postfx_) postfx_->Reset();
+        postfx_.reset();
         swapchains_.clear();
     }
 };
@@ -372,17 +422,20 @@ class D3D12Images final : public SubmittedImageGpu {
     std::unordered_map<std::uint64_t, Ticket> tickets_;
     std::uint64_t next_ticket_{1};
     std::uint64_t serial_{0};
+    std::unique_ptr<D3D12PostFx> postfx_;
+    std::unique_ptr<D3D12QuadViews> quad_;
     std::unique_ptr<D3D12Mirror> mirror_;
     // The mirror's sources are images shared with a Vulkan game's device
     // (resting in COMMON), not a runtime's swapchain images.
     bool shared_sources_{false};
 
-    // A mirror draw the GPU has not run yet may
+    // A post-processing pass or a mirror draw the GPU has not run yet may
     // read the images.
     void RetireImages(XrSwapchain swapchain) {
         const auto found = swapchains_.find(swapchain);
         if (found == swapchains_.end()) return;
         for (const ComPtr<ID3D12Resource>& texture : found->second) {
+            if (postfx_) postfx_->Retire(texture);
             if (mirror_) mirror_->Retire(texture);
         }
     }
@@ -432,12 +485,62 @@ class D3D12Images final : public SubmittedImageGpu {
             }
             textures.emplace_back(d3d12[i].texture);
         }
+        RetireImages(swapchain);
         swapchains_[swapchain] = std::move(textures);
         return true;
     }
     void Forget(XrSwapchain swapchain) override {
+        if (quad_) quad_->Forget(swapchain);
         RetireImages(swapchain);
         swapchains_.erase(swapchain);
+    }
+    bool CaptureQuadImage(XrSwapchain chain, std::uint32_t index, std::int64_t format, std::string& error) override {
+        const auto it = swapchains_.find(chain);
+        if (shared_sources_ || it == swapchains_.end() || index >= it->second.size()) {
+            error = "no native D3D12 color image";
+            return false;
+        }
+        if (!quad_) quad_ = std::make_unique<D3D12QuadViews>(device_.Get(), queue_.Get());
+        return quad_->Capture(chain, it->second[index].Get(), format, error);
+    }
+    bool DrawQuadEyes(const XrCompositionLayerProjectionView* views, const FocusRectConstants* constants,
+                      const LayerSwapchainTarget* targets, XrExtent2Di extent, std::string& error) override {
+        ID3D12Resource* outputs[2]{};
+        for (UINT eye = 0; eye < 2; ++eye) {
+            const auto& target = targets[eye];
+            const auto it = swapchains_.find(target.swapchain);
+            if (!quad_ || it == swapchains_.end() || target.image_index >= it->second.size()) {
+                error = "missing quad views input or output";
+                return false;
+            }
+            outputs[eye] = it->second[target.image_index].Get();
+        }
+        return quad_->Draw(views, constants, outputs, targets[0].format, extent, error);
+    }
+    bool SupportsProcess() const override { return true; }
+    bool BeginProcess(std::string& error) override {
+        if (!postfx_) postfx_ = std::make_unique<D3D12PostFx>(device_.Get(), queue_.Get());
+        return postfx_->Begin(error);
+    }
+    bool Process(const SubmittedView& view, const LayerSwapchainTarget& target, const PostFxConstants& constants,
+                 std::string& error) override {
+        const auto source = swapchains_.find(view.swapchain);
+        const auto drawn = swapchains_.find(target.swapchain);
+        if (!postfx_ || source == swapchains_.end() || view.image_index >= source->second.size() ||
+            drawn == swapchains_.end() || target.image_index >= drawn->second.size()) {
+            error = "the swapchain's images are not known";
+            return false;
+        }
+        return postfx_->Draw(source->second[view.image_index].Get(), view,
+                             ClassifyFormat(SubmittedImageApi::kD3D12, view.format),
+                             drawn->second[target.image_index].Get(), target, constants, error);
+    }
+    bool EndProcess(std::string& error) override {
+        if (!postfx_) {
+            error = "the pass was not begun";
+            return false;
+        }
+        return postfx_->End(error);
     }
     bool SupportsMirror() const override { return true; }
     MirrorDrawResult DrawMirror(const SubmittedView& view, const MirrorDraw& draw, std::string& error) override {
@@ -664,6 +767,7 @@ class D3D12Images final : public SubmittedImageGpu {
     }
 
     void Reset() override {
+        quad_.reset();
         if (mirror_) mirror_->Reset();
         mirror_.reset();
         // The GPU may still run a ticket's commands: wait for the last of
@@ -695,14 +799,147 @@ class D3D12Images final : public SubmittedImageGpu {
             }
         }
         tickets_.clear();
+        if (postfx_) postfx_->Reset();
+        postfx_.reset();
         swapchains_.clear();
     }
 };
 
 } // namespace
 
-std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageD3D11(ID3D11Device* device, bool context_states) {
-    return device ? std::make_unique<D3D11Images>(device, context_states) : nullptr;
+bool LayerSwapchainTarget::Ensure(const LayerSwapchainCalls& calls, SubmittedImageGpu& gpu, std::uint32_t view_width,
+                                  std::uint32_t view_height, std::int64_t wanted_format, std::string& error,
+                                  std::uint32_t full_width, std::uint32_t full_height) {
+    error.clear();
+    // Every call the target makes, before it makes the first: a runtime
+    // function that is missing (or gone with its instance) leaves the pass
+    // without a swapchain, never a call through an empty function.
+    if (view_width == 0 || view_height == 0 || !calls.create || !calls.enumerate || !calls.acquire || !calls.wait ||
+        !calls.release || !calls.destroy) {
+        return false;
+    }
+    const bool same_format = swapchain != XR_NULL_HANDLE && format == wanted_format;
+    if (same_format && view_width <= width && view_height <= height) {
+        // Fits: a smaller view is drawn into a part of it.
+        return true;
+    }
+    // The first of a format is of the view's size. One the view has outgrown
+    // is made of the size the view can reach at most, on the axis that grew.
+    std::uint32_t wanted_width = view_width;
+    std::uint32_t wanted_height = view_height;
+    if (same_format) {
+        wanted_width = view_width > width ? std::max(view_width, full_width) : width;
+        wanted_height = view_height > height ? std::max(view_height, full_height) : height;
+    }
+    if (failed_ && failed_width_ == wanted_width && failed_height_ == wanted_height &&
+        failed_format_ == wanted_format) {
+        return false;
+    }
+    // Outgrown, or another format: made again.
+    Destroy(calls, &gpu);
+    const auto fail = [&](std::string why) {
+        Destroy(calls, &gpu);
+        failed_ = true;
+        failed_width_ = wanted_width;
+        failed_height_ = wanted_height;
+        failed_format_ = wanted_format;
+        error = std::move(why);
+        return false;
+    };
+    XrSwapchainCreateInfo create_info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    create_info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    create_info.format = wanted_format;
+    create_info.sampleCount = 1;
+    create_info.width = wanted_width;
+    create_info.height = wanted_height;
+    create_info.faceCount = 1;
+    create_info.arraySize = 1;
+    create_info.mipCount = 1;
+    const XrResult result = calls.create(calls.session, &create_info, &swapchain);
+    if (XR_FAILED(result) || swapchain == XR_NULL_HANDLE) {
+        swapchain = XR_NULL_HANDLE;
+        return fail("xrCreateSwapchain failed (" + std::to_string(static_cast<int>(result)) + ")");
+    }
+    std::string problem;
+    if (!TrackSubmittedSwapchain(gpu, swapchain, calls.enumerate, problem)) {
+        return fail(problem);
+    }
+    std::uint32_t count = 0;
+    if (XR_FAILED(calls.enumerate(swapchain, 0, &count, nullptr)) || count == 0) {
+        return fail("xrEnumerateSwapchainImages failed");
+    }
+    image_count = count;
+    width = wanted_width;
+    height = wanted_height;
+    format = wanted_format;
+    failed_ = false;
+    return true;
+}
+
+bool LayerSwapchainTarget::Acquire(const LayerSwapchainCalls& calls, std::string& error) {
+    if (swapchain == XR_NULL_HANDLE) {
+        error = "no swapchain";
+        return false;
+    }
+    if (!calls.acquire || !calls.wait || !calls.release) {
+        error = "the runtime's swapchain functions are not there";
+        return false;
+    }
+    if (kept_) {
+        // Acquired and waited for in an earlier frame that did not draw.
+        kept_ = false;
+        return true;
+    }
+    if (awaiting_wait_) {
+        // Acquired before, its wait timed out: waited for again, never
+        // acquired a second time (the runtime would then be shown the older
+        // image from then on).
+        image_index = awaiting_index_;
+    } else {
+        XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        const XrResult result = calls.acquire(swapchain, &acquire_info, &image_index);
+        if (XR_FAILED(result) || image_index >= image_count) {
+            error = "xrAcquireSwapchainImage failed (" + std::to_string(static_cast<int>(result)) + ")";
+            return false;
+        }
+    }
+    XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait_info.timeout = calls.wait_timeout;
+    const XrResult result = calls.wait(swapchain, &wait_info);
+    if (result == XR_TIMEOUT_EXPIRED || XR_FAILED(result)) {
+        // Only a successful wait permits a release. After a timeout or a
+        // runtime error the oldest acquired image is still the one to wait for.
+        awaiting_wait_ = true;
+        awaiting_index_ = image_index;
+        error = result == XR_TIMEOUT_EXPIRED
+                    ? "xrWaitSwapchainImage timed out"
+                    : "xrWaitSwapchainImage failed (" + std::to_string(static_cast<int>(result)) + ")";
+        return false;
+    }
+    awaiting_wait_ = false;
+    return true;
+}
+
+bool LayerSwapchainTarget::Release(const LayerSwapchainCalls& calls) {
+    kept_ = false;
+    XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    return swapchain != XR_NULL_HANDLE && calls.release && XR_SUCCEEDED(calls.release(swapchain, &release_info));
+}
+
+void LayerSwapchainTarget::Destroy(const LayerSwapchainCalls& calls, SubmittedImageGpu* gpu) {
+    if (swapchain != XR_NULL_HANDLE) {
+        if (gpu) gpu->Forget(swapchain);
+        if (calls.destroy) calls.destroy(swapchain);
+    }
+    swapchain = XR_NULL_HANDLE;
+    image_index = 0;
+    image_count = 0;
+    width = 0;
+    height = 0;
+    format = 0;
+    kept_ = false;
+    awaiting_wait_ = false;
+    awaiting_index_ = 0;
 }
 
 namespace {
@@ -757,6 +994,10 @@ std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageMirrorOnly(const void* bi
         return nullptr;
     }
     return std::make_unique<MirrorOnlyImages>(std::make_unique<D3D12Images>(binding, true));
+}
+
+std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageD3D11(ID3D11Device* device, bool context_states) {
+    return device ? std::make_unique<D3D11Images>(device, context_states) : nullptr;
 }
 
 bool TrackSubmittedSwapchain(

@@ -52,3 +52,34 @@ test('Health fails when two VectorXR registrations are enabled', () => {
   assert.match(duplicate.detail, /2 VectorXR registrations are enabled/)
   assert.equal(health.overall, 'inactive')
 })
+
+test('Health warns when OFXR-Bridge or misordered OpenXR Toolkit is enabled alongside VectorXR', () => {
+  const vxr = layer('hklm64', 'C:\\Program Files\\VectorXR\\XR_APILAYER_DIENERTECH_VECTORXR.json', true, { order: 1 })
+  const ofxr = layer('hklm64', 'C:\\ofxr\\XR_APILAYER_XRFrameBridge_diagnostic.json', true, {
+    layerName: 'XR_APILAYER_XRFrameBridge_diagnostic',
+    isVectorXr: false,
+    order: 2,
+  })
+  const h1 = summary([vxr, ofxr])
+  const conflict = h1.checks.find((check) => check.id === 'layer-conflicts')
+  assert.equal(conflict?.state, 'warn')
+  assert.match(conflict.detail, /XR_APILAYER_XRFrameBridge_diagnostic/)
+  assert.equal(h1.overall, 'attention')
+
+  const disabledOfxr = { ...ofxr, enabled: false }
+  const h2 = summary([vxr, disabledOfxr])
+  assert.equal(h2.checks.some((check) => check.id === 'layer-conflicts'), false)
+
+  const cfg = defaultConfig()
+  cfg.modules.framegen.enabled = true
+  const oxrtk = layer('hklm64', 'C:\\oxrtk\\XR_APILAYER_MBUCCHIA_toolkit.json', true, {
+    layerName: 'XR_APILAYER_MBUCCHIA_toolkit',
+    isVectorXr: false,
+    order: 2,
+  })
+  const h3 = buildHealthSummary({
+    config: cfg, configPath: 'settings.json', logSnapshot: null,
+    openXrLayerSnapshot: snapshot([vxr, oxrtk]), openXrLayersLoading: false, seenApps: [],
+  })
+  assert.equal(h3.checks.find((check) => check.id === 'layer-conflicts')?.state, 'warn')
+})

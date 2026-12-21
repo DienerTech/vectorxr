@@ -190,6 +190,10 @@ class VulkanBridge {
     // with `reason` when the format has no DXGI equivalent.
     static bool RuntimeCreateInfo(const XrSwapchainCreateInfo& info, XrSwapchainCreateInfo& runtime,
                                   std::string& reason);
+    // Session-aware variant: shrinks upfront-known private depth swapchains to
+    // 1x1, sampleCount=1 (unless VECTORXR_FRAMEGEN_PRIVATE_DEPTH_1X1=off).
+    bool RuntimeCreateInfoForSession(const XrSwapchainCreateInfo& info, XrSwapchainCreateInfo& runtime,
+                                     std::string& reason, bool* private_depth_1x1 = nullptr) const;
     // After the runtime created `swapchain` from RuntimeCreateInfo(info):
     // makes an image for each of its images (`enumerate` is the runtime's).
     // `info` is the application's create info.

@@ -78,6 +78,7 @@
       {
         "label": "main",
         "title": "VectorXR",
+        "visible": false,
         "width": 1280,
         "height": 1080,
         "preventOverflow": true,

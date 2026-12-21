@@ -16,13 +16,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "depthxr/d3d11_predication.h"
 #include "depthxr/submitted_image.h"
 
 namespace depthxr {
@@ -119,11 +117,12 @@ class MirrorSwapChain {
     std::uint32_t waits_{0};
 };
 
-// Direct3D 11: a draw on the game's immediate context between the its state guard, which puts the
+// Direct3D 11: a draw on the game's immediate context between the Begin and
+// End of the post-processing pass's state guard (D3D11PostFx), which put the
 // game's state back.
 class D3D11Mirror {
   public:
-    D3D11Mirror(ID3D11Device* device, ID3D11DeviceContext* context, bool context_states);
+    D3D11Mirror(ID3D11Device* device, ID3D11DeviceContext* context);
     // Before the state guard: the window's swap chain, asked for or taken.
     // kSkipped while it is being made and when a frame cannot be presented
     // now.
@@ -140,37 +139,6 @@ class D3D11Mirror {
     void Reset();
 
   private:
-    struct Saved {
-        ID3D11RenderTargetView* render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-        ID3D11DepthStencilView* depth_stencil{nullptr};
-        ID3D11VertexShader* vertex_shader{nullptr};
-        ID3D11PixelShader* pixel_shader{nullptr};
-        ID3D11GeometryShader* geometry_shader{nullptr};
-        ID3D11HullShader* hull_shader{nullptr};
-        ID3D11DomainShader* domain_shader{nullptr};
-        ID3D11InputLayout* input_layout{nullptr};
-        ID3D11ShaderResourceView* shader_resource{nullptr};
-        ID3D11Buffer* constant_buffer{nullptr};
-        ID3D11BlendState* blend{nullptr};
-        float blend_factor[4]{};
-        UINT sample_mask{0};
-        ID3D11DepthStencilState* depth_state{nullptr};
-        UINT stencil_ref{0};
-        ID3D11RasterizerState* rasterizer{nullptr};
-        D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-        UINT viewport_count{0};
-        D3D11_PRIMITIVE_TOPOLOGY topology{D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED};
-    };
-
-    void BeginDraw();
-    void EndDraw();
-
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1_;
-    Microsoft::WRL::ComPtr<ID3DDeviceContextState> state_;
-    Microsoft::WRL::ComPtr<ID3DDeviceContextState> game_state_;
-    Saved saved_;
-    std::optional<ScopedD3D11Unpredicated> unpredicated_;
-    bool context_states_;
     struct Source {
         ID3D11Texture2D* texture{nullptr};
         std::uint64_t key{0};

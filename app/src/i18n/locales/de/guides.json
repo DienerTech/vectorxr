@@ -7,7 +7,7 @@
     "tools": "Anzeige und Werkzeuge"
   },
   "badges": {
-    "new": "Neu",
+    "new": "Neu in 0.22",
     "beta": "Beta",
     "experimental": "Experimentell"
   },
@@ -35,6 +35,8 @@
     "refresh": "Headset-Bildwechsel",
     "focus": "Scharf, wo Sie hinsehen",
     "periphery": "Weniger Details am Rand",
+    "kept": "Gerendert",
+    "cropped": "Abgeschnitten",
     "before": "Vorher",
     "after": "Nachher",
     "headTurn": "Ihr Kopf dreht sich",
@@ -44,13 +46,13 @@
     "depthPlane": "Tiefenebene",
     "wait": "Wartet auf die Laufzeit",
     "render": "Spiel rendert",
-    "osdPanel": "OSD-Anzeige",
-    "mirrorWindow": "VectorXR-Spiegelfenster",
-    "smoothedCopy": "Eine Kopie, geglättet",
     "binding": "Ihre Belegung",
+    "pngFiles": "PNG pro Auge",
+    "osdPanel": "OSD-Anzeige",
     "runtimeMirror": "Spiegel der Headset-Software",
     "sameImage": "Dasselbe Bild",
-    "pngFiles": "PNG pro Auge"
+    "mirrorWindow": "VectorXR-Spiegelfenster",
+    "smoothedCopy": "Eine Kopie, geglättet"
   },
   "items": {
     "start": {
@@ -99,7 +101,7 @@
           "points": {
             "a": "**Eine Erweiterung für ein Spiel:** Schalten Sie das Profil des Spiels auf der Seite der Erweiterung aus.",
             "b": "**Eine Erweiterung überall:** Schalten Sie ihr Standardprofil und ihre eigenen Profile aus.",
-            "c": "**Alles, vorübergehend:** Schalten Sie **VectorXR aktiviert** in den Einstellungen oder im Menü des Infobereichsymbols aus. Das meiste stoppt sofort. Quadviews und die Taktung von Frame Generation bleiben bis zum Neustart des Spiels.",
+            "c": "**Alles, vorübergehend:** Schalten Sie **VectorXR aktiviert** in den Einstellungen oder im Menü des Infobereichsymbols aus. Das meiste stoppt sofort. Quadviews, Performance Crop und die Taktung von Frame Generation bleiben bis zum Neustart des Spiels.",
             "d": "**Aus der Kette nehmen:** Deaktivieren Sie den VectorXR-Layer auf der Seite **OpenXR-Layer**. Spiele laden ihn dann gar nicht mehr.",
             "e": "**Entfernen:** Deinstallieren Sie VectorXR in Windows. Das entfernt die App und meldet den Layer ab."
           }
@@ -130,7 +132,7 @@
           "body": "Quadviews rendert jedes Auge als zwei Bilder: ein scharfes dort, wo Sie hinsehen, und eines mit niedrigerer Auflösung für den Rest. Mit Eye-Tracking folgt der scharfe Bereich Ihren Augen, ohne folgt er Ihrem Kopf. Die GPU zeichnet deutlich weniger Pixel, sodass Sie Qualität oder Bildrate im Spiel erhöhen können."
         },
         "when": {
-          "body": "Das Spiel selbst muss OpenXR Quad Views unterstützen. **DCS** ist der wichtigste getestete Titel (Options > VR > Use Quad View). Quadviews einzuschalten bringt ein normales Stereo-Spiel nicht dazu, vier Ansichten zu rendern. Es ist experimentell und für Direct3D-11-Spiele."
+          "body": "Das Spiel selbst muss OpenXR Quad Views unterstützen. **DCS** ist der wichtigste getestete Titel (Options > VR > Use Quad View). Quadviews einzuschalten bringt ein normales Stereo-Spiel nicht dazu, vier Ansichten zu rendern. Es ist experimentell und für Direct3D-11- oder Direct3D-12-Spiele."
         },
         "setup": {
           "steps": {
@@ -211,8 +213,75 @@
           "points": {
             "a": "**Wabernde Kanten oder Schlieren:** Probieren Sie Interpolate oder NVIDIA-Hardware als Bewegungsquelle.",
             "b": "**FG BEREIT:** Das Spiel hält die Bildwiederholrate bereits, oder die Laufzeit hält die Bilder auf halber Rate.",
-            "c": "**FG N/V:** Die Bilder dieses Spiels lassen sich nicht nutzen. Das OSD und die Seite nennen den Grund."
+            "c": "**FG N/V:** Die Bilder dieses Spiels lassen sich nicht nutzen. Das OSD und die Seite nennen den Grund.",
+            "d": "**Schwarzer Streifen am Rand bei schnellen Kopfdrehungen:** Schalten Sie im Profil unter **Erweitert** die Option **Ränder bei schnellen Drehungen füllen** ein. Sie ist experimentell; schalten Sie sie aus, wenn das Bild falsch aussieht.",
+            "e": "**Die Ansicht schwingt über, wenn der Kopf anhält:** Probieren Sie im Profil unter **Erweitert** die Option **Übervorhersage verringern**, beginnend bei 50. Sie ist experimentell und wirkt nicht bei Laufzeiten, die die Vorhersage selbst begrenzen, etwa der von Pimax."
           }
+        }
+      }
+    },
+    "crop": {
+      "title": "Performance Crop",
+      "summary": "Die Ränder der Ansicht abschneiden, auf die Sie selten schauen, damit das Spiel weniger Pixel rendert.",
+      "sections": {
+        "what": {
+          "body": "Performance Crop verengt die Ansicht jedes Auges oben, unten und an den Außenrändern und bittet das Spiel, ein passend kleineres Bild zu rendern. Werden oben 8 %, unten 15 % und außen 10 % abgeschnitten, bleiben etwa 69 % der Pixel."
+        },
+        "when": {
+          "body": "Es hilft in Spielen, die von der GPU begrenzt sind und ihre Bildgröße nach der Empfehlung von OpenXR wählen. Ein Spiel, das seine Bildgröße selbst festlegt, spart wenig. Die Laufzeit muss ein geändertes Sichtfeld erlauben. Mit VectorXR Quadviews beschneidet es in Direct3D-11- oder Direct3D-12-Spielen die Randansichten und bleibt mit den eigenen Quad-Views eines Headsets aus."
+        },
+        "setup": {
+          "steps": {
+            "1": "Registrieren Sie das Spiel und fügen Sie ein Performance Crop-Profil dafür hinzu.",
+            "2": "Beginnen Sie mit der Vorgabe **Leicht**, oder **Cockpit** oder **Sim Racing**.",
+            "3": "Klicken Sie auf **Änderungen speichern** und starten Sie das Spiel neu.",
+            "4": "Erhöhen Sie den Zuschnitt schrittweise, solange Ihnen die Ränder nicht auffallen."
+          }
+        },
+        "check": {
+          "body": "Der Status der laufenden Spiele auf der Seite zeigt, ob der Zuschnitt aktiv ist, und die Bildschirmanzeige zeigt **Crop** in ihrer Modulzeile. Das Protokoll nennt die Bildgrößen, die dem Spiel angeboten wurden."
+        },
+        "fill": {
+          "heading": "Abgeschnittenen Bereich füllen",
+          "body": "Statt Schwarz kann VectorXR im abgeschnittenen Bereich ein Bild zeigen: **Helm**, **Visier**, **Renn-Halo**, **Einfache Farbe** oder **Eigenes Bild** (eine PNG-Datei). Schalten Sie es im Profil ein, wählen Sie ein Bild und stellen Sie Tönung, Deckkraft, Helligkeit, Kantenweichheit und Eckenrundung mit der Vorschau auf der Seite ein. Es wirkt im laufenden Spiel und ist standardmäßig aus. Schalten Sie es aus, wenn der abgeschnittene Bereich schwarz bleibt oder das Bild falsch aussieht."
+        },
+        "off": {
+          "body": "Schalten Sie das Profil des Spiels aus, speichern Sie und starten Sie das Spiel neu. Der Zuschnitt bleibt bis zum Neustart, auch wenn Sie VectorXR aktiviert ausschalten."
+        },
+        "problems": {
+          "points": {
+            "a": "**Schwarze Ränder:** Das ist der abgeschnittene Bereich. Schneiden Sie weniger ab oder schalten Sie **Abgeschnittenen Bereich füllen** ein, um dort ein Bild zu zeigen.",
+            "b": "**HUD-Elemente abgeschnitten:** Verringern Sie den Rand, der sie abschneidet.",
+            "c": "**Bleibt aus:** Der Status nennt den Grund, etwa eine Laufzeit, die es nicht erlaubt, die eigenen Quad-Views eines Headsets oder einen anderen Sichtfeld-Layer."
+          }
+        }
+      }
+    },
+    "image": {
+      "title": "Schärfe & Farbe",
+      "summary": "Das Bild des Spiels schärfen und Helligkeit, Kontrast, Sättigung und Farbbalance anpassen.",
+      "sections": {
+        "what": {
+          "body": "Schärfe & Farbe bearbeitet das Bild jedes Auges, bevor es das Headset erreicht. **Schärfe** holt weiche Details hervor, ohne viel Rauschen oder Lichthöfe hinzuzufügen. **Helligkeit**, **Kontrast**, **Sättigung** und die Balance für **Rot**, **Grün** und **Blau** ändern die Farben. Die Bildschirmanzeige und andere Overlays bleiben unberührt."
+        },
+        "when": {
+          "body": "Nutzen Sie es für ein weich wirkendes Spiel oder eines, das im Headset zu dunkel oder blass aussieht. Es funktioniert in Direct3D-11- und Direct3D-12-Spielen. Vulkan-Spiele werden noch nicht unterstützt."
+        },
+        "setup": {
+          "steps": {
+            "1": "Registrieren Sie das Spiel und fügen Sie ein Profil für Schärfe & Farbe hinzu.",
+            "2": "Beginnen Sie mit **Schärfe** bei etwa 30 bis 50. Lassen Sie die Farbregler auf 50, das ändert nichts.",
+            "3": "Klicken Sie auf **Änderungen speichern**. Änderungen wirken im laufenden Spiel, Sie können also nachjustieren und erneut speichern."
+          }
+        },
+        "check": {
+          "body": "Die Seite zeigt laufende Spiele als **Aktiv**, während das Bild bearbeitet wird, und die Bildschirmanzeige zeigt **Bild** in ihrer Modulzeile."
+        },
+        "off": {
+          "body": "Schalten Sie das Profil des Spiels aus und speichern Sie, oder setzen Sie jeden Regler auf seinen neutralen Wert zurück. Beides wirkt sofort."
+        },
+        "problems": {
+          "body": "Jeder Durchgang kostet auf einer aktuellen GPU einen Bruchteil einer Millisekunde pro Auge. Achten Sie beim Einschalten auf die Leistungszeilen der Bildschirmanzeige. Schlägt die Bearbeitung fehl, wird das Originalbild des Spiels gezeigt, und die Seite sagt es."
         }
       }
     },
@@ -373,16 +442,17 @@
       "motion": "Bewegung zwischen zwei Spielbildern",
       "interpolate": "Am saubersten, etwa 1 Bild später",
       "extrapolate": "Keine Verzögerung, mehr Kantenartefakte",
+      "rarelyLook": "Auf die Ränder sehen Sie selten",
       "neck": "Weiter geht Ihr Nacken nicht",
       "deadzone": "In der Totzone: 1:1",
       "biggerWorld": "Engere Augen: eine größere Welt",
       "compactWorld": "Weitere Augen: eine kompaktere Welt",
-      "frames_one": "{count} Bild",
-      "frames_other": "{count} Bilder",
-      "windowCapture": "Fensteraufnahme",
       "mirror": "Desktop-Spiegel",
       "fullRes": "Volle Auflösung",
-      "folder": "Bilder\\VectorXR"
+      "folder": "Bilder\\VectorXR",
+      "frames_one": "{count} Bild",
+      "frames_other": "{count} Bilder",
+      "windowCapture": "Fensteraufnahme"
     }
   },
   "walkthroughs": {
@@ -425,6 +495,24 @@
         "3": "Es erzeugt für jeden Bildwechsel dazwischen ein neues Bild, damit Bewegung flüssig aussieht.",
         "4": "Interpolate hat die wenigsten Artefakte, zeigt jedes Spielbild aber etwa ein Bild später. Extrapolate verzögert nicht, zeigt aber mehr Kantenartefakte.",
         "5": "Schalten Sie die Glättung der Laufzeit aus, fügen Sie ein Profil für das Spiel hinzu, speichern Sie und starten Sie es neu. Dann erscheint FG AN neben der Bildrate im OSD."
+      }
+    },
+    "crop": {
+      "title": "Ansehen: So funktioniert Performance Crop",
+      "steps": {
+        "1": "Auf die äußersten Ränder der Ansicht jedes Auges sehen Sie selten, das Spiel rendert sie aber trotzdem.",
+        "2": "Performance Crop schneidet oben, unten und außen etwas von der Ansicht jedes Auges ab.",
+        "3": "Das Spiel wird um ein passend kleineres Bild gebeten, also zeichnet die GPU weniger Pixel: hier etwa 69 %.",
+        "4": "Fügen Sie ein Performance Crop-Profil hinzu, beginnen Sie mit der Vorgabe Leicht, speichern Sie und starten Sie das Spiel neu. Erhöhen Sie, solange Ihnen die Ränder nicht auffallen."
+      }
+    },
+    "image": {
+      "title": "Ansehen: So funktioniert Schärfe & Farbe",
+      "steps": {
+        "1": "Das Bild jedes Auges läuft auf dem Weg zum Headset durch VectorXR.",
+        "2": "Schärfe holt weiche Details hervor, ohne viel Rauschen oder Lichthöfe hinzuzufügen.",
+        "3": "Helligkeit, Kontrast, Sättigung und Farbbalance ändern die Farben. Das OSD und andere Overlays bleiben unberührt.",
+        "4": "Fügen Sie ein Profil für Schärfe & Farbe hinzu, beginnen Sie mit Schärfe bei etwa 30 bis 50 und speichern Sie. Änderungen wirken im laufenden Spiel."
       }
     },
     "pivot": {

@@ -19,7 +19,7 @@ import {
   normalizeMirrorSettings,
   savedBindingConflictWarnings,
 } from '../src/lib/model.ts'
-import { configWarnings, mirrorWarnings, turboFrameGenWarnings, validateConfig } from '../src/lib/validation.ts'
+import { configWarnings, cropWarnings, mirrorWarnings, turboFrameGenWarnings, validateConfig } from '../src/lib/validation.ts'
 
 const schema = JSON.parse(readFileSync(new URL('../../config/vectorxr.schema.json', import.meta.url), 'utf8'))
 const dcs = { id: 'dcs', name: 'DCS', enabled: true, match: { exe: 'DCS.exe' } }
@@ -77,7 +77,7 @@ test('mirror numbers clamp to whole numbers in range; junk falls back', () => {
   assert.deepEqual(normalizeMirrorSettings({}), defaults)
   for (const eye of mirrorEyes) assert.equal(normalizeMirrorSettings({ eye }).eye, eye)
   for (const aspect of mirrorAspects) assert.equal(normalizeMirrorSettings({ aspect }).aspect, aspect)
-  // Missing values in a profile take the module's defaults.
+  // Missing values in a profile take the module's defaults, like Sharpening & Color.
   const moduleDefaults = { ...defaults, smoothing: 30, eye: 'right', aspect: '4:3', levelHorizon: true }
   assert.deepEqual(normalizeMirrorSettings({ smoothing: 80 }, moduleDefaults), { ...moduleDefaults, smoothing: 80 })
   // What a saved file holds is always something the layer accepts.
@@ -210,6 +210,7 @@ test('Fill a monitor with no monitor chosen warns without blocking', () => {
   assert.deepEqual(validateConfig(config), [])
   // Shown on the mirror page, not with the other pages' advice.
   assert.deepEqual(turboFrameGenWarnings(config), [])
+  assert.deepEqual(cropWarnings(config), [])
   assert.deepEqual(configWarnings(config), [fromDefaults])
 
   config.modules.mirror.defaults.monitor = display2

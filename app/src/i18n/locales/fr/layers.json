@@ -23,7 +23,15 @@
     "quadviewsOffLabel": "Quadviews désactivé :",
     "toolkitQuad": "OpenXR Toolkit se trouve au-dessus de VectorXR ({slices}). Il ne prend pas en charge les quad views ; VectorXR garde donc Quadviews désactivé pour chaque jeu dans lequel OpenXR Toolkit s'exécute. Désactivez OpenXR Toolkit, ou désactivez-le pour ces jeux, pour utiliser Quadviews.",
     "frameGenOffLabel": "Frame Generation désactivé :",
-    "toolkitFrameGen": "OpenXR Toolkit est sous VectorXR ({slices}). À cet endroit, il ne peut pas gérer les images supplémentaires de Frame Generation : VectorXR laisse donc Frame Generation désactivé dans tous les jeux où OpenXR Toolkit s’exécute. Placez OpenXR Toolkit au-dessus de VectorXR, ou désactivez-le pour ces jeux, pour utiliser Frame Generation."
+    "toolkitFrameGen": "OpenXR Toolkit est sous VectorXR ({slices}). À cet endroit, il ne peut pas gérer les images supplémentaires de Frame Generation : VectorXR laisse donc Frame Generation désactivé dans tous les jeux où OpenXR Toolkit s’exécute. Placez OpenXR Toolkit au-dessus de VectorXR, ou désactivez-le pour ces jeux, pour utiliser Frame Generation.",
+    "ofxrLabel": "Conflit de couches :",
+    "ofxrBridge": "OFXR-Bridge ({layers}) est activé en même temps que VectorXR. Exécuter deux couches OpenXR concurrentes peut provoquer des plantages (XR_ERROR_CALL_ORDER_INVALID). Désactivez-en une avant de lancer la VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS :",
+    "cheeky": "Cheeky Foveated DLSS est activé alors que Frame Generation ou Quadviews de VectorXR est utilisé. N’utilisez qu’un seul fournisseur à la fois.",
+    "quadviewsDuplicateLabel": "Conflit Quadviews :",
+    "quadviewsDuplicate": "Quad-Views-Foveated est activé alors que Quadviews de VectorXR est utilisé. N’utilisez qu’un seul fournisseur à la fois.",
+    "fovCropLabel": "Performance Crop désactivé :",
+    "fovCrop": "OpenXR-Layer-crop-fov est activé alors que Performance Crop de VectorXR est utilisé. VectorXR laisse Performance Crop désactivé lorsqu’elle est chargée."
   },
   "status": {
     "unlocked": "Les écritures de couches OpenXR à l'échelle de la machine sont déverrouillées pour cette session de l'application.",
@@ -72,7 +80,9 @@
     "manifestMissing": "Le chemin du manifeste inscrit n'existe pas.",
     "libraryMissing": "La DLL de la couche n'a pas pu être résolue ou n'existe pas.",
     "needsReview": "Cette couche présente une condition qui mérite peut-être un examen.",
-    "details": "Détails"
+    "details": "Détails",
+    "conflict": "Conflit",
+    "conflictTooltip": "Cette couche peut entrer en conflit avec VectorXR ou ses fonctions actives. Voir les avertissements ci-dessus."
   },
   "signature": {
     "signed": "Signée",

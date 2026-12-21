@@ -10,6 +10,7 @@ add_library(
     src/runtime_relay.cpp
     src/external_status.cpp
     src/runtime_compatibility.cpp
+    src/api_layer_manifests.cpp
     src/seen_apps.cpp
     src/turbo_trace.cpp
     src/turbo_metrics.cpp
@@ -17,6 +18,9 @@ add_library(
     src/settings.cpp
     src/sound_player.cpp
     src/settings_resolver.cpp
+    src/performance_crop.cpp
+    src/crop_fill.cpp
+    src/image_postfx.cpp
     src/session_graphics.cpp
     src/performance_monitor.cpp
     src/osd_strings.cpp
@@ -146,7 +150,8 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         URL_HASH SHA256=2ad177c0e468ac2eb3db9b5be6b8a18a6730d339378ac670e5fbda3503ac7d64
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     FetchContent_MakeAvailable(vulkan_headers)
-    add_library(depthxr_osd STATIC src/osd_renderer.cpp src/osd_graphics.cpp src/osd_vulkan.cpp)
+    add_library(depthxr_osd STATIC src/osd_renderer.cpp src/osd_graphics.cpp src/osd_vulkan.cpp
+        src/crop_fill_renderer.cpp)
     target_include_directories(depthxr_osd PUBLIC include)
     target_compile_features(depthxr_osd PUBLIC cxx_std_20)
     target_compile_definitions(depthxr_osd PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 XR_USE_GRAPHICS_API_D3D12 XR_USE_GRAPHICS_API_VULKAN)
@@ -154,8 +159,8 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
 
     # The images a game submits: formats, readback and screenshots
     # (submitted_image.h, screenshot.h).
-    add_library(depthxr_imaging STATIC src/submitted_image.cpp src/submitted_image_gpu.cpp
-        src/submitted_image_mirror.cpp src/submitted_image_vulkan.cpp src/mirror.cpp
+    add_library(depthxr_imaging STATIC src/submitted_image.cpp src/submitted_image_gpu.cpp src/quadviews_d3d12.cpp
+        src/submitted_image_process.cpp src/submitted_image_mirror.cpp src/submitted_image_vulkan.cpp src/mirror.cpp
         src/mirror_window.cpp src/screenshot.cpp)
     target_include_directories(depthxr_imaging PUBLIC include)
     target_compile_features(depthxr_imaging PUBLIC cxx_std_20)
@@ -163,7 +168,7 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
     # Only the Vulkan mirror's source sees OpenXR's Vulkan types (the Vulkan
     # headers alone: nothing of Vulkan is linked, the game's loader is used).
     set_source_files_properties(src/submitted_image_vulkan.cpp PROPERTIES COMPILE_DEFINITIONS XR_USE_GRAPHICS_API_VULKAN)
-    target_link_libraries(depthxr_imaging PUBLIC depthxr_core OpenXR::openxr_loader d3d11 d3d12 dxgi user32 gdi32 advapi32
+    target_link_libraries(depthxr_imaging PUBLIC depthxr_core OpenXR::openxr_loader d3d11 d3d12 d3dcompiler dxgi user32 gdi32 advapi32
         windowscodecs ole32 uuid)
     target_link_libraries(depthxr_imaging PRIVATE Vulkan::Headers)
 
@@ -184,6 +189,33 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         list(APPEND _framegen_fxc_hints "${_framegen_kit_bin}/x64")
     endforeach()
     find_program(DEPTHXR_FXC fxc HINTS ${_framegen_fxc_hints} REQUIRED)
+    # Post-processing's shaders (Sharpening & Color), compiled by fxc and
+    # included by the imaging library as headers.
+    set(_postfx_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/postfx.hlsl")
+    set(_postfx_out "${CMAKE_CURRENT_BINARY_DIR}/postfx")
+    file(MAKE_DIRECTORY "${_postfx_out}")
+    set(_postfx_headers "")
+    foreach(_postfx_shader VS PS)
+        if(_postfx_shader STREQUAL "VS")
+            set(_postfx_args -T vs_5_0 -E VSMain)
+            set(_postfx_name kPostFxVsDxbc)
+        else()
+            set(_postfx_args -T ps_5_0 -E PSMain)
+            set(_postfx_name kPostFxPsDxbc)
+        endif()
+        string(TOLOWER "${_postfx_shader}" _postfx_file)
+        set(_postfx_header "${_postfx_out}/postfx_${_postfx_file}.h")
+        add_custom_command(
+            OUTPUT "${_postfx_header}"
+            COMMAND "${DEPTHXR_FXC}" -nologo ${_postfx_args} -D "POSTFX_${_postfx_shader}=1" -O3 -WX
+                    -Vn ${_postfx_name} -Fh "${_postfx_header}" "${_postfx_hlsl}"
+            DEPENDS "${_postfx_hlsl}"
+            COMMENT "Compiling post-processing ${_postfx_shader} (DXBC)"
+            VERBATIM)
+        list(APPEND _postfx_headers "${_postfx_header}")
+    endforeach()
+    target_sources(depthxr_imaging PRIVATE ${_postfx_headers})
+    target_include_directories(depthxr_imaging PRIVATE "${_postfx_out}")
     # The stabilized mirror window's shaders, the same way.
     set(_mirror_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mirror.hlsl")
     set(_mirror_out "${CMAKE_CURRENT_BINARY_DIR}/mirror")
@@ -237,7 +269,9 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         TRUST_VOTE DEPTH_SCALE DEPTH_SCALE_VOTE DEPTH_STALE DEPTH_CROSS_SPLAT DEPTH_CROSS_RESOLVE ENGINE_CENSUS ENGINE_CAPTURE
         ENGINE_REDUCE ENGINE_SOLVE WORLD_SET ENGINE_CONVERT ENGINE_MERGE ENGINE_TILES SHIFT_SPLAT_ENGINE SHIFT_RESOLVE_ENGINE
         SHIFT_FILL_ENGINE TRUST_SURFACE FILTER_PRIOR SYNTHESIZE_UNORM8_SHARPEN SYNTHESIZE_FLOAT16_SHARPEN
-        SYNTHESIZE_UNORM8_PROP SYNTHESIZE_FLOAT16_PROP SYNTHESIZE_UNORM8_PROP_SHARPEN SYNTHESIZE_FLOAT16_PROP_SHARPEN)
+        SYNTHESIZE_UNORM8_PROP SYNTHESIZE_FLOAT16_PROP SYNTHESIZE_UNORM8_PROP_SHARPEN SYNTHESIZE_FLOAT16_PROP_SHARPEN
+        IMPLICIT_STEREO_COST IMPLICIT_STEREO IMPLICIT_STEREO_CHECK IMPLICIT_PARALLAX_COST IMPLICIT_PARALLAX_BOX IMPLICIT_FUSE
+        SYNTHESIZE_UNORM8_LAYERS SYNTHESIZE_FLOAT16_LAYERS)
     set(_framegen_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/framegen.hlsl")
     set(_framegen_out "${CMAKE_CURRENT_BINARY_DIR}/framegen_shaders")
     file(MAKE_DIRECTORY "${_framegen_out}")
@@ -267,16 +301,22 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
     # the quad views compose pixel shader, drawn by the same vertex shader;
     # then the pixel shaders with the Interpolate blend's sharpening
     # (research, FG_SYNTH_SHARPEN), with the prop hold (research,
-    # FG_SYNTH_PROP), and with both.
+    # FG_SYNTH_PROP), and with both; then with the two layers (research,
+    # FG_SYNTH_LAYERS); last the compose pixel shader that also sharpens the
+    # eye (Sharpening & Color, FG_COMPOSE_SHARPEN).
     set(_framegen_draw_shaders DRAW_VS DRAW_PS1 DRAW_PS2 DRAW_PS3 DRAW_PS4 COMPOSE_PS
         DRAW_PS1_SHARPEN DRAW_PS2_SHARPEN DRAW_PS3_SHARPEN DRAW_PS4_SHARPEN
         DRAW_PS1_PROP DRAW_PS2_PROP DRAW_PS3_PROP DRAW_PS4_PROP
-        DRAW_PS1_PROP_SHARPEN DRAW_PS2_PROP_SHARPEN DRAW_PS3_PROP_SHARPEN DRAW_PS4_PROP_SHARPEN)
+        DRAW_PS1_PROP_SHARPEN DRAW_PS2_PROP_SHARPEN DRAW_PS3_PROP_SHARPEN DRAW_PS4_PROP_SHARPEN
+        DRAW_PS1_LAYERS DRAW_PS2_LAYERS DRAW_PS3_LAYERS DRAW_PS4_LAYERS
+        COMPOSE_PS_SHARPEN)
     foreach(_framegen_draw IN LISTS _framegen_draw_shaders)
         if(_framegen_draw STREQUAL "DRAW_VS")
             set(_framegen_draw_args -T vs_5_0 -E VSMain -D FG_DRAW_OUTPUTS=1 -D FG_PASS_SYNTHESIZE_DRAW=1)
         elseif(_framegen_draw STREQUAL "COMPOSE_PS")
             set(_framegen_draw_args -T ps_5_0 -E PSMain -D FG_PASS_COMPOSE_DRAW=1)
+        elseif(_framegen_draw STREQUAL "COMPOSE_PS_SHARPEN")
+            set(_framegen_draw_args -T ps_5_0 -E PSMain -D FG_PASS_COMPOSE_DRAW=1 -D FG_COMPOSE_SHARPEN=1)
         else()
             string(SUBSTRING "${_framegen_draw}" 7 1 _framegen_draw_outputs)
             set(_framegen_draw_args -T ps_5_0 -E PSMain -D "FG_DRAW_OUTPUTS=${_framegen_draw_outputs}"
@@ -286,6 +326,9 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
             endif()
             if(_framegen_draw MATCHES "_PROP")
                 list(APPEND _framegen_draw_args -D FG_SYNTH_PROP=1)
+            endif()
+            if(_framegen_draw MATCHES "_LAYERS$")
+                list(APPEND _framegen_draw_args -D FG_SYNTH_LAYERS=1)
             endif()
         endif()
         add_custom_command(
@@ -306,6 +349,26 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         DEPENDS "${_framegen_hlsl}"
         COMMENT "Compiling Frame Generation FLOW_MERGE (DXBC)"
         VERBATIM)
+    # Quad views' 8x8 compute compose + sharpen with 10x10 LDS tile (P2):
+    # compiled to DXBC for Direct3D 12 and also validated against DXC SPIR-V.
+    add_custom_command(
+        OUTPUT "${_framegen_out}/framegen_compose_sharpen_cs.h"
+        COMMAND "${DEPTHXR_FXC}" -nologo -T cs_5_0 -E CSMain -D FG_PASS_COMPOSE_SHARPEN_CS=1 -O3 -WX
+                -Vn kFrameGenComposeSharpenCsDxbc -Fh "${_framegen_out}/framegen_compose_sharpen_cs.h" "${_framegen_hlsl}"
+        DEPENDS "${_framegen_hlsl}"
+        COMMENT "Compiling Frame Generation COMPOSE_SHARPEN_CS (DXBC)"
+        VERBATIM)
+    set(_framegen_compose_cs_extra "")
+    if(DEPTHXR_DXC)
+        add_custom_command(
+            OUTPUT "${_framegen_out}/COMPOSE_SHARPEN_CS.spv"
+            COMMAND "${DEPTHXR_DXC}" -nologo -spirv -T cs_6_0 -E CSMain -D FG_PASS_COMPOSE_SHARPEN_CS=1 -O3 -WX
+                    -fspv-target-env=vulkan1.0 -Fo "${_framegen_out}/COMPOSE_SHARPEN_CS.spv" "${_framegen_hlsl}"
+            DEPENDS "${_framegen_hlsl}"
+            COMMENT "Compiling Frame Generation COMPOSE_SHARPEN_CS (SPIR-V)"
+            VERBATIM)
+        list(APPEND _framegen_compose_cs_extra "${_framegen_out}/COMPOSE_SHARPEN_CS.spv")
+    endif()
     # The Direct3D 11 bridge's depth: a Direct3D 11 compute shader copying the
     # game's depth into a shared twin, and the Direct3D 12 draw writing the
     # twin into the runtime's depth image, included by the bridge as headers.
@@ -372,6 +435,8 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         src/engine_motion.cpp
         "${_framegen_out}/framegen_shaders.cpp"
         "${_framegen_out}/framegen_flow_merge.h"
+        "${_framegen_out}/framegen_compose_sharpen_cs.h"
+        ${_framegen_compose_cs_extra}
         ${_bridge_depth_headers})
     target_include_directories(depthxr_framegen PUBLIC include)
     target_include_directories(depthxr_framegen PRIVATE "${_framegen_out}")
@@ -479,6 +544,9 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
                 ${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/depth-lock-on.wav
                 ${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/depth-lock-off.wav
                 $<TARGET_FILE_DIR:XR_APILAYER_DIENERTECH_VECTORXR>/sounds/
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                ${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/warnings
+                $<TARGET_FILE_DIR:XR_APILAYER_DIENERTECH_VECTORXR>/sounds/warnings
     )
 
     # On a machine that has the GPU and the validation layer, the Vulkan
@@ -750,6 +818,16 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         add_test(NAME depthxr_imaging_d3d11_tests COMMAND depthxr_imaging_tests d3d11)
         add_test(NAME depthxr_imaging_d3d12_tests COMMAND depthxr_imaging_tests d3d12)
         set_tests_properties(depthxr_imaging_tests depthxr_imaging_d3d11_tests depthxr_imaging_d3d12_tests PROPERTIES TIMEOUT 120)
+        # Sharpening & Color: the CPU half with no argument, the pass on the
+        # software adapter (WARP) with d3d11 or d3d12.
+        add_executable(depthxr_postfx_tests tests/postfx_tests.cpp)
+        # d3dcompiler: the stand-in game's own shaders for the Direct3D 11 state checks.
+        target_link_libraries(depthxr_postfx_tests PRIVATE depthxr_imaging dxgi d3dcompiler)
+        target_compile_definitions(depthxr_postfx_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 XR_USE_GRAPHICS_API_D3D12)
+        add_test(NAME depthxr_postfx_tests COMMAND depthxr_postfx_tests)
+        add_test(NAME depthxr_postfx_d3d11_tests COMMAND depthxr_postfx_tests d3d11)
+        add_test(NAME depthxr_postfx_d3d12_tests COMMAND depthxr_postfx_tests d3d12)
+        set_tests_properties(depthxr_postfx_tests depthxr_postfx_d3d11_tests depthxr_postfx_d3d12_tests PROPERTIES TIMEOUT 120)
         # The stabilized mirror window: the CPU half (and the window itself,
         # never put on the desktop) with no argument, the draw and frames
         # presented to such a window on the software adapter (WARP) with d3d11
@@ -761,6 +839,14 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         add_test(NAME depthxr_mirror_d3d11_tests COMMAND depthxr_mirror_tests d3d11)
         add_test(NAME depthxr_mirror_d3d12_tests COMMAND depthxr_mirror_tests d3d12)
         set_tests_properties(depthxr_mirror_tests depthxr_mirror_d3d11_tests depthxr_mirror_d3d12_tests PROPERTIES TIMEOUT 120)
+        # Performance Crop's fill: the picture and the renderer against stand-ins with no
+        # argument (no device), the Direct3D 11 upload on the software adapter (WARP) with d3d11.
+        add_executable(depthxr_crop_fill_tests tests/crop_fill_tests.cpp)
+        target_link_libraries(depthxr_crop_fill_tests PRIVATE depthxr_osd depthxr_imaging dxgi)
+        target_compile_definitions(depthxr_crop_fill_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11)
+        add_test(NAME depthxr_crop_fill_tests COMMAND depthxr_crop_fill_tests)
+        add_test(NAME depthxr_crop_fill_d3d11_tests COMMAND depthxr_crop_fill_tests d3d11)
+        set_tests_properties(depthxr_crop_fill_tests depthxr_crop_fill_d3d11_tests PROPERTIES TIMEOUT 60)
         add_executable(depthxr_osd_tests tests/osd_tests.cpp)
         target_link_libraries(depthxr_osd_tests PRIVATE depthxr_osd)
         target_compile_definitions(depthxr_osd_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11)
@@ -805,6 +891,37 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         add_test(NAME depthxr_turbo_frame_tests COMMAND depthxr_turbo_frame_tests)
         set_tests_properties(depthxr_turbo_frame_tests PROPERTIES TIMEOUT 90)
 
+        # Audit F1: disposable host verifying a detached Turbo I/O worker retains
+        # the layer DLL across FreeLibrary and exits cleanly via FreeLibraryAndExitThread.
+        add_library(depthxr_turbo_io_unload_helper SHARED
+            tests/turbo_io_unload_helper.cpp
+            src/openxr_layer.cpp
+        )
+        target_include_directories(depthxr_turbo_io_unload_helper PRIVATE include)
+        target_link_libraries(depthxr_turbo_io_unload_helper PRIVATE depthxr_core depthxr_osd depthxr_framegen depthxr_imaging
+            OpenXR::openxr_loader d3d11 d3dcompiler dxgi shlwapi)
+        target_compile_definitions(depthxr_turbo_io_unload_helper PRIVATE DEPTHXR_TESTING
+            WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 VECTORXR_VERSION="${_vectorxr_version}")
+        add_executable(depthxr_turbo_io_unload_tests tests/turbo_io_unload_tests.cpp)
+        add_dependencies(depthxr_turbo_io_unload_tests depthxr_turbo_io_unload_helper)
+        target_compile_definitions(depthxr_turbo_io_unload_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        add_test(NAME depthxr_turbo_io_unload_tests COMMAND depthxr_turbo_io_unload_tests)
+        set_tests_properties(depthxr_turbo_io_unload_tests PROPERTIES TIMEOUT 30)
+
+        # A Turbo flight recorder trace replayed through the real frame calls,
+        # against a runtime scripted from the trace (stand-ins only: it creates
+        # no graphics device). Given --replay <file>, it replays a recorded log
+        # instead of its own synthetic traces.
+        add_executable(depthxr_turbo_replay_tests tests/turbo_replay_tests.cpp tests/turbo_replay.h
+            src/openxr_layer.cpp)
+        target_include_directories(depthxr_turbo_replay_tests PRIVATE include)
+        target_link_libraries(depthxr_turbo_replay_tests PRIVATE depthxr_core depthxr_osd depthxr_framegen depthxr_imaging
+            OpenXR::openxr_loader d3d11 d3dcompiler dxgi shlwapi)
+        target_compile_definitions(depthxr_turbo_replay_tests PRIVATE DEPTHXR_TESTING
+            WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 VECTORXR_VERSION="${_vectorxr_version}")
+        add_test(NAME depthxr_turbo_replay_tests COMMAND depthxr_turbo_replay_tests)
+        set_tests_properties(depthxr_turbo_replay_tests PROPERTIES TIMEOUT 60)
+
         add_executable(depthxr_pivot_pose_tests tests/pivot_pose_tests.cpp src/openxr_layer.cpp)
         target_include_directories(depthxr_pivot_pose_tests PRIVATE include)
         target_link_libraries(depthxr_pivot_pose_tests PRIVATE depthxr_core depthxr_osd depthxr_framegen depthxr_imaging
@@ -822,6 +939,24 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
             WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 VECTORXR_VERSION="${_vectorxr_version}")
         add_test(NAME depthxr_pivot_snap_tests COMMAND depthxr_pivot_snap_tests)
         set_tests_properties(depthxr_pivot_snap_tests PROPERTIES TIMEOUT 30)
+
+        add_executable(depthxr_performance_crop_tests tests/performance_crop_layer_tests.cpp src/openxr_layer.cpp)
+        target_include_directories(depthxr_performance_crop_tests PRIVATE include)
+        target_link_libraries(depthxr_performance_crop_tests PRIVATE depthxr_core depthxr_osd depthxr_framegen depthxr_imaging
+            OpenXR::openxr_loader d3d11 d3dcompiler dxgi shlwapi)
+        target_compile_definitions(depthxr_performance_crop_tests PRIVATE DEPTHXR_TESTING
+            WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 VECTORXR_VERSION="${_vectorxr_version}")
+        add_test(NAME depthxr_performance_crop_tests COMMAND depthxr_performance_crop_tests)
+        set_tests_properties(depthxr_performance_crop_tests PROPERTIES TIMEOUT 30)
+
+        add_executable(depthxr_postfx_layer_tests tests/postfx_layer_tests.cpp src/openxr_layer.cpp)
+        target_include_directories(depthxr_postfx_layer_tests PRIVATE include)
+        target_link_libraries(depthxr_postfx_layer_tests PRIVATE depthxr_core depthxr_osd depthxr_framegen depthxr_imaging
+            OpenXR::openxr_loader d3d11 d3dcompiler dxgi shlwapi)
+        target_compile_definitions(depthxr_postfx_layer_tests PRIVATE DEPTHXR_TESTING
+            WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 VECTORXR_VERSION="${_vectorxr_version}")
+        add_test(NAME depthxr_postfx_layer_tests COMMAND depthxr_postfx_layer_tests)
+        set_tests_properties(depthxr_postfx_layer_tests PROPERTIES TIMEOUT 30)
 
         add_executable(depthxr_mirror_layer_tests tests/mirror_layer_tests.cpp src/openxr_layer.cpp)
         target_include_directories(depthxr_mirror_layer_tests PRIVATE include)
@@ -1071,9 +1206,15 @@ if(DEPTHXR_BUILD_TESTS)
         ${_presenter_tests}
         depthxr_framegen_auto_tests
         depthxr_turbo_frame_tests
+        depthxr_turbo_io_unload_tests
+        depthxr_turbo_replay_tests
         depthxr_pivot_pose_tests
         depthxr_pivot_snap_tests
+        depthxr_performance_crop_tests
+        depthxr_crop_fill_tests
         depthxr_imaging_tests
+        depthxr_postfx_tests
+        depthxr_postfx_layer_tests
         depthxr_mirror_tests
         depthxr_mirror_layer_tests
         depthxr_pivot_gaze_tests

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import GuideLink from '../GuideLink.vue'
 
 import {
   loadRuntimeStatus,
@@ -8,6 +7,7 @@ import {
   type RuntimeStatusSession,
 } from "../../lib/commands";
 import { errorText } from "../../lib/errors";
+import GuideLink from '../GuideLink.vue'
 import { t } from "../../i18n/index.ts";
 
 import DefaultProfileExclusions from "../DefaultProfileExclusions.vue";
@@ -25,6 +25,7 @@ import {
   type RegisteredApplication,
   type VectorXRConfig,
 } from "../../lib/model";
+import { cropWarnings } from "../../lib/validation";
 
 const varjoCompatibilityInfoOpen = ref(false);
 const overlayGuideOpen = ref(false);
@@ -46,6 +47,9 @@ defineEmits<{
   syncQuadViewsProfileName: [index: number];
 }>();
 
+// Performance Crop with Quadviews: it trims the peripheral views where
+// VectorXR makes the quad views (Direct3D 11 games), and stays off elsewhere.
+const cropOverlapWarnings = computed(() => cropWarnings(props.config));
 const diagnosticBindingWarnings = computed(() => savedBindingConflictWarnings(props.config, [
   props.config.modules.quadviews.diagnosticVisualizationBinding,
 ]));
@@ -260,6 +264,16 @@ function budgetChipClass(settings: QuadViewsSettings) {
           </span>
           {{ t('quadviews.tab.varjoCompatibility') }}
         </button>
+      </div>
+
+      <div
+        v-for="warning in cropOverlapWarnings"
+        :key="warning"
+        class="mb-4 rounded-[0.9rem] border px-4 py-3 text-sm leading-6 chip-warning"
+        style="border-color: var(--app-border)"
+        role="note"
+      >
+        {{ warning }}
       </div>
 
       <SetupGuide class="mb-3" :title="t('quadviews.tab.setupGuide.title')" :summary="t('quadviews.tab.setupGuide.summary')">

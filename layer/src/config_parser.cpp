@@ -8,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -2471,6 +2472,313 @@ bool ParseQuadViewsModule(const JsonValue::Object& object, QuadViewsModuleConfig
     return true;
 }
 
+bool ParseCropFillSettings(const JsonValue::Object& object, const std::string& field, CropFillSettings& out,
+                           std::string& error) {
+    static const std::unordered_set<std::string> allowed = {"enabled",    "style",    "tint",      "opacity",
+                                                            "brightness", "softness", "rounding",  "imagePath",
+                                                            "imageFit"};
+    NoteUnknownKeys(object, allowed);
+
+    std::optional<bool> enabled;
+    std::optional<std::string> style, tint, image_path, image_fit;
+    if (!ReadOptionalBool(object, "enabled", enabled, error) || !ReadOptionalString(object, "style", style, error) ||
+        !ReadOptionalString(object, "tint", tint, error) ||
+        !ReadOptionalString(object, "imagePath", image_path, error) ||
+        !ReadOptionalString(object, "imageFit", image_fit, error)) {
+        return false;
+    }
+    if (enabled) {
+        out.enabled = *enabled;
+    }
+    if (style) {
+        if (*style == "helmet") {
+            out.style = CropFillStyle::kHelmet;
+        } else if (*style == "visor") {
+            out.style = CropFillStyle::kVisor;
+        } else if (*style == "halo") {
+            out.style = CropFillStyle::kHalo;
+        } else if (*style == "color") {
+            out.style = CropFillStyle::kColor;
+        } else if (*style == "image") {
+            out.style = CropFillStyle::kImage;
+        } else {
+            error = field + ".style must be helmet, visor, halo, color or image";
+            return false;
+        }
+    }
+    if (tint) {
+        std::uint32_t value = 0;
+        bool valid = tint->size() == 7 && (*tint)[0] == '#';
+        for (std::size_t i = 1; valid && i < 7; ++i) {
+            const char c = (*tint)[i];
+            const int digit = c >= '0' && c <= '9'   ? c - '0'
+                              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                              : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                                     : -1;
+            valid = digit >= 0;
+            value = value * 16 + static_cast<std::uint32_t>(std::max(digit, 0));
+        }
+        if (!valid) {
+            error = field + ".tint must be a colour like #RRGGBB";
+            return false;
+        }
+        out.tint = value;
+    }
+    for (const auto& [key, target, maximum] : {std::tuple<const char*, double*, double>{"opacity", &out.opacity, 100.0},
+                                               std::tuple<const char*, double*, double>{"brightness", &out.brightness, 200.0},
+                                               std::tuple<const char*, double*, double>{"softness", &out.softness, 100.0},
+                                               std::tuple<const char*, double*, double>{"rounding", &out.rounding, 100.0}}) {
+        std::optional<double> value;
+        if (!ReadOptionalNumber(object, key, value, error)) {
+            return false;
+        }
+        if (!value) {
+            continue;
+        }
+        if (!std::isfinite(*value) || *value < 0.0 || *value > maximum) {
+            error = field + "." + key + " must be a number from 0 to " + std::to_string(static_cast<int>(maximum));
+            return false;
+        }
+        *target = *value;
+    }
+    if (image_path) {
+        out.image_path = *image_path;
+    }
+    if (image_fit) {
+        if (*image_fit == "stretch") {
+            out.image_fit = CropFillFit::kStretch;
+        } else if (*image_fit == "cover") {
+            out.image_fit = CropFillFit::kCover;
+        } else if (*image_fit == "contain") {
+            out.image_fit = CropFillFit::kContain;
+        } else {
+            error = field + ".imageFit must be stretch, cover or contain";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseCropSettings(const JsonValue::Object& object, const char* field, CropSettings& out, std::string& error) {
+    static const std::unordered_set<std::string> allowed = {"top", "bottom", "outer", "inner", "linked", "fill"};
+    NoteUnknownKeys(object, allowed);
+
+    for (const auto& [key, target] : {std::pair<const char*, double*>{"top", &out.top},
+                                      std::pair<const char*, double*>{"bottom", &out.bottom},
+                                      std::pair<const char*, double*>{"outer", &out.outer},
+                                      std::pair<const char*, double*>{"inner", &out.inner}}) {
+        std::optional<double> value;
+        if (!ReadOptionalNumber(object, key, value, error)) {
+            return false;
+        }
+        if (!value) {
+            continue;
+        }
+        if (!std::isfinite(*value) || *value < 0.0 || *value > 40.0) {
+            error = std::string(field) + "." + key + " must be a number from 0 to 40";
+            return false;
+        }
+        *target = *value;
+    }
+    std::optional<bool> linked;
+    if (!ReadOptionalBool(object, "linked", linked, error)) {
+        return false;
+    }
+    if (linked) {
+        out.linked = *linked;
+    }
+    // Optional: absent in files written before the fill existed (off).
+    const auto fill_it = object.find("fill");
+    if (fill_it != object.end()) {
+        const std::string fill_field = std::string(field) + ".fill";
+        const JsonValue::Object* fill_object = RequireObject(fill_it->second, fill_field.c_str(), error);
+        if (!fill_object || !ParseCropFillSettings(*fill_object, fill_field, out.fill, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseCropProfile(const JsonValue& value, CropProfile& out, std::string& error) {
+    const JsonValue::Object* object = RequireObject(value, "cropProfile", error);
+    if (!object) {
+        return false;
+    }
+
+    static const std::unordered_set<std::string> allowed = {"name", "enabled", "mode", "applicationIds", "settings"};
+    NoteUnknownKeys(*object, allowed);
+
+    const auto application_ids_it = object->find("applicationIds");
+    if (application_ids_it == object->end()) {
+        error = "Missing required field: cropProfile.applicationIds";
+        return false;
+    }
+    if (!ParseStringArray(application_ids_it->second, "cropProfile.applicationIds", out.application_ids, error)) {
+        return false;
+    }
+
+    std::optional<std::string> name;
+    std::optional<bool> enabled;
+    std::optional<ProfileMode> mode;
+    if (!ReadOptionalString(*object, "name", name, error) || !ReadOptionalBool(*object, "enabled", enabled, error) ||
+        !ReadOptionalProfileMode(*object, "mode", mode, error)) {
+        return false;
+    }
+    out.name = name.value_or("New Profile");
+    out.enabled = enabled.value_or(true);
+    out.mode = mode.value_or(ProfileMode::Custom);
+
+    const auto settings_it = object->find("settings");
+    if (settings_it != object->end()) {
+        const JsonValue::Object* settings_object = RequireObject(settings_it->second, "cropProfile.settings", error);
+        if (!settings_object || !ParseCropSettings(*settings_object, "cropProfile.settings", out.settings, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseCropModule(const JsonValue::Object& object, CropModuleConfig& out, std::string& error) {
+    static const std::unordered_set<std::string> allowed = {"enabled", "defaults", "profiles"};
+    NoteUnknownKeys(object, allowed);
+
+    std::optional<bool> enabled;
+    if (!ReadOptionalBool(object, "enabled", enabled, error)) {
+        return false;
+    }
+    if (enabled) {
+        out.enabled = *enabled;
+    }
+
+    const auto defaults_it = object.find("defaults");
+    if (defaults_it != object.end()) {
+        const JsonValue::Object* defaults_object = RequireObject(defaults_it->second, "crop.defaults", error);
+        if (!defaults_object || !ParseCropSettings(*defaults_object, "crop.defaults", out.defaults, error)) {
+            return false;
+        }
+    }
+
+    const auto profiles_it = object.find("profiles");
+    if (profiles_it != object.end()) {
+        const JsonValue::Array* profiles = RequireArray(profiles_it->second, "crop.profiles", error);
+        if (!profiles) {
+            return false;
+        }
+        for (const JsonValue& profile_value : *profiles) {
+            CropProfile profile;
+            if (!ParseCropProfile(profile_value, profile, error)) {
+                return false;
+            }
+            out.profiles.push_back(std::move(profile));
+        }
+    }
+    return true;
+}
+
+bool ParseImageSettings(const JsonValue::Object& object, const char* field, ImageSettings& out, std::string& error) {
+    static const std::unordered_set<std::string> allowed = {"sharpness", "brightness", "contrast", "saturation",
+                                                            "gainRed",   "gainGreen",  "gainBlue"};
+    NoteUnknownKeys(object, allowed);
+
+    for (const auto& [key, target] : {std::pair<const char*, double*>{"sharpness", &out.sharpness},
+                                      std::pair<const char*, double*>{"brightness", &out.brightness},
+                                      std::pair<const char*, double*>{"contrast", &out.contrast},
+                                      std::pair<const char*, double*>{"saturation", &out.saturation},
+                                      std::pair<const char*, double*>{"gainRed", &out.gain_red},
+                                      std::pair<const char*, double*>{"gainGreen", &out.gain_green},
+                                      std::pair<const char*, double*>{"gainBlue", &out.gain_blue}}) {
+        std::optional<double> value;
+        if (!ReadOptionalNumber(object, key, value, error)) {
+            return false;
+        }
+        if (!value) {
+            continue;
+        }
+        if (!std::isfinite(*value) || *value < 0.0 || *value > 100.0) {
+            error = std::string(field) + "." + key + " must be a number from 0 to 100";
+            return false;
+        }
+        *target = *value;
+    }
+    return true;
+}
+
+bool ParseImageProfile(const JsonValue& value, ImageProfile& out, std::string& error) {
+    const JsonValue::Object* object = RequireObject(value, "imageProfile", error);
+    if (!object) {
+        return false;
+    }
+
+    static const std::unordered_set<std::string> allowed = {"name", "enabled", "mode", "applicationIds", "settings"};
+    NoteUnknownKeys(*object, allowed);
+
+    const auto application_ids_it = object->find("applicationIds");
+    if (application_ids_it == object->end()) {
+        error = "Missing required field: imageProfile.applicationIds";
+        return false;
+    }
+    if (!ParseStringArray(application_ids_it->second, "imageProfile.applicationIds", out.application_ids, error)) {
+        return false;
+    }
+
+    std::optional<std::string> name;
+    std::optional<bool> enabled;
+    std::optional<ProfileMode> mode;
+    if (!ReadOptionalString(*object, "name", name, error) || !ReadOptionalBool(*object, "enabled", enabled, error) ||
+        !ReadOptionalProfileMode(*object, "mode", mode, error)) {
+        return false;
+    }
+    out.name = name.value_or("New Profile");
+    out.enabled = enabled.value_or(true);
+    out.mode = mode.value_or(ProfileMode::Custom);
+
+    const auto settings_it = object->find("settings");
+    if (settings_it != object->end()) {
+        const JsonValue::Object* settings_object = RequireObject(settings_it->second, "imageProfile.settings", error);
+        if (!settings_object || !ParseImageSettings(*settings_object, "imageProfile.settings", out.settings, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseImageModule(const JsonValue::Object& object, ImageModuleConfig& out, std::string& error) {
+    static const std::unordered_set<std::string> allowed = {"enabled", "defaults", "profiles"};
+    NoteUnknownKeys(object, allowed);
+
+    std::optional<bool> enabled;
+    if (!ReadOptionalBool(object, "enabled", enabled, error)) {
+        return false;
+    }
+    if (enabled) {
+        out.enabled = *enabled;
+    }
+
+    const auto defaults_it = object.find("defaults");
+    if (defaults_it != object.end()) {
+        const JsonValue::Object* defaults_object = RequireObject(defaults_it->second, "image.defaults", error);
+        if (!defaults_object || !ParseImageSettings(*defaults_object, "image.defaults", out.defaults, error)) {
+            return false;
+        }
+    }
+
+    const auto profiles_it = object.find("profiles");
+    if (profiles_it != object.end()) {
+        const JsonValue::Array* profiles = RequireArray(profiles_it->second, "image.profiles", error);
+        if (!profiles) {
+            return false;
+        }
+        for (const JsonValue& profile_value : *profiles) {
+            ImageProfile profile;
+            if (!ParseImageProfile(profile_value, profile, error)) {
+                return false;
+            }
+            out.profiles.push_back(std::move(profile));
+        }
+    }
+    return true;
+}
+
 bool ReadOptionalBoundedInt(const JsonValue::Object& object, const char* key, const char* field, int low, int high,
                             int& out, std::string& error) {
     std::optional<double> value;
@@ -2890,7 +3198,7 @@ bool ParseVectorDocument(const JsonValue::Object& root_object, ConfigDocument& o
         return false;
     }
 
-    static const std::unordered_set<std::string> allowed_modules = {"depthxr", "pivotxr", "quadviews", "turbo", "framegen", "mirror"};
+    static const std::unordered_set<std::string> allowed_modules = {"depthxr", "pivotxr", "quadviews", "turbo", "framegen", "crop", "image", "mirror"};
     NoteUnknownKeys(*modules_object, allowed_modules);
 
     const auto depth_it = modules_object->find("depthxr");
@@ -2935,6 +3243,24 @@ bool ParseVectorDocument(const JsonValue::Object& root_object, ConfigDocument& o
     if (framegen_it != modules_object->end()) {
         const JsonValue::Object* framegen_object = RequireObject(framegen_it->second, "modules.framegen", error);
         if (!framegen_object || !ParseFrameGenModule(*framegen_object, out.framegen, error)) {
+            return false;
+        }
+    }
+
+    // Optional: absent in configs written before Performance Crop existed.
+    const auto crop_it = modules_object->find("crop");
+    if (crop_it != modules_object->end()) {
+        const JsonValue::Object* crop_object = RequireObject(crop_it->second, "modules.crop", error);
+        if (!crop_object || !ParseCropModule(*crop_object, out.crop, error)) {
+            return false;
+        }
+    }
+
+    // Optional: absent in configs written before Sharpening & Color existed.
+    const auto image_it = modules_object->find("image");
+    if (image_it != modules_object->end()) {
+        const JsonValue::Object* image_object = RequireObject(image_it->second, "modules.image", error);
+        if (!image_object || !ParseImageModule(*image_object, out.image, error)) {
             return false;
         }
     }

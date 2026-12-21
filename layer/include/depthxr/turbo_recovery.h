@@ -48,6 +48,8 @@ public:
     // fault history but never blocks Turbo or changes the session's marker.
     void NoteRecovered(const std::string& reason);
     void Complete();
+    bool Configured() const { return !root_.empty(); }
+    std::uint64_t Generation() const { return generation_; }
     bool Blocked() const { return blocked_; }
     bool ConsumeClearRequest();
     const std::string& Reason() const { return reason_; }
@@ -60,6 +62,7 @@ private:
     std::filesystem::path own_path_;
     TurboRecoveryRecord record_;
     std::vector<std::filesystem::path> interrupted_;
+    std::uint64_t generation_{0};
     bool checked_{false};
     bool armed_{false};
     bool blocked_{false};

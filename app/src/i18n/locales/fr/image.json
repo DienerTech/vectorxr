@@ -1,0 +1,113 @@
+{
+  "title": "Netteté et couleur",
+  "intro": "Accentue l’image du jeu et ajuste sa luminosité, son contraste, sa saturation et sa balance des couleurs avant qu’elle n’atteigne le casque. Réglez-le pour tous les jeux ou par jeu.",
+  "liveNote": "Les modifications s’appliquent dans un jeu en cours dès l’enregistrement ; aucun redémarrage n’est nécessaire.",
+  "notes": {
+    "title": "Bon à savoir",
+    "summary": "Jeux pris en charge, coût et Frame Generation",
+    "support": {
+      "label": "Jeux pris en charge.",
+      "body": "{label} Fonctionne dans les jeux D3D11 et D3D12. Les jeux Vulkan ne sont pas encore pris en charge."
+    },
+    "cost": {
+      "label": "Coût réduit.",
+      "body": "{label} Utilise un peu de temps GPU et de mémoire vidéo par œil tant qu’un réglage n’est pas neutre. Quand tous les réglages sont neutres, rien ne s’exécute."
+    },
+    "framegen": {
+      "label": "Avec Frame Generation.",
+      "body": "{label} L’image est accentuée et ses couleurs sont réglées avant que Frame Generation ne la reçoive : les images réelles et générées concordent, et l’image reste la même quand Frame Generation se met en pause ou en attente. Là où Frame Generation compose lui-même les vues de Quadviews, il applique la même accentuation et les mêmes couleurs aux images qu’il compose."
+    },
+    "osd": {
+      "label": "Affichage à l’écran.",
+      "body": "{label} L’affichage à l’écran n’est pas modifié."
+    },
+    "screenshots": {
+      "label": "Captures d’écran.",
+      "body": "{label} Les captures d’écran enregistrent l’image traitée."
+    }
+  },
+  "status": {
+    "heading": "Jeux en cours",
+    "unavailable": "L’état du runtime est temporairement indisponible.",
+    "noSession": "Aucune application VR en cours"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Actif",
+    "pending": "En attente de la première image",
+    "framegen": "Appliqué par Frame Generation",
+    "framegenNoSharpening": "Couleur appliquée par Frame Generation · pas d’accentuation",
+    "unsupported": "Non pris en charge avec l’API graphique de ce jeu",
+    "failed": "Échec · l’image d’origine du jeu est affichée",
+    "off": "Désactivé",
+    "needsLayer": "Nécessite la couche VectorXR mise à jour",
+    "unknown": "État indisponible"
+  },
+  "defaultProfile": {
+    "heading": "Profil par défaut",
+    "appliesTo": "S’applique aux jeux sans profil personnalisé activé",
+    "toggleOn": "Profil par défaut activé",
+    "toggleOff": "Profil par défaut désactivé",
+    "offNote": "Désactivé pour les jeux sans profil personnalisé. Les profils personnalisés ci-dessous l’activent toujours pour leurs jeux."
+  },
+  "customProfiles": {
+    "heading": "Profils personnalisés",
+    "description": "Réglez la netteté et la couleur par jeu. Le premier profil activé correspondant l’emporte.",
+    "add": "Ajouter un profil",
+    "empty": "Aucun profil personnalisé pour l’instant. Ajoutez un profil pour régler la netteté et la couleur d’un jeu.",
+    "duplicateApplication": "{application} est déjà ciblée par le profil {profile}. Le premier profil actif l’emporte."
+  },
+  "summary": {
+    "none": "Aucun effet",
+    "sharpening": "Netteté {value}",
+    "color": "Couleur ajustée",
+    "both": "Netteté {value} · couleur ajustée"
+  },
+  "fields": {
+    "neutralNote": "Tout est neutre : l’image n’est pas modifiée et rien ne s’exécute.",
+    "scaleNote": "Chaque réglage va de 0 à 100.",
+    "resetAll": "Tout réinitialiser",
+    "resetAllTitle": "Remet tous les réglages au neutre",
+    "resetSetting": "Réinitialiser {setting}",
+    "valueLabel": "{setting}, de 0 à 100",
+    "sharpening": {
+      "heading": "Accentuation"
+    },
+    "sharpness": {
+      "label": "Netteté",
+      "help": "Accentuation adaptative au contraste. 0 la désactive, 100 est la plus forte.",
+      "off": "Désactivée"
+    },
+    "frameGenNote": "Fonctionne aussi avec Frame Generation, y compris là où il compose lui-même les vues de Quadviews.",
+    "sharpeningUnavailable": "L’accentuation n’est pas appliquée dans {application} en ce moment : {reason}",
+    "sharpeningUnavailableNoReason": "L’accentuation n’est pas appliquée dans {application} en ce moment.",
+    "color": {
+      "heading": "Couleur"
+    },
+    "brightness": {
+      "label": "Luminosité",
+      "help": "50 ne change rien. Une valeur plus basse assombrit l’image, une valeur plus haute l’éclaircit."
+    },
+    "contrast": {
+      "label": "Contraste",
+      "help": "50 ne change rien. 0 divise le contraste par deux, 100 le double."
+    },
+    "saturation": {
+      "label": "Saturation",
+      "help": "50 ne change rien. 0 donne des niveaux de gris, 100 double la couleur."
+    },
+    "balance": {
+      "heading": "Balance des couleurs",
+      "help": "L’intensité de chaque canal de couleur. 50 ne change rien ; 0 correspond à la moitié, 100 à une fois et demie."
+    },
+    "gainRed": {
+      "label": "Rouge"
+    },
+    "gainGreen": {
+      "label": "Vert"
+    },
+    "gainBlue": {
+      "label": "Bleu"
+    }
+  }
+}

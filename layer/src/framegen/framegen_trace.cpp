@@ -80,8 +80,14 @@ void FrameGenTrace::Start(Logger& logger) {
         "or dropped as Dynamic slowed): id=multiplier a=ceiling (0 none) b=lead before; sub: a=displayTime b=layerCount c=view0 swapchain d=view0 image width, sub.v0/sub.v1: pose; "
         "end.q (the game's first quad layer): id=layer index a=space kind b=width um c=height um d=swapchain "
         "e=eyeVisibility, end.q0: its pose (id=space kind); loc (the runtime's answer to the game's stereo "
-        "xrLocateViews): a=displayTime b=space kind c=viewCount d=viewStateFlags, loc.v0/loc.v1: pose; space kinds: "
-        "0 other, 1 VIEW, 2 LOCAL, 3 STAGE).");
+        "xrLocateViews): a=displayTime b=space kind c=viewCount d=viewStateFlags e=the time located (the pose time), "
+        "loc.v0/loc.v1: pose; space kinds: 0 other, 1 VIEW, 2 LOCAL, 3 STAGE; damp (over-prediction dampening, at "
+        "each wait while it shifts a frame): id=frame a=time told b=pose time c=the runtime's own time "
+        "d=strength*1e6; locspace (a head locate moved to its pose time): a=time asked b=time located c,d=space "
+        "kinds; pose (the pose probe, each real frame at its refresh): id=frame a=refresh time b=time told "
+        "c=pose time d=error udeg e=error um f=overshoot udeg (along the head's turn; + past it), pose.x: "
+        "a=overshoot um b=jitter udeg c=jitter um d=valid bits (1 a-deg, 2 a-um, 4 jitter) e=strength*1e6, "
+        "pose.r/pose.l: the pose rendered and the pose located).");
 }
 
 void FrameGenTrace::Stop() {

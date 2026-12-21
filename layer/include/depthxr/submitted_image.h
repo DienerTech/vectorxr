@@ -3,7 +3,8 @@
 // Access to the images a game submits with xrEndFrame: which image, array
 // slice and rectangle each projection view names, what its format holds, and
 // a per-graphics-API object that reads such a rectangle back to the CPU
-// without waiting for the GPU (screenshots) or draws it into a desktop
+// without waiting for the GPU (screenshots), draws it processed into a
+// layer-owned swapchain (post-processing: Process) or draws it into a desktop
 // window (the stabilized mirror: DrawMirror).
 //
 // The CPU half (formats, view resolution, pixel conversion) has no graphics
@@ -20,7 +21,10 @@
 
 #include <openxr/openxr.h>
 
+#include "depthxr/image_postfx.h"
 #include "depthxr/mirror.h"
+#include "depthxr/quadviews_compose.h"
+
 struct ID3D11Device;
 
 namespace depthxr {
@@ -121,6 +125,85 @@ bool ConvertToRgba8(const SubmittedPixels& pixels, std::uint8_t* out);
 std::uint8_t LinearToSrgb8(float linear);
 float HalfToFloat(std::uint16_t half);
 
+class SubmittedImageGpu;
+
+// The runtime's swapchain calls a layer-owned swapchain is made and used
+// with (the next layer's functions; `destroy` is the layer's own, which also
+// lets go of what it holds of the swapchain).
+struct LayerSwapchainCalls {
+    XrSession session{XR_NULL_HANDLE};
+    // The runtime's functions as they are, or the layer's own where a
+    // swapchain of its own needs more than them (a session Frame Generation
+    // paces: its captures, its queue's ordering, the Direct3D 11 bridge).
+    std::function<XrResult(XrSession, const XrSwapchainCreateInfo*, XrSwapchain*)> create;
+    // The images the pass draws into, in the structures of the GPU's API.
+    std::function<XrResult(XrSwapchain, std::uint32_t, std::uint32_t*, XrSwapchainImageBaseHeader*)> enumerate;
+    std::function<XrResult(XrSwapchain, const XrSwapchainImageAcquireInfo*, std::uint32_t*)> acquire;
+    std::function<XrResult(XrSwapchain, const XrSwapchainImageWaitInfo*)> wait;
+    std::function<XrResult(XrSwapchain, const XrSwapchainImageReleaseInfo*)> release;
+    std::function<XrResult(XrSwapchain)> destroy;
+    // How long a wait for an acquired image may take before the frame goes
+    // on without it.
+    XrDuration wait_timeout{0};
+};
+
+// A layer-owned swapchain a processed view is drawn into: one image of the
+// source swapchain's format that the view's rectangle fits in (drawn at its
+// top-left corner), single-sampled, not an array. (The Direct3D 11 focus
+// sharpen's targets in openxr_layer.cpp follow the same rules with that
+// pass's own Direct3D 11 views.)
+class LayerSwapchainTarget {
+  public:
+    XrSwapchain swapchain{XR_NULL_HANDLE};
+    std::uint32_t image_index{0}; // the image Acquire gave, to draw into and release
+    std::uint32_t image_count{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::int64_t format{0};
+    // Where in the image the rectangle is drawn (SubmittedImageGpu::Process):
+    // its top-left corner, or the offset the caller sets before the draw (the
+    // image then reaches at least as far as offset + rectangle).
+    std::int32_t offset_x{0};
+    std::int32_t offset_y{0};
+
+    // Makes the swapchain for a view rectangle of `width` x `height`, and
+    // tracks its images with `gpu`. One the rectangle fits in is kept, so a
+    // game that changes its render size from frame to frame (dynamic
+    // resolution) has no swapchain made and destroyed for it: the first is
+    // of the rectangle's size, and one the rectangle has outgrown is made
+    // again once, of the size a rectangle can reach at most on the axis that
+    // grew (`full_width` x `full_height`, the source image's; 0 = only as
+    // large as asked). Another format makes it again too. False when it
+    // cannot be had; `error` is set for a new failure only: a size and format
+    // that failed is not tried again (no swapchain made and destroyed on
+    // every frame) until Forgive.
+    bool Ensure(const LayerSwapchainCalls& calls, SubmittedImageGpu& gpu, std::uint32_t width, std::uint32_t height,
+                std::int64_t format, std::string& error, std::uint32_t full_width = 0,
+                std::uint32_t full_height = 0);
+    // Acquires and waits for an image. A timeout or failed wait leaves the
+    // image acquired for the next attempt.
+    bool Acquire(const LayerSwapchainCalls& calls, std::string& error);
+    bool Release(const LayerSwapchainCalls& calls);
+    // An image acquired and waited for that is not drawn into this frame
+    // after all (another view's image did not come) stays acquired for the
+    // next Acquire, which hands it out again without a call: it is not
+    // released undrawn (a release shows the runtime, and Frame Generation,
+    // an image nothing was drawn into).
+    void Keep() { kept_ = swapchain != XR_NULL_HANDLE; }
+    void Destroy(const LayerSwapchainCalls& calls, SubmittedImageGpu* gpu);
+    void Forgive() { failed_ = false; }
+    bool Awaiting() const { return awaiting_wait_; }
+
+  private:
+    bool awaiting_wait_{false};
+    std::uint32_t awaiting_index_{0};
+    bool kept_{false};
+    bool failed_{false};
+    std::uint32_t failed_width_{0};
+    std::uint32_t failed_height_{0};
+    std::int64_t failed_format_{0};
+};
+
 // The focus view of a quad views eye that was not composed into one image
 // (the runtime composes the four views, or Frame Generation does): drawn
 // over the part of the eye's own view it covers, so the mirror window and
@@ -163,8 +246,6 @@ enum class MirrorDrawResult {
     kSkipped, // the window or the GPU is not ready for a frame: none was drawn or shown, nothing waited
     kFailed,
 };
-
-class SubmittedImageGpu;
 
 // Tests: every making of a mirror window's swap chain takes this much longer
 // (on the thread that makes it), to show that the drawing thread never waits
@@ -212,9 +293,11 @@ class SubmittedImageGpu {
     virtual const char* Name() const = 0;
     virtual SubmittedImageApi Api() const = 0;
     // Swapchain usage a source image needs beyond the game's own for
-    // Readback: none on Direct3D, whose copies need no
-    // usage of their own.
+    // Readback: none on Direct3D, whose copies need no usage of their own.
     virtual XrSwapchainUsageFlags RequiredSourceUsage() const { return 0; }
+    // What Process reads a source image with when it has it (sampled). An
+    // image without it is copied first on Direct3D 11.
+    virtual XrSwapchainUsageFlags PreferredProcessUsage() const { return 0; }
     // Swapchain usage a source image must have for DrawMirror: none on
     // Direct3D (the image is sampled, or copied, as it is); a Vulkan image
     // is copied by the game's queue, which needs the transfer source usage.
@@ -227,6 +310,12 @@ class SubmittedImageGpu {
                        std::string& error) = 0;
     virtual void Forget(XrSwapchain swapchain) = 0;
     virtual bool Tracked(XrSwapchain swapchain) const = 0;
+    // D3D12 snapshots color while the application still owns the image.
+    // At end-frame only the private copies are sampled, including when a
+    // projection reuses a previously released image.
+    virtual bool CaptureQuadImage(XrSwapchain, std::uint32_t, std::int64_t, std::string&) { return false; }
+    virtual bool DrawQuadEyes(const XrCompositionLayerProjectionView*, const FocusRectConstants*,
+                              const LayerSwapchainTarget*, XrExtent2Di, std::string&) { return false; }
     // Starts a copy of the view's rectangle of its array slice (multisampled
     // images resolved) to memory the CPU can read. Never waits for the GPU.
     // Returns a ticket, or 0 with `error`.
@@ -250,6 +339,30 @@ class SubmittedImageGpu {
     // Ends a ticket in any state and frees its memory. A ticket whose copy
     // the GPU has not finished keeps its resources until it has.
     virtual void Finish(std::uint64_t ticket) = 0;
+    // Post-processing (image_postfx.h), between BeginProcess and EndProcess:
+    // draws the view's rectangle of its array slice, sharpened and
+    // color-adjusted, into the target's acquired image (tracked too) at the
+    // target's offset (its top-left corner unless set), which reaches at
+    // least as far as the rectangle does from there; the
+    // rest of that image is left as it is. Direct3D 11 leaves the game's context as it
+    // found it; Direct3D 12 expects the source and the target in
+    // RENDER_TARGET and leaves them there, its commands going to the session's
+    // queue at EndProcess. Never waits for the GPU. Multisampled sources are
+    // refused.
+    virtual bool SupportsProcess() const { return false; }
+    virtual bool BeginProcess(std::string& error) {
+        error = "Not supported";
+        return false;
+    }
+    virtual bool Process(const SubmittedView&, const LayerSwapchainTarget&, const PostFxConstants&,
+                         std::string& error) {
+        error = "Not supported";
+        return false;
+    }
+    virtual bool EndProcess(std::string& error) {
+        error = "Not supported";
+        return false;
+    }
     // The stabilized mirror window: draws the view's rectangle of its array
     // slice through the homography into the window's swap chain, on the
     // game's device, and presents it. Never waits: not for the display (no
@@ -307,6 +420,8 @@ struct SubmittedImageBinding {
 };
 SubmittedImageBinding CaptureSubmittedImageBinding(const void* binding_chain);
 std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageGpu(const SubmittedImageBinding& binding, std::string& error);
+// `context_states` off: post-processing saves and restores the context state
+// it sets, as on a device without ID3D11DeviceContext1's context states.
 std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageD3D11(ID3D11Device* device, bool context_states = true);
 // Tracks a swapchain from the runtime's own enumeration (`enumerate` is the
 // next xrEnumerateSwapchainImages), for a caller without the API's image
@@ -324,7 +439,7 @@ bool TrackSubmittedSwapchain(
 // Those are made for simultaneous access and rest in COMMON: the draw reads
 // them with no state transition, behind the bridge's own copy on that
 // queue, so it never touches the runtime's images, which Frame Generation's
-// queue uses at the same time. Screenshots stay
+// queue uses at the same time. Screenshots and Sharpening & Color stay
 // unavailable, as for every Vulkan game.
 std::unique_ptr<SubmittedImageGpu> CreateSubmittedImageMirrorOnly(const void* binding_chain, std::string& error);
 // Tracks a swapchain whose Direct3D 12 textures (ID3D12Resource pointers)

@@ -1,0 +1,113 @@
+{
+  "title": "シャープネスとカラー",
+  "intro": "ゲームの画像がヘッドセットに届く前に、シャープにし、明るさ、コントラスト、彩度、カラー バランスを調整します。すべてのゲームに、またはゲームごとに設定できます。",
+  "liveNote": "変更は保存するとすぐに実行中のゲームに反映されます。再起動は不要です。",
+  "notes": {
+    "title": "知っておきたいこと",
+    "summary": "対応するゲーム、負荷、Frame Generation",
+    "support": {
+      "label": "対応するゲーム。",
+      "body": "{label} D3D11 と D3D12 のゲームで機能します。Vulkan のゲームにはまだ対応していません。"
+    },
+    "cost": {
+      "label": "わずかな負荷。",
+      "body": "{label} いずれかの設定がニュートラルでない間、目ごとに少しの GPU 時間とビデオ メモリを使います。すべての設定がニュートラルなら何も実行されません。"
+    },
+    "framegen": {
+      "label": "Frame Generation の使用時。",
+      "body": "{label} 画像は Frame Generation に渡される前にシャープ化され、カラーが調整されます。そのため実際のフレームと生成されたフレームが一致し、Frame Generation が一時停止または待機しても見た目は変わりません。Frame Generation が Quadviews のビューを自分で合成する場合は、合成した画像に同じシャープ化とカラー設定を Frame Generation が適用します。"
+    },
+    "osd": {
+      "label": "オンスクリーン表示。",
+      "body": "{label} オンスクリーン表示には影響しません。"
+    },
+    "screenshots": {
+      "label": "スクリーンショット。",
+      "body": "{label} スクリーンショットには処理後の画像が保存されます。"
+    }
+  },
+  "status": {
+    "heading": "実行中のゲーム",
+    "unavailable": "ランタイムの状態を一時的に取得できません。",
+    "noSession": "実行中の VR アプリケーションはありません"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "有効",
+    "pending": "最初のフレームを待っています",
+    "framegen": "Frame Generation が適用",
+    "framegenNoSharpening": "Frame Generation がカラーを適用 · シャープ化なし",
+    "unsupported": "このゲームのグラフィックス API には対応していません",
+    "failed": "失敗 · ゲーム本来の画像を表示しています",
+    "off": "オフ",
+    "needsLayer": "更新された VectorXR レイヤーが必要です",
+    "unknown": "状態を取得できません"
+  },
+  "defaultProfile": {
+    "heading": "デフォルト プロファイル",
+    "appliesTo": "有効なカスタム プロファイルのないゲームに適用",
+    "toggleOn": "デフォルト プロファイル オン",
+    "toggleOff": "デフォルト プロファイル オフ",
+    "offNote": "カスタム プロファイルのないゲームではオフです。下のカスタム プロファイルは、それぞれのゲームでオンにします。"
+  },
+  "customProfiles": {
+    "heading": "カスタム プロファイル",
+    "description": "ゲームごとにシャープネスとカラーを設定します。最初に一致した有効なプロファイルが優先されます。",
+    "add": "プロファイルを追加",
+    "empty": "カスタム プロファイルはまだありません。プロファイルを追加して、ゲームのシャープネスとカラーを設定します。",
+    "duplicateApplication": "{application} はすでにプロファイル {profile} の対象です。最初の有効なプロファイルが優先されます。"
+  },
+  "summary": {
+    "none": "効果なし",
+    "sharpening": "シャープネス {value}",
+    "color": "カラー調整あり",
+    "both": "シャープネス {value} · カラー調整あり"
+  },
+  "fields": {
+    "neutralNote": "すべてニュートラルです。画像は変更されず、何も実行されません。",
+    "scaleNote": "各設定の範囲は 0 から 100 です。",
+    "resetAll": "すべてリセット",
+    "resetAllTitle": "すべての設定をニュートラルに戻します",
+    "resetSetting": "{setting} をリセット",
+    "valueLabel": "{setting}、0 から 100",
+    "sharpening": {
+      "heading": "シャープ化"
+    },
+    "sharpness": {
+      "label": "シャープネス",
+      "help": "コントラスト適応型のシャープ化です。0 でオフ、100 で最も強くなります。",
+      "off": "オフ"
+    },
+    "frameGenNote": "Frame Generation と一緒に使えます。Frame Generation が Quadviews のビューを自分で合成する場合も同じです。",
+    "sharpeningUnavailable": "現在 {application} ではシャープ化が適用されていません: {reason}",
+    "sharpeningUnavailableNoReason": "現在 {application} ではシャープ化が適用されていません。",
+    "color": {
+      "heading": "カラー"
+    },
+    "brightness": {
+      "label": "明るさ",
+      "help": "50 で変化なし。小さくすると画像が暗く、大きくすると明るくなります。"
+    },
+    "contrast": {
+      "label": "コントラスト",
+      "help": "50 で変化なし。0 でコントラストが半分、100 で 2 倍になります。"
+    },
+    "saturation": {
+      "label": "彩度",
+      "help": "50 で変化なし。0 でグレースケール、100 で色が 2 倍になります。"
+    },
+    "balance": {
+      "heading": "カラー バランス",
+      "help": "各カラー チャンネルの強さです。50 で変化なし、0 で半分、100 で 1.5 倍になります。"
+    },
+    "gainRed": {
+      "label": "赤"
+    },
+    "gainGreen": {
+      "label": "緑"
+    },
+    "gainBlue": {
+      "label": "青"
+    }
+  }
+}

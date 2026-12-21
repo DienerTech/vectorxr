@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -42,6 +43,8 @@
 #include "depthxr/screenshot.h"
 #include "depthxr/submitted_image.h"
 #include "depthxr/osd_renderer.h"
+#include "depthxr/crop_fill_renderer.h"
+#include "depthxr/performance_crop.h"
 #include "depthxr/osd_strings.h"
 #include "depthxr/performance_monitor.h"
 #include "depthxr/process_exit.h"
@@ -55,6 +58,7 @@
 #include "depthxr/upstream_turbo.h"
 #include "depthxr/turbo_trace.h"
 #include "depthxr/settings_resolver.h"
+#include "depthxr/config_path.h"
 #include "depthxr/handshake_census.h"
 #include "depthxr/spacewarp_probe.h"
 #include "depthxr/swapchain_state.h"
@@ -86,14 +90,15 @@ class TurboFrameTestPeer;
 // A space by the reference space type the layer tracks it as (its own
 // internal spaces count as their type), for diagnostics. The values are the
 // codes the flight recorder and the Frame Generation trace write.
-enum class TrackedSpaceKind : std::uint8_t { kOther = 0, kView = 1, kLocal = 2, kStage = 3 };
+// kWorld: any other reference space fixed to the world (LOCAL_FLOOR,
+// UNBOUNDED, a runtime's own): the head moves in it as it does in LOCAL.
+enum class TrackedSpaceKind : std::uint8_t { kOther = 0, kView = 1, kLocal = 2, kStage = 3, kWorld = 4 };
 
 class OpenXrLayer {
   public:
     static OpenXrLayer& Instance();
 
     void SetLayerDirectory(std::filesystem::path dll_directory);
-    void SetNextProcAddr(PFN_xrGetInstanceProcAddr next_get_instance_proc_addr);
     bool CanCreateInstance();
     // A second instance passed straight through (layer_entry.cpp's
     // PassThroughInstance): said in the first instance's log.
@@ -111,7 +116,9 @@ class OpenXrLayer {
         PFN_xrGetInstanceProcAddr next_get_instance_proc_addr{nullptr};
         PFN_xrDestroyInstance next_destroy_instance{nullptr};
     };
-    bool RetireIdleInstance(const std::string& next_application_name, RetiredInstance* retired);
+    bool RetireIdleInstance(const std::string& next_application_name,
+                            RetiredInstance* retired,
+                            const std::function<void(const RetiredInstance&)>& before_end = {});
     // The application's name as it created the instance.
     std::string application_name_;
     // Native quad views on a runtime that shows the focus views with the FOVs
@@ -123,10 +130,17 @@ class OpenXrLayer {
     struct InstanceCreateDiagnostics {
         // "absent", "above" or "below" VectorXR.
         std::string quad_views_foveated{"absent"};
+        // Its settings may override a stereo application's field of view
+        // (fov_tangent_x / fov_tangent_y); true unless they were read and
+        // set none (QuadViewsFoveatedCropInput::fov_override).
+        bool quad_views_foveated_fov_override{true};
         // Cheeky Foveated DLSS's OpenXR layer: "absent", "above" or "below"
         // VectorXR. Above, it takes the application's quad-view request for
         // its own quad views, so VectorXR sees a stereo application.
         std::string cheeky_layer{"absent"};
+        // OFXR-Bridge / XRFrameBridge layer: "absent", "above", or "below".
+        std::string ofxr_bridge_layer{"absent"};
+        std::string ofxr_bridge_name;
         // Cheeky's in-game DLSS modules loaded in the process (names, or empty).
         std::string cheeky_modules;
         bool turbo_clock_enabled{false};
@@ -191,6 +205,9 @@ class OpenXrLayer {
         // passes everything through). Above VectorXR it gets a game's quad
         // views, which it does not support; below it, Frame Generation's frames.
         std::string openxr_toolkit{"absent"};
+        // Where mledour's OpenXR-Layer-crop-fov is: "absent", "below" or
+        // "above" VectorXR. It changes the FOV, so Performance Crop stays off.
+        std::string fov_crop_layer{"absent"};
         // The space-warp probe (spacewarp_probe.h): VECTORXR_SPACEWARP_PROBE
         // (parsed, and as set: empty when it is not), what the application
         // enabled, what the runtime's list before the instance names, and
@@ -235,6 +252,7 @@ class OpenXrLayer {
 
     XrResult OnInstanceCreated(const XrInstanceCreateInfo* create_info,
                                XrInstance instance,
+                               PFN_xrGetInstanceProcAddr next_get_instance_proc_addr,
                                bool eye_gaze_extension_enabled,
                                const InstanceCreateDiagnostics& diagnostics);
     // OnInstanceCreated failed (or threw): the layer forgets the instance, as
@@ -305,12 +323,17 @@ class OpenXrLayer {
                                          XrExtent2Df* bounds);
     XrResult CreateReferenceSpace(XrSession session, const XrReferenceSpaceCreateInfo* create_info, XrSpace* space);
     XrResult DestroySpace(XrSpace space);
+    XrResult CreateActionSet(XrInstance instance, const XrActionSetCreateInfo* info, XrActionSet* action_set);
     XrResult CreateAction(XrActionSet set, const XrActionCreateInfo* info, XrAction* action);
     XrResult DestroyAction(XrAction action);
     XrResult DestroyActionSet(XrActionSet set);
     XrResult SuggestInteractionProfileBindings(XrInstance instance, const XrInteractionProfileSuggestedBinding* bindings);
     XrResult CreateActionSpace(XrSession session, const XrActionSpaceCreateInfo* info, XrSpace* space);
     XrResult LocateSpace(XrSpace space, XrSpace base_space, XrTime time, XrSpaceLocation* location);
+    XrResult LocateSpaces(XrSession session,
+                          const XrSpacesLocateInfo* locate_info,
+                          XrSpaceLocations* space_locations,
+                          bool khr = false);
     XrResult PollEvent(XrInstance instance, XrEventDataBuffer* event_data);
     XrResult LocateViews(XrSession session,
                          const XrViewLocateInfo* view_locate_info,
@@ -333,6 +356,8 @@ class OpenXrLayer {
     // Whether the chain below has xrGetVisibilityMaskKHR for the instance
     // (XR_KHR_visibility_mask enabled): the layer hands out its own only then.
     bool HasVisibilityMask() const { return next_get_visibility_mask_khr_ != nullptr; }
+    bool HasLocateSpaces() const { return next_locate_spaces_ != nullptr; }
+    bool HasLocateSpacesKhr() const { return next_locate_spaces_khr_ != nullptr; }
     void CensusCall();
     void CensusNote(std::string_view function, const std::string& detail, bool always = false);
     void CensusProcAddr(std::string_view name, XrResult result, bool resolved);
@@ -366,7 +391,10 @@ class OpenXrLayer {
     friend class D3D11BridgeLayerTestPeer;
     friend class VulkanBridgeLayerTestPeer;
     friend class HeadPredictionTestPeer;
+    friend class PredictionDampeningTestPeer;
     friend class SpaceWarpProbeTestPeer;
+    friend class PerformanceCropTestPeer;
+    friend class PostProcessTestPeer;
     friend class MirrorTestPeer;
 #endif
 
@@ -664,10 +692,20 @@ class OpenXrLayer {
                                   std::int64_t early_probe_failures = 0);
     void QueueRuntimePacingWrite(RuntimePacingObservation observation);
     void DrainRuntimePacingWrites();
+    void EnqueueTurboIo(std::function<void()> task);
+    bool DrainTurboIo(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
+    bool CompleteTurboRecoveryBounded(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000));
+    void StopTurboIoWorker(std::chrono::milliseconds timeout = std::chrono::milliseconds(1500));
+    void ConfigureTurboRecoveryLocked(std::filesystem::path root, TurboRecoveryRecord identity);
+    bool PrepareTurboRecoveryOffThread(bool enabled, bool retry, const std::string& mode, std::string* reason_out);
+    void FailTurboRecoveryOffThread(std::string reason);
+    void NoteTurboRecoveryRecoveredOffThread(std::string reason);
+    std::string TurboRecoveryReasonCached();
     void NoteTurboPacingStableFrame(double app_frame_delta_ms);
     // Returns true when turbo should suspend for the session (level-2 trip or
     // non-auto mode); false when it adapted (async -> sequenced fallback).
-    bool HandleTurboDrainTimeout(std::chrono::steady_clock::time_point now);
+    bool HandleTurboDrainTimeout(std::chrono::steady_clock::time_point now,
+                                 bool retired_async_wait = false);
     // Releases config_lock (mutex_) before any blocking runtime call so
     // xrLocateViews/xrLocateSpace from other app threads are never serialized
     // behind the compositor pacing wait. Call as the tail of EndFrame only.
@@ -704,6 +742,16 @@ class OpenXrLayer {
     // `session` or (XR_NULL_HANDLE) for any session. The runtime's session and
     // instance are not destroyed under it.
     bool TurboAbandonedWaitPending(XrSession session = XR_NULL_HANDLE);
+    // True while an abandoned Turbo async worker from the CURRENT session
+    // instance (not an earlier destroyed session that happened to reuse the
+    // handle) is still inside the runtime's xrWaitFrame. Prunes ready entries
+    // and adopts any late XR_SUCCESS that completed into the restarted session.
+    bool TurboAbandonedWaitPendingForCurrentSessionLocked(XrSession session,
+                                                          std::shared_future<void>* pending_job = nullptr);
+    bool HandleTurboAbandonedWaitFrame(XrSession session, XrFrameState* frame_state,
+                                       bool& fabricated, std::uint64_t trace_id);
+    bool ConsumeTurboAbandonedSyntheticBeginLocked();
+    bool ConsumeTurboAbandonedSyntheticEnd();
     // Waits for the pipelined runtime xrWaitFrame without consuming it. Returns
     // false if it is still outstanding after `timeout`; teardown never waits
     // unbounded on a runtime call that may only release on a later submit.
@@ -744,15 +792,16 @@ class OpenXrLayer {
     // frame loop keeps running — worth an info line the first few times.
     void NoteTurboShouldRenderLocked(bool should_render);
     bool IsQuadViewsActive() const;
+    bool IsQuadViewsEmulationEligible() const;
     bool IsQuadViewsEmulationActive() const;
-    // Frame Generation captures the Direct3D 11 quad views compositor's
+    // Frame Generation captures the Direct3D quad views compositor's
     // images (it generates frames from them where it cannot compose the quad
     // views itself): the diagnostic overlay stays out of them, or its motion
     // would be measured. Caller holds mutex_.
     bool QuadViewsOverlayWithheld() const;
     // The diagnostic visualization can be shown in this session (the app's
     // live control and its binding): an emulated quad views session the
-    // application began with quad views, with the Direct3D 11 compositor, the
+    // application began with quad views, with a Direct3D compositor, the
     // overlay not withheld. Caller holds mutex_.
     bool QuadViewsDiagnosticVisualizationAvailable() const;
     // The application began the session with a quad views configuration (not
@@ -806,18 +855,26 @@ class OpenXrLayer {
     XrResult FlushDeferredSwapchainReleaseLocked(XrSwapchain swapchain,
                                                  SwapchainInfo& info,
                                                  std::string_view reason);
+    XrResult FlushDeferredSwapchainReleaseUnlocked(std::unique_lock<std::mutex>& lock,
+                                                   XrSwapchain swapchain,
+                                                   std::string_view reason);
     XrResult FlushDeferredSwapchainReleasesLocked(std::string_view reason);
+    XrResult FlushDeferredSwapchainReleasesUnlocked(std::unique_lock<std::mutex>& lock, std::string_view reason);
     // At a frame's end, before the runtime's xrEndFrame: screenshots and the
     // mirror read the frame while its releases are still held, then every
     // held and deferred release goes on (CaptureHoldsReleasesLocked).
-    XrResult CaptureAndReleaseEndFrameLocked(const XrFrameEndInfo* frame, std::unique_lock<std::mutex>& lock);
+    // Sharpening & Color runs first; `frame` becomes the frame that goes on.
+    XrResult CaptureAndReleaseEndFrameLocked(const XrFrameEndInfo*& frame, std::unique_lock<std::mutex>& lock);
+    // Sharpening & Color's processed images held for capture, on to the runtime.
+    XrResult FlushHeldPostProcessReleasesLocked(std::unique_lock<std::mutex>* lock = nullptr);
     // Whether the next frame's releases are held for screenshots or the
     // mirror: an image is read only before its release reaches the runtime,
     // which may start reading it then.
     bool CaptureHoldsReleasesLocked() const;
     // The layer's own swapchain releases held for capture (all, or one
     // swapchain's), on to the runtime.
-    XrResult FlushHeldLayerReleasesLocked(XrSwapchain only = XR_NULL_HANDLE);
+    XrResult FlushHeldLayerReleasesLocked(XrSwapchain only = XR_NULL_HANDLE,
+                                          std::unique_lock<std::mutex>* lock = nullptr);
     // A bridged swapchain's images the application released, handed over
     // oldest first (SwapchainInfo::bridge_handovers): the bridge's copy into
     // the runtime's image, Frame Generation's capture of it, then the release
@@ -858,12 +915,12 @@ class OpenXrLayer {
     void ResetQuadViewsDebugHeartbeatState();
     void ResetSessionState();
     void ResetInstanceState();
-    void ResetD3D11QuadViewsCompositor();
+    void ResetD3D11QuadViewsCompositor(std::unique_lock<std::mutex>* held_lock = nullptr);
     void RecycleD3D11QuadViewsCompositionTargets();
     XrResult CreateInternalReferenceSpaces(XrSession session);
     void DestroyInternalReferenceSpaces();
     XrResult CreateVarjoNativeFoveationResources(XrSession session);
-    void DestroyVarjoNativeFoveationResources();
+    void DestroyVarjoNativeFoveationResources(bool defer_destroy = false);
     bool LocateVarjoRenderingGaze(XrTime display_time,
                                   XrResult* locate_result,
                                   XrSpaceLocationFlags* location_flags);
@@ -874,13 +931,15 @@ class OpenXrLayer {
     void DestroyEyeGazeResources();
     void UpdateEyeGazeResources(QuadViewsTrackingMode previous_mode); // Called under mutex_.
     void TryAttachEyeGazeActionSetFallback(XrSession session);
-    bool LocateEyeGazeFocusOffsets(XrSession session,
+    bool LocateEyeGazeFocusOffsets(std::unique_lock<std::mutex>& lock,
+                                   XrSession session,
                                    XrSpace base_space,
                                    XrTime time,
                                    const QuadViewsSettings& settings,
                                    double* yaw_radians,
                                    double* pitch_radians);
-    bool EnsureEyeOffsets(XrSession session,
+    bool EnsureEyeOffsets(std::unique_lock<std::mutex>& lock,
+                          XrSession session,
                           XrViewConfigurationType view_configuration_type,
                           XrTime display_time,
                           uint32_t view_count);
@@ -1013,11 +1072,13 @@ class OpenXrLayer {
                                        uint32_t view_capacity_input,
                                        uint32_t* view_count_output,
                                        XrView* views,
-                                       const std::array<XrQuaternionf, 2>* eye_in_view = nullptr) const;
+                                       const std::array<XrQuaternionf, 2>* eye_in_view = nullptr,
+                                       const std::array<XrFovf, 2>* uncropped_fovs = nullptr) const;
     // Whether the two stereo eyes the runtime located are turned from each
     // other (a canted display), and if so each eye's orientation relative to
     // VIEW at the locate's display time. Caller holds mutex_.
-    bool CantedEyeOrientations(XrSession session,
+    bool CantedEyeOrientations(std::unique_lock<std::mutex>& lock,
+                               XrSession session,
                                const XrViewLocateInfo& view_locate_info,
                                std::span<const XrView> stereo_views,
                                std::array<XrQuaternionf, 2>* eye_in_view);
@@ -1084,12 +1145,18 @@ class OpenXrLayer {
     bool FindQuadViewsSourceSwapchains(const XrCompositionLayerProjection* source_layer,
                                        std::array<SwapchainInfo*, 4>* swapchains);
     static uint32_t QuadViewsSourceImageIndex(const SwapchainInfo& swapchain);
+    bool D3D12QuadViewsSession() const;
+    void CaptureD3D12QuadImage(XrSwapchain swapchain, const SwapchainInfo& info, uint32_t index);
+    bool ComposeQuadViewsD3D12(const XrCompositionLayerProjection* source, const QuadViewsComposePlan& plan,
+                               uint32_t ordinal, uint32_t* restored, XrCompositionLayerProjection* layer,
+                               std::vector<XrCompositionLayerProjectionView>* views, std::unique_lock<std::mutex>* lock);
     bool ComposeQuadViewsD3D11(const XrCompositionLayerProjection* source_layer,
                                XrTime display_time,
                                const QuadViewsComposePlan& plan,
                                uint32_t* restored_view_count,
                                XrCompositionLayerProjection* composed_layer,
-                               std::vector<XrCompositionLayerProjectionView>* composed_views);
+                               std::vector<XrCompositionLayerProjectionView>* composed_views,
+                               std::unique_lock<std::mutex>* lock = nullptr);
 
     // Varjo compatible quadviews focus sharpen (see D3D11FocusSharpen).
     void ResetD3D11FocusSharpen();
@@ -1100,11 +1167,13 @@ class OpenXrLayer {
                                   int64_t format);
     // Acquires and waits for the image of `target` to draw into; false (with
     // `reason`) when there is none this frame.
-    bool AcquireFocusSharpenImage(QuadViewsCompositionTarget& target, uint32_t* index, const char** reason);
+    bool AcquireFocusSharpenImage(QuadViewsCompositionTarget& target, uint32_t* index, const char** reason,
+                                  std::unique_lock<std::mutex>* lock = nullptr);
     // Sharpens native focus views (indices 2/3) in place: renders each into one of
     // our swapchains and repoints its subImage. Best-effort — any view that cannot
     // be sharpened is left untouched (submits the app's unsharpened focus).
-    void SharpenNativeFocusViews(std::vector<XrCompositionLayerProjectionView>& views, XrTime display_time);
+    void SharpenNativeFocusViews(std::vector<XrCompositionLayerProjectionView>& views, XrTime display_time,
+                                 std::unique_lock<std::mutex>* lock = nullptr);
 
     // The game's Direct3D 11 device's lock (a Direct3D 11 session's, bridged
     // or not; set at xrCreateSession): taken before bridge_handover_mutex_
@@ -1113,11 +1182,14 @@ class OpenXrLayer {
     // protected. Made with the layer, never replaced.
     std::unique_ptr<GameContextLock> game_context_;
     std::mutex mutex_;
-    // Held across a bridged hand-over and its releases' runtime calls
-    // (ForwardHandedOverReleases), which go without mutex_; taken before mutex_.
+    // Held across a bridged hand-over and EndFrame's deferred swapchain release
+    // flushes (ForwardHandedOverReleases / FlushDeferredSwapchainReleasesUnlocked),
+    // which unlock mutex_ while calling the runtime; taken before mutex_ so
+    // concurrent Acquire/Wait/Destroy on another thread cannot overtake an
+    // in-flight release (audit 2.1b).
     std::mutex bridge_handover_mutex_;
     std::filesystem::path dll_directory_;
-    std::filesystem::path config_path_;
+    std::filesystem::path config_path_; // source of the last observed timestamp
     std::filesystem::path log_path_;
     std::filesystem::file_time_type last_config_write_time_{};
     std::filesystem::file_time_type last_failed_config_write_time_{};
@@ -1130,6 +1202,11 @@ class OpenXrLayer {
     ThreadCensus thread_census_;
     // Immutable between BeginSession and teardown; live edits apply next session.
     OsdRenderer osd_;
+    // Performance Crop's fill: a composition layer of VectorXR's own under
+    // the game's, as the OSD is one over them (crop_fill_renderer.h). Wanted
+    // while the crop narrows the game's views and the fill is on for the game.
+    CropFillRenderer crop_fill_;
+    std::atomic<bool> crop_fill_wanted_{false};
     std::atomic<bool> osd_vulkan_{false}, turbo_metrics_active_{false};
     std::mutex osd_vulkan_queue_mutex_;
     std::atomic<bool> osd_monitoring_{false};
@@ -1183,9 +1260,12 @@ class OpenXrLayer {
     // frame (Frame Generation captures it; the bridge copies it into the
     // runtime's image), else its content is dropped. Frame Generation is told
     // of every release made (NoteFrameGenRelease).
-    XrResult AcquireLayerSwapchainImage(XrSwapchain swapchain, uint32_t image_count, uint32_t* index);
-    XrResult WaitLayerSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo* info, bool shown_later);
-    XrResult ReleaseLayerSwapchainImage(XrSwapchain swapchain, uint32_t index, bool drawn, bool shown_later);
+    XrResult AcquireLayerSwapchainImage(XrSwapchain swapchain, uint32_t image_count, uint32_t* index,
+                                        std::unique_lock<std::mutex>* lock = nullptr);
+    XrResult WaitLayerSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo* info, bool shown_later,
+                                     std::unique_lock<std::mutex>* lock = nullptr);
+    XrResult ReleaseLayerSwapchainImage(XrSwapchain swapchain, uint32_t index, bool drawn, bool shown_later,
+                                        std::unique_lock<std::mutex>* lock = nullptr);
     XrResult DestroyLayerSwapchain(XrSwapchain swapchain);
     // Frame Generation is told of each release of a swapchain it tracks
     // (FrameGenPresenter::NoteRelease), drawn or not: the runtime shows the
@@ -1208,15 +1288,16 @@ class OpenXrLayer {
     // may have destroyed since.
     void StopScreenshotsLocked(bool device_gone = false);
     // xrDestroySession and xrDestroyInstance (a game may skip the first):
-    // Screenshots and the mirror window stop while the
+    // Sharpening & Color, screenshots and the mirror window stop while the
     // session's device is still there. Takes the game's Direct3D 11 device
     // lock, then mutex_, for the calls on the game's context; the window's
     // thread is waited for after the device lock is let go. Called with
     // neither held.
-    void StopSessionImaging();
+    void StopSessionImaging(bool destroy_swapchains);
     // The reader of the session's images (`submitted_images_`) is made the
-    // first time a screenshot binding is set or the mirror is enabled. Until
-    // then the session holds nothing of the game's device.
+    // first time something is set up to use it: a screenshot binding, or
+    // Sharpening & Color on for the game. Until then the session holds
+    // nothing of the game's device.
     bool SubmittedImagesWantedLocked() const;
     void EnsureSubmittedImagesLocked();
     void PollScreenshotBinding();
@@ -1228,10 +1309,15 @@ class OpenXrLayer {
     // application did not ask for (Vulkan: transfer source, for the copy on
     // the game's queue); 0 with the mirror off for the game.
     XrSwapchainUsageFlags MirrorSourceUsageLocked(const XrSwapchainCreateInfo& create_info) const;
+    // What the layer knows of a swapchain a frame's view names: a game's, or
+    // one of its own (Quadviews' composition, the focus sharpen,
+    // post-processing).
     bool LookupSubmittedSwapchainLocked(XrSwapchain swapchain, SubmittedSwapchainState& state) const;
+
     // The stabilized mirror window (mirror.h, modules.mirror): a desktop
     // window of the layer's own that shows one eye of the frame as it is
-    // handed on (ForwardEndFrame, after the screenshot tap), re-aimed along a smoothed head orientation. It reads the frame
+    // handed on (ForwardEndFrame, after Sharpening & Color and the screenshot
+    // tap), re-aimed along a smoothed head orientation. It reads the frame
     // and never changes it: the frame that goes on is the same with the
     // mirror on and off. Off for the game, nothing runs and no window, thread
     // or swap chain exists. All under mutex_ on the thread that ends the
@@ -1303,6 +1389,133 @@ class OpenXrLayer {
     MirrorState MirrorStateLocked() const;
     std::string MirrorReasonLocked(MirrorState state) const;
 
+    // Sharpening & Color (image_postfx.h, modules.image). Where the frame is
+    // handed on (ForwardEndFrame, before the screenshot tap), each view of
+    // the frame's first projection layer is drawn, sharpened and
+    // color-adjusted, into a swapchain of the layer's own of the view
+    // rectangle's size, and a copy of the frame names those instead: the
+    // game's frame is never changed, and anything that fails sends it on as
+    // it is. All views of a frame or none. Neutral settings do nothing and
+    // make no swapchain.
+    // In a session Frame Generation paces the pass runs all the same, before
+    // Frame Generation gets the frame: it captures, generates from and shows
+    // the processed images, so the picture is the same whether it writes the
+    // frames shown or passes the game's on (paused, toggled off, standing
+    // by). The pass's swapchains are then Frame Generation's sources as a
+    // game's are (PostProcessCallsLocked). Only the four quad views Frame
+    // Generation claims to compose itself are left alone: it gives the eyes
+    // it composes the sharpening and the color
+    // (FrameGenPresenter::SetOutputColor), as the pass gives them to the
+    // eyes of the frames of that route the layer composes, so the two match.
+    // All under mutex_, with the game's Direct3D 11 context held.
+    struct PostProcessFrame {
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        std::vector<const XrCompositionLayerBaseHeader*> layers;
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        std::vector<XrCompositionLayerProjectionView> views;
+    };
+    struct PostProcessState {
+        static constexpr std::size_t kMaxViews = 4;
+        // In a row, after which the pass stays off until the settings change.
+        static constexpr std::uint32_t kMaxFailures = 30;
+        // Frames after which swapchains no longer drawn into go, in a
+        // session Frame Generation paces (`retire_frames`).
+        static constexpr std::uint32_t kRetireFrames = 90;
+        // Without Frame Generation: the frame that named them last was
+        // submitted by the thread that counts these, so one would do; a few,
+        // for a game that ends frames from more than one thread.
+        static constexpr std::uint32_t kRetireFramesDirect = 3;
+        // xrEndFrame failures in a row, of frames that named the pass's
+        // images, after which the pass stays off until the settings change.
+        static constexpr std::uint32_t kMaxEndFailures = 3;
+        std::array<LayerSwapchainTarget, kMaxViews> targets;
+        // A target whose drawn image's release waits for the frame's end, read
+        // by screenshots and the mirror first (CaptureHoldsReleasesLocked).
+        std::array<bool, kMaxViews> held_release{};
+        // Frames in a row a view's own target was not drawn into because the
+        // view shares another's (ApplyPostProcessLocked): it goes after
+        // kRetireFrames / kRetireFramesDirect of them.
+        std::array<std::uint32_t, kMaxViews> unused_frames{};
+        PostFxConstants constants;
+        bool wanted{false}; // the suite and the module on for the game, settings not neutral
+        std::uint32_t consecutive_failures{0};
+        bool gave_up{false};
+        std::string failure; // the last one
+        std::uint64_t processed_frames{0};
+        std::uint32_t width{0}; // of the last frame's first view
+        std::uint32_t height{0};
+        bool logged_active{false};
+        bool logged_framegen_quad{false};
+        // The last frame was one Frame Generation composes from quad views:
+        // it gives it the sharpening and the color, the pass left it alone.
+        bool framegen_composes{false};
+        // The pass's releases hold a drawn frame (ReleasePostProcessImage).
+        bool releasing_drawn{false};
+        // Swapchains nothing is drawn into any more go after this many more
+        // frames (0: none to go), on the thread that ends the game's frames:
+        // a frame on its way to the runtime, or one Frame Generation's
+        // thread still shows, may name them.
+        std::uint32_t retire_frames{0};
+        bool logged_unsupported{false};
+        std::uint32_t failure_logs_remaining{4};
+    };
+    PostProcessState postfx_;
+    // The processed frame handed on by ForwardEndFrame and the views of the
+    // frame being processed: kept from frame to frame for their memory. The
+    // frame stays valid until the next frame is ended.
+    PostProcessFrame postfx_frame_;
+    std::vector<SubmittedView> postfx_views_;
+    std::vector<XrSwapchain> postfx_sources_scratch_;
+    // xrEndFrame failures in a row of frames that named the pass's images,
+    // and the last one's result (counted after the call, without mutex_).
+    std::atomic<std::uint32_t> postfx_end_failures_{0};
+    std::atomic<int> postfx_end_failure_result_{0};
+    const XrFrameEndInfo* ApplyPostProcessLocked(const XrFrameEndInfo* frame, PostProcessFrame& processed,
+                                                 std::unique_lock<std::mutex>* lock = nullptr);
+    // After the settings were resolved: the constants, Frame Generation's
+    // color, and a pass that gave up tries again under new settings.
+    void UpdatePostProcessSettingsLocked(const ResolvedRuntimeConfig& previous);
+    // Session end (`destroy`: its swapchains with it), or a new session.
+    void ResetPostProcessLocked(bool destroy);
+    // The pass's swapchain calls: the runtime's own, or, in a session Frame
+    // Generation paces (or one made for it: bridged, or with its queue
+    // given to the runtime), the ones below.
+    LayerSwapchainCalls PostProcessCallsLocked(std::unique_lock<std::mutex>* lock = nullptr);
+    bool PostProcessBeforeFrameGenLocked() const;
+    // A swapchain of the pass's in such a session: Frame Generation tracks
+    // it and captures each drawn release (as a game's), its calls keep the
+    // order of the game's queue and the runtime's (FrameGenQueueSubstitution,
+    // as a game's), and on a bridged session it is the bridge's: drawn into
+    // on the game's Direct3D 11 device and copied into the runtime's image
+    // at its release (as Quadviews' outputs).
+    XrResult CreatePostProcessSwapchain(XrSession session, const XrSwapchainCreateInfo& info, XrSwapchain* swapchain);
+    XrResult EnumeratePostProcessImages(XrSwapchain swapchain, std::uint32_t capacity, std::uint32_t* count,
+                                        XrSwapchainImageBaseHeader* images);
+    XrResult AcquirePostProcessImage(XrSwapchain swapchain, std::uint32_t* index,
+                                     std::unique_lock<std::mutex>* lock = nullptr);
+    XrResult WaitPostProcessImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo* info,
+                                  std::unique_lock<std::mutex>* lock = nullptr);
+    XrResult ReleasePostProcessImage(XrSwapchain swapchain, std::unique_lock<std::mutex>* lock = nullptr);
+    XrResult DestroyPostProcessSwapchain(XrSwapchain swapchain);
+    void DestroyPostProcessTargetsLocked();
+    // The swapchains the last frame's pass read: the runtime is shown the
+    // pass's images, not theirs, so their releases need not make the
+    // runtime's queue wait for the game's work (FrameGenLazy; any thread).
+    void SetPostProcessSourcesLocked(const std::vector<XrSwapchain>& sources);
+    bool PostProcessSource(XrSwapchain swapchain) const {
+        std::scoped_lock lock(postfx_sources_mutex_);
+        return std::find(postfx_sources_.begin(), postfx_sources_.end(), swapchain) != postfx_sources_.end();
+    }
+    mutable std::mutex postfx_sources_mutex_;
+    std::vector<XrSwapchain> postfx_sources_;
+    bool postfx_sources_set_{false}; // `postfx_sources_` is not empty (mutex_)
+    ImageState ImageStateLocked() const;
+    std::string ImageReasonLocked(ImageState state, const FrameGenStatus* framegen = nullptr) const;
+    // Whether the picture shown is sharpened, for the session's status.
+    ImageSharpening ImageSharpeningLocked(ImageState state, const FrameGenStatus* framegen = nullptr) const;
+    // Sampled usage for a game's color swapchain while post-processing is on
+    // for the game, so its images are read where they are.
+    XrSwapchainUsageFlags PostProcessSourceUsageLocked(const XrSwapchainCreateInfo& create_info) const;
     const QuadViewsCompositionTarget* FindLayerTargetLocked(XrSwapchain swapchain) const;
     // `unavailable`: Frame Generation cannot run this session (a Vulkan
     // session without the Vulkan bridge), for that reason.
@@ -1351,6 +1564,10 @@ class OpenXrLayer {
     // consumed by TraceRuntimeEndFrame; only the application's end-frame
     // thread touches it.
     std::optional<FrameGenQuadFrame> pending_framegen_quad_;
+    // Rendered (pre-reverse_delta / pre-RestoreDepthSubmissionGeometry) view
+    // geometries for the primary projection layer of the frame currently
+    // ending, consumed by TraceRuntimeEndFrame -> framegen_.EndFrame.
+    std::vector<FrameGenViewGeometry> pending_framegen_rendered_views_;
     bool framegen_quad_unforwarded_logged_{false};
     // The frame's quad route is dropped: an EndFrame that returns before
     // forwarding a claimed frame abandons it (`abandon`, when the caller
@@ -1443,11 +1660,12 @@ class OpenXrLayer {
     // (FrameGenQueueSubstitution: Frame Generation captures its images and
     // shows images of its own only).
     // A bridged swapchain the layer composes (Quadviews' views) reaches the
-    // runtime only when composing fails, likewise.
+    // runtime only when composing fails, likewise; so does one Sharpening &
+    // Color reads (the runtime is shown the pass's image).
     bool FrameGenLazy(XrSwapchain swapchain) {
         return framegen_queue_.Active() &&
                ((framegen_.ShowsOwnImagesOnly() && framegen_.CapturesFrom(swapchain)) ||
-                d3d11_bridge_.Composed(swapchain));
+                d3d11_bridge_.Composed(swapchain) || PostProcessSource(swapchain));
     }
     // A layer's swapchain (not a projection's) a frame shows while Frame
     // Generation shows images of its own only and does not capture it: kept
@@ -1504,7 +1722,7 @@ class OpenXrLayer {
     bool capture_holds_releases_{false};
     struct HeldLayerRelease {
         XrSwapchain swapchain{XR_NULL_HANDLE};
-        bool bridged{false};
+        bool queued{false};
         bool lazy{false};
     };
     std::vector<HeldLayerRelease> held_layer_releases_;
@@ -1777,6 +1995,15 @@ class OpenXrLayer {
     // drain -> Begin -> End -> replacement-publication window.
     std::condition_variable turbo_async_handoff_cv_;
     bool turbo_async_handoff_active_{false};
+    bool turbo_async_handoff_fabricated_{false};
+    // Number of app xrWaitFrame calls Turbo fabricated whose matching app
+    // xrBeginFrame has not yet arrived. If Turbo drops back to pass-through
+    // (e.g., after a failed xrEndFrame cancels the handoff shield), BeginFrame
+    // issues the owed runtime xrWaitFrame instead of forwarding an unwaited begin.
+    std::uint32_t turbo_fabricated_unbegun_waits_{0};
+    bool turbo_async_engaging_{false};
+    std::uint32_t turbo_passthrough_waits_in_flight_{0};
+    bool turbo_passthrough_wait_unbegun_{false};
     std::uint64_t turbo_async_handoff_armed_total_{0};
     std::uint64_t turbo_async_handoff_wait_intercepts_{0};
     std::uint64_t turbo_async_handoff_begin_intercepts_{0};
@@ -1826,7 +2053,44 @@ class OpenXrLayer {
     bool turbo_binding_down_cached_{false};
     std::optional<InputBinding> turbo_toggle_pressed_; // its list's binding that last went down (ActingBinding)
     bool has_logged_turbo_varjo_note_{false};
-    TurboRecoveryGuard turbo_recovery_; // mutex_ (config lock)
+    // Shared ownership keeps a detached I/O worker safe if teardown times out
+    // while host filesystem I/O is blocked; recovery_mutex strictly serializes
+    // all TurboRecoveryGuard mutations even after a bounded drain timeout.
+    // The worker also holds a DLL module reference (released atomically via
+    // FreeLibraryAndExitThread) so a detached worker can never resume into an
+    // unloaded layer DLL (Audit F1).
+    struct TurboIoState {
+        ~TurboIoState();
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> queue;
+        void* worker_handle{nullptr}; // Win32 HANDLE
+        bool stop{false};
+        bool busy{false};
+        bool io_stalled{false};
+        bool worker_exited{true};
+        bool detached{false};
+
+        std::mutex recovery_mutex;
+        TurboRecoveryGuard recovery;
+        bool recovery_configured{false};
+        std::uint64_t recovery_generation{0};
+        bool recovery_prepared{false};
+        std::uint64_t recovery_prepared_generation{0};
+        bool recovery_prepared_enabled{false};
+        bool recovery_prepared_allowed{true};
+        std::string recovery_prepared_mode;
+        std::string recovery_reason_cache;
+    };
+    struct TurboIoThreadStart;
+    mutable std::mutex turbo_io_state_mutex_;
+    std::shared_ptr<TurboIoState> turbo_io_;
+    std::shared_ptr<TurboIoState> TurboIo() const;
+    static void RunTurboIoWorkerLoop(std::shared_ptr<TurboIoState> state);
+    static unsigned long __stdcall TurboIoWorkerThreadProc(void* parameter);
+    std::atomic<bool> turbo_recovery_clear_detected_{false};
+    std::atomic<bool> turbo_recovery_clear_poll_pending_{false};
+    std::chrono::steady_clock::time_point turbo_recovery_last_clear_poll_{};
     bool turbo_recovery_retry_requested_{false};
     std::atomic<bool> turbo_recovery_blocked_{false};
     std::atomic<int> turbo_runtime_error_streak_{0};
@@ -1837,10 +2101,13 @@ class OpenXrLayer {
     // forwarding: ForwardEndFrame re-establishes a known runtime frame state
     // (see OpenTurboRuntimeFrame), and three consecutive failures fall back or
     // suspend Turbo for the session while frames continue at runtime pacing.
+    // counts_against_turbo false: the failure is recorded but not added to
+    // those three (a frame refused for Sharpening & Color's images).
     // Frame thread only: it writes the pacing-verdict state below. `counted`
     // is a failure DeferTurboRuntimeFailure already traced and counted.
     void NoteTurboRuntimeFailure(XrResult result, XrTime submitted_display_time,
-                                 TurboFrameOperation operation = TurboFrameOperation::kEnd, bool counted = false);
+                                 TurboFrameOperation operation = TurboFrameOperation::kEnd,
+                                 bool counts_against_turbo = true, bool counted = false);
     // The same from the application's wait/begin thread, which may not be the
     // frame thread: the failure is traced and counted here, and the frame
     // thread acts on it at its next xrEndFrame (ActOnDeferredTurboRuntimeFailure).
@@ -1864,10 +2131,14 @@ class OpenXrLayer {
     // (turbo_mutex_) A runtime wait succeeded but its begin failed with an
     // error that does not prove the frame unconsumed.
     bool turbo_begin_probe_required_{false};
-    // (frame thread) The runtime rejected a begin issued before the pipelined
-    // wait completed (XR_ERROR_CALL_ORDER_INVALID): it does not interlock the
-    // wait with submission, so late waits are waited for instead.
+    // (turbo_mutex_) The runtime either rejected a begin issued before the
+    // pipelined wait completed (XR_ERROR_CALL_ORDER_INVALID) or already proved
+    // non-interlocked by completing several off-thread waits before submit: it
+    // does not interlock the wait with submission, so late waits are waited for
+    // instead of probed with an unwaited xrBeginFrame.
     bool turbo_async_waits_before_begin_{false};
+    bool turbo_async_interlocked_confirmed_{false};
+    std::uint32_t turbo_async_clean_waits_{0};
     int turbo_dropped_frame_log_budget_{0};
     // Info once per pipelining engage/release cycle; small Debug budget for the
     // first fabricated xrWaitFrame returns of each cycle.
@@ -1891,7 +2162,8 @@ class OpenXrLayer {
     enum class TurboPacingSource { kForced, kPinned, kDiscovered, kProbing, kFallback };
     std::uint64_t turbo_test_started_at_{0};
     bool TryTurboAutoFallbackLocked(const std::string& reason,
-                                    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+                                    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+                                    bool retired_async_wait = false);
     // Auto's async probe (frame thread): stalls in its first seconds are not
     // counted, and a fallback within seconds of engaging is "early"
     // (TurboProbeGuard, runtime_pacing.h).
@@ -1992,11 +2264,27 @@ class OpenXrLayer {
     // (turbo_mutex_) The latest job of each worker let go inside the runtime's
     // xrWaitFrame, with the session it waits in. Ready once that thread has
     // left the runtime; entries are dropped then.
+    struct TurboAsyncWaitOutcome {
+        std::mutex mutex;
+        bool completed{false};
+        XrResult result{XR_SUCCESS};
+        XrFrameState state{XR_TYPE_FRAME_STATE};
+        bool session_restarted_while_waiting{false};
+    };
     struct TurboAbandonedWait {
         XrSession session{XR_NULL_HANDLE};
+        std::uint64_t session_instance_id{0};
         std::shared_future<void> job;
+        std::shared_ptr<TurboAsyncWaitOutcome> outcome;
     };
     std::vector<TurboAbandonedWait> turbo_abandoned_waits_;
+    std::uint64_t turbo_session_instance_id_{1};
+    std::uint64_t turbo_async_job_session_instance_id_{0};
+    std::shared_ptr<TurboAsyncWaitOutcome> turbo_async_job_outcome_;
+    std::uint32_t turbo_abandoned_synthetic_unbegun_{0};
+    std::uint32_t turbo_abandoned_synthetic_unended_{0};
+    bool turbo_has_adopted_abandoned_wait_{false};
+    XrFrameState turbo_adopted_abandoned_wait_state_{XR_TYPE_FRAME_STATE};
     // Hang forensics: a budget of debug markers around every blocking call in
     // the pipelined path (End, steady wait, swapchain acquire/wait, owed
     // begin) so a hardlock's log ends at the exact culprit. Refilled at each
@@ -2011,7 +2299,31 @@ class OpenXrLayer {
     // PiOpenXR via xrLocateSpace before that path was unlocked). Clamp these
     // locates to the known horizon; the sources are smoothed/near-static so
     // <=1 period of staleness is invisible. Cache keys keep the app's time.
+    // Takes the app's display time: the head's pose time for it first
+    // (HeadPoseTime), then the clamp. A time already converted goes through
+    // ClampTurboLocateTime alone, never through this twice.
     XrTime ClampInternalLocateTime(XrTime app_time);
+    XrTime ClampTurboLocateTime(XrTime time);
+    // Frame Generation's over-prediction dampening (predictionDampening; see
+    // FrameGenPoseTime): the time the head is located at for a frame the game
+    // was told `app_time`. The game's view locates, its VIEW locates in LOCAL
+    // or STAGE (and the reverse), and every locate the layer makes for them
+    // (Pivot's drive and origin, eye offsets, synthesized quad views, head
+    // prediction's extension, the frame's end) ask the runtime at this time;
+    // what the layer keeps per frame stays keyed on the app's time. The same
+    // answer each time a display time is asked (FrameGenPresenter::
+    // PoseTimeFor); `app_time` itself unless Frame Generation owns pacing and
+    // its frames are engaged with the setting above 0. Controllers, hands,
+    // eye gaze and other spaces are located at the time the game asks.
+    XrTime HeadPoseTime(XrTime app_time) const;
+    std::string PredictionDampeningOsdDetail() const;
+    bool head_prediction_logged_dampening_{false};
+    std::atomic<XrTime> last_dampened_locspace_time_{0};
+    // Observed future-locate behavior for the active session: prevents the
+    // internal head-prediction probe from blocking the app thread on runtimes
+    // that block future pose locates past runtime_latest_wait_prediction_.
+    std::atomic<bool> runtime_accepts_future_locates_{false};
+    std::atomic<bool> runtime_blocks_future_locates_{false};
 
     // Head prediction past the runtime's limit (Frame Generation's
     // extendHeadPrediction; see head_prediction.h). Frame Generation tells
@@ -2021,9 +2333,12 @@ class OpenXrLayer {
     // from that call's own runtime answers for its display time: nothing is
     // kept from one display time for another, and nothing by wall-clock age.
     struct HeadPredictionPlan {
-        bool enabled{false};  // setting on, Frame Generation paces, runtime clock, internal VIEW space
+        // extendHeadPrediction or predictionDampening on (the latter only
+        // measures the runtime's limit), Frame Generation paces, runtime
+        // clock, internal VIEW space
+        bool enabled{false};
         bool probe{false};    // the runtime's limit is not settled and a probe is due
-        bool limited{false};  // settled: the runtime predicts no further than `limit`
+        bool limited{false};  // settled, extendHeadPrediction on: the runtime predicts no further than `limit`
         XrDuration limit{0};
         XrSpace view_space{XR_NULL_HANDLE};
     };
@@ -2180,9 +2495,13 @@ class OpenXrLayer {
     bool varjo_foveated_rendering_extension_requested_{false};
     // Either extension above, or OpenXR 1.1 (where the foveated inset is core).
     bool application_can_select_quad_views_{false};
+    bool openxr_1_1_api_{false};
+    bool runtime_native_quad_probed_{false};
+    void ProbeRuntimeNativeQuadViewsLocked(XrInstance instance, XrSystemId system_id);
     // The last xrEnumerateViewConfigurations listed the foveated inset.
     bool quad_view_configuration_offered_{false};
     bool d3d11_graphics_extension_requested_{false};
+    bool d3d12_graphics_extension_requested_{false};
     // XR_KHR_D3D12_enable is enabled on the instance (the Direct3D 11 bridge needs it).
     bool d3d12_extension_enabled_{false};
     // The application's Vulkan extension (InstanceCreateDiagnostics::vulkan_enable_version).
@@ -2217,6 +2536,10 @@ class OpenXrLayer {
     // it took the application's quad-view request (it does quad views itself),
     // so a stereo session is Cheeky's doing, not the application's setting.
     bool cheeky_layer_above_{false};
+    bool cheeky_layer_present_{false};
+    std::string ofxr_bridge_position_{"absent"};
+    std::string ofxr_bridge_name_;
+    bool layer_conflict_sound_played_{false};
     // Frame Generation was asked for but is kept off for that reason; the
     // OSD says so instead of a plain Off (read on the OSD's thread).
     std::atomic<bool> framegen_off_for_toolkit_{false};
@@ -2225,6 +2548,84 @@ class OpenXrLayer {
     // and (Direct3D 12) its queue as the session's. The session's frames the
     // game ended and the frames the runtime got, for the session's end.
     std::string layers_below_;
+    // Performance Crop (performance_crop.h), per instance. Latched the first
+    // time the game asks for its primary stereo view sizes: the settings then
+    // hold until the game restarts, so the FOV it renders always matches the
+    // image size it was recommended. Guarded by mutex_.
+    struct PerformanceCropState {
+        // Where the fov_crop layer / Quad-Views-Foveated / OpenXR Toolkit is
+        // (InstanceCreateDiagnostics).
+        std::string fov_crop_layer{"absent"};
+        std::string quad_views_foveated{"absent"};
+        std::string openxr_toolkit{"absent"};
+        // Why Quad-Views-Foveated keeps the crop off for this instance;
+        // empty where it is absent or changes nothing of this application's
+        // (QuadViewsFoveatedCropConflict).
+        std::string quad_views_foveated_conflict;
+        // The runtime's fovMutable for primary stereo: the application's own
+        // query, or the layer's when it made none.
+        std::optional<bool> fov_mutable;
+        bool decided{false};        // the latch
+        CropGate gate{CropGate::kOff};
+        bool applying{false};       // gate == kApply: FOVs and sizes are cropped
+        CropSettings settings;      // as latched
+        bool settings_changed_logged{false};
+        CropSwapchainExtents eyes[2];
+        bool sizes_logged{false};   // the recommended sizes in `eyes` were logged
+        std::uint32_t honored_swapchains{0};
+        std::uint32_t full_size_swapchains{0};
+        std::uint32_t observed_width{0}, observed_height{0}; // the last full-size swapchain
+        std::uint32_t cropped_locates{0};
+        bool locate_logged{false};
+        bool visibility_mask_logged{false};
+        // With VectorXR Quadviews (the views the layer invents): a
+        // peripheral view's recommended size without and with the crop, once
+        // the game asked for its quad view sizes, and whether the size it
+        // submits its peripheral views at was judged against them.
+        CropSwapchainExtents quad_peripheral;
+        bool quad_sizes_logged{false};
+        bool quad_submission_judged{false};
+        // Colour swapchains made before the session said which views it
+        // uses, where it may be the layer's quad views: judged when it says
+        // stereo, dropped when it says quad (the submission is judged then).
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> unjudged_swapchains;
+    };
+    PerformanceCropState performance_crop_;
+    // The last two say whether Quad-Views-Foveated changes anything of this
+    // application's (QuadViewsFoveatedCropInput); as given, it is taken to.
+    std::string DescribeActiveLayerConflictsLocked() const;
+    void ResetPerformanceCropLocked(const std::string& fov_crop_layer, const std::string& openxr_toolkit,
+                                    const std::string& quad_views_foveated = "absent",
+                                    bool app_enabled_d3d11 = true, bool quad_views_foveated_fov_override = true);
+    // The other API layer that keeps the crop off, as the log and the status
+    // name it; empty without one.
+    std::string PerformanceCropConflictLocked() const;
+    // Whether Quadviews, on for the application, gives it views the crop
+    // cannot work with: the runtime's own quad views, or none the layer
+    // composes.
+    bool QuadViewsKeepCropOffLocked() const;
+    // Whether the session's views are the quad views the layer invents and
+    // composes, cropped as the stereo views they are made from.
+    bool PerformanceCropQuadSessionLocked() const;
+    // Judges the size the game submits its peripheral views at (once).
+    void NotePerformanceCropQuadSubmissionLocked(std::uint32_t width, std::uint32_t height);
+    // The swapchains held back until the session said which views it uses.
+    void JudgeHeldPerformanceCropSwapchainsLocked();
+    // Decides (once) and applies the crop to primary stereo view sizes.
+    void ApplyPerformanceCropToViewSizesLocked(XrInstance instance, XrSystemId system_id,
+                                               XrViewConfigurationType view_configuration_type, uint32_t count,
+                                               XrViewConfigurationView* views);
+    bool PerformanceCropAppliesLocked(XrViewConfigurationType view_configuration_type, uint32_t count) const;
+    // Crops the two located FOVs where xrLocateViews changes nothing else
+    // (no valid orientation yet, the suite switched off while the game runs).
+    void CropLocatedFovsLocked(XrViewConfigurationType view_configuration_type, uint32_t count, XrView* views);
+    void NotePerformanceCropSwapchainLocked(const XrSwapchainCreateInfo& create_info);
+    void JudgePerformanceCropSwapchainLocked(std::uint32_t width, std::uint32_t height);
+    CropState PerformanceCropStateLocked() const;
+    // Tells the fill's renderer what to show: after the settings resolve and
+    // when the crop is decided.
+    void UpdateCropFillLocked();
+    std::string PerformanceCropReasonLocked(CropState state) const;
     std::atomic<std::uint64_t> game_frames_ended_{0};
     std::atomic<std::uint64_t> runtime_frames_ended_{0};
     bool layers_below_get_framegen_{false}; // the session's (StartFrameGen)
@@ -2235,6 +2636,41 @@ class OpenXrLayer {
     std::optional<bool> quadviews_session_active_;
     std::optional<bool> deferred_quadviews_config_active_;
     XrSession active_session_{XR_NULL_HANDLE};
+    // Bumped under mutex_ whenever session/space/action handles are destroyed
+    // or reset, so unlocked internal runtime locates can detect stale state.
+    std::uint64_t session_lifecycle_generation_{0};
+    // Bumped under mutex_ only on session, swapchain, or compositor lifecycle
+    // changes (never on unrelated xrDestroySpace), so D3D11 quadviews
+    // composition does not abort on unrelated space churn.
+    std::uint64_t swapchain_compositor_generation_{0};
+    // Reference counts for spaces currently in use by unlocked internal runtime
+    // xrLocateSpace calls (mutex_). Fixed inline table keeps steady-state
+    // xrLocateSpace zero-allocation; overflow map handles >32 distinct spaces.
+    struct InFlightSpacePin {
+        XrSpace space{XR_NULL_HANDLE};
+        std::uint32_t count{0};
+    };
+    std::array<InFlightSpacePin, 32> in_flight_space_pins_{};
+    std::unordered_map<XrSpace, std::uint32_t> in_flight_space_pins_overflow_;
+    std::condition_variable space_in_flight_cv_;
+    void PinInternalSpaceLocked(XrSpace space);
+    void UnpinInternalSpaceLocked(XrSpace space);
+    bool IsInternalSpacePinnedLocked(XrSpace space) const;
+    struct RetiredEyeGazeBundle {
+        XrSpace space{XR_NULL_HANDLE};
+        XrAction action{XR_NULL_HANDLE};
+        XrActionSet action_set{XR_NULL_HANDLE};
+    };
+    std::vector<XrSpace> retired_internal_spaces_;
+    std::vector<RetiredEyeGazeBundle> retired_eye_gaze_bundles_;
+    void CollectUnpinnedRetiredInternalSpacesLocked(std::vector<XrSpace>* spaces,
+                                                    std::vector<RetiredEyeGazeBundle>* eye_gaze_bundles);
+    void DestroyRetiredInternalSpacesUnlocked(const std::vector<XrSpace>& spaces,
+                                              const std::vector<RetiredEyeGazeBundle>& eye_gaze_bundles,
+                                              PFN_xrDestroySpace destroy_space_fn,
+                                              PFN_xrDestroyAction destroy_action_fn,
+                                              PFN_xrDestroyActionSet destroy_action_set_fn);
+    void DrainRetiredInternalSpacesLocked(std::unique_lock<std::mutex>& lock, bool wait_bounded);
     XrSpace internal_local_space_{XR_NULL_HANDLE};
     XrSpace internal_view_space_{XR_NULL_HANDLE};
     XrSpace internal_stage_space_{XR_NULL_HANDLE};
@@ -2262,8 +2698,13 @@ class OpenXrLayer {
     // True until the session's action sets are attached (by the application
     // or by the fallback): only then does xrBeginFrame count frames towards
     // the fallback attachment and try it, under mutex_. Written under mutex_
-    // beside eye_gaze_action_set_attachment_; read without it.
-    std::atomic<bool> eye_gaze_fallback_possible_{true};
+    // beside eye_gaze_action_set_attachment_; read without it. True only while
+    // Quadviews eye tracking owns a private action set awaiting attachment.
+    std::atomic<bool> eye_gaze_fallback_possible_{false};
+    std::atomic<bool> last_wait_frame_should_render_{false};
+    bool eye_gaze_attachment_in_flight_{false};
+    bool deferred_eye_gaze_destroy_{false};
+    void UpdateEyeGazeFallbackPossibleLocked();
     bool has_logged_eye_gaze_focus_active_{false};
     bool has_logged_eye_gaze_focus_unavailable_{false};
     uint32_t eye_gaze_unavailable_streak_{0};
@@ -2348,6 +2789,12 @@ class OpenXrLayer {
     uint32_t cached_quadviews_stereo_max_width_{0};
     uint32_t cached_quadviews_stereo_max_height_{0};
     std::unordered_set<XrSpace> tracked_view_spaces_;
+    // Non-identity creation poseInReferenceSpace offsets for tracked VIEW
+    // reference spaces, so batched xrLocateSpaces and scalar xrLocateSpace
+    // conjugate the canonical VIEW-space Pivot delta identically.
+    std::unordered_map<XrSpace, XrPosef> tracked_view_space_offsets_;
+    XrPosef TrackedViewSpaceOffsetLocked(XrSpace space) const;
+    std::unordered_set<XrSpace> tracked_combined_eye_spaces_;
     // Action resources outlive xrDestroyAction/xrDestroyActionSet when spaces
     // still reference them. Shared identity prevents reused handles from
     // changing the classification of an existing eye-gaze space.
@@ -2361,6 +2808,7 @@ class OpenXrLayer {
     // xrAttachSessionActionSets. Their actions can never be suggested again
     // (XR_ERROR_ACTIONSETS_ALREADY_ATTACHED), even for a later session.
     std::unordered_set<XrActionSet> application_attached_action_sets_;
+    std::unordered_set<XrActionSet> application_created_action_sets_;
     struct ApplicationActionSpace {
         std::shared_ptr<ApplicationPoseAction> action;
         bool includes_eyes{false};
@@ -2369,6 +2817,15 @@ class OpenXrLayer {
     bool IsHeadRelativeEyeGaze(XrSpace space, XrSpace base_space) const;
     std::unordered_set<XrSpace> tracked_local_spaces_;
     std::unordered_set<XrSpace> tracked_stage_spaces_;
+    // The application's reference spaces of every other world-fixed type
+    // (LOCAL_FLOOR, UNBOUNDED, ...): the head is located in them as in LOCAL.
+    std::unordered_set<XrSpace> tracked_world_spaces_;
+    // When a locate of the game's (its views, or its head in a world space)
+    // was last moved to the frame's pose time by over-prediction dampening
+    // (steady clock, nanoseconds; 0: never), and whether its absence was said.
+    std::atomic<std::int64_t> dampened_locate_ns_{0};
+    mutable std::atomic<bool> dampening_unused_logged_{false};
+    void NoteDampenedLocate();
     // The time of the flight recorder's last `locspace` row (mutex_): an app
     // that locates VIEW space several times a frame records it once.
     XrTime last_locspace_time_{0};
@@ -2377,6 +2834,12 @@ class OpenXrLayer {
     XrTime cached_eye_offsets_display_time_{0};
     XrViewConfigurationType cached_eye_offsets_view_configuration_{XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
     std::optional<std::chrono::steady_clock::time_point> last_app_action_sync_time_;
+    bool app_synced_actions_{false};
+    // Serializes the startup private eye-gaze self-sync against the app's first
+    // xrSyncActions so an unlocked self-sync can never overtake the first app
+    // sync and deactivate app action sets. Lock order: eye_gaze_sync_mutex_ -> mutex_.
+    std::mutex eye_gaze_sync_mutex_;
+    std::atomic<bool> app_synced_actions_completed_{false};
     std::optional<std::chrono::steady_clock::time_point> last_eye_gaze_self_sync_time_;
     std::optional<std::chrono::steady_clock::time_point> last_app_action_sync_attempt_time_;
     std::optional<std::chrono::steady_clock::time_point> last_eye_gaze_self_sync_attempt_time_;
@@ -2482,9 +2945,17 @@ class OpenXrLayer {
     std::optional<std::chrono::steady_clock::time_point> quadviews_inset_motion_since_;
     std::unordered_map<XrSwapchain, SwapchainInfo> tracked_swapchains_;
     D3D11QuadViewsCompositor d3d11_quadviews_compositor_;
+    // Each four-view projection in an end-frame needs its own pair. A
+    // submitted swapchain always refers to its most recently released image.
+    std::deque<std::array<LayerSwapchainTarget, 2>> d3d12_quad_targets_;
+    bool d3d12_quad_failed_{false};
     D3D11FocusSharpen d3d11_focus_sharpen_;
 
     PFN_xrGetInstanceProcAddr next_get_instance_proc_addr_{nullptr};
+    void ClearNextInstanceFunctionsLocked();
+    void TeardownChildSessionResourcesLocked(std::unique_lock<std::mutex>& lock,
+                                             bool flush_runtime_releases,
+                                             std::string_view reason);
     PFN_xrGetInstanceProperties next_get_instance_properties_{nullptr};
     PFN_xrDestroyInstance next_destroy_instance_{nullptr};
     PFN_xrCreateSession next_create_session_{nullptr};
@@ -2515,6 +2986,8 @@ class OpenXrLayer {
     PFN_xrCreateActionSpace next_create_action_space_{nullptr};
     PFN_xrDestroySpace next_destroy_space_{nullptr};
     PFN_xrLocateSpace next_locate_space_{nullptr};
+    PFN_xrLocateSpaces next_locate_spaces_{nullptr};
+    PFN_xrLocateSpacesKHR next_locate_spaces_khr_{nullptr};
     PFN_xrPollEvent next_poll_event_{nullptr};
     PFN_xrLocateViews next_locate_views_{nullptr};
     PFN_xrStringToPath next_string_to_path_{nullptr};

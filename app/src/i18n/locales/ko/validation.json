@@ -28,6 +28,12 @@
     "aspect": "{field}은(는) {values}여야 합니다",
     "monitor": "{field}은(는) {max}자 이하의 텍스트여야 합니다"
   },
+  "cropFill": {
+    "style": "{field}은(는) helmet, visor, halo, color 또는 image여야 합니다",
+    "fit": "{field}은(는) stretch, cover 또는 contain이어야 합니다",
+    "tint": "{field}은(는) #RRGGBB와 같은 색상이어야 합니다",
+    "imagePath": "{field}은(는) D:\\Pictures\\visor.png와 같은 PNG 파일의 전체 경로여야 합니다"
+  },
   "binding": {
     "chordEmpty": "{field}에는 키가 하나 이상 포함되어야 합니다",
     "chordUnsupportedKey": "{field}에 지원되지 않는 키가 포함되어 있습니다: {key}",
@@ -71,10 +77,13 @@
   "version": "version은 {version}이어야 합니다",
   "warnings": {
     "turboFrameGenOverlap": "{targets}에 Turbo와 Frame Generation이 모두 켜져 있습니다. Frame Generation이 프레임 페이싱을 맡으며, Frame Generation이 실행되는 세션에서는 Turbo가 꺼진 상태로 유지됩니다.",
+    "cropQuadviewsOverlap": "{targets}에 Performance Crop과 Quadviews가 모두 켜져 있습니다. Direct3D 11 또는 12 게임에서는 Performance Crop이 주변 뷰를 잘라냅니다. 헤드셋 자체의 쿼드 뷰(Varjo)나 Quadviews가 켜진 다른 게임에서는 꺼진 상태로 유지됩니다.",
     "mirrorFillNoMonitorDefault": "안정화된 미러 창: 기본 프로필에서 \"모니터 채우기\"가 켜져 있지만 선택한 모니터가 없습니다. 모니터를 선택할 때까지 미러는 일반 창으로 열립니다.",
     "mirrorFillNoMonitorProfile": "안정화된 미러 창: {profile} 프로필에서 \"모니터 채우기\"가 켜져 있지만 선택한 모니터가 없습니다. 모니터를 선택할 때까지 미러는 일반 창으로 열립니다.",
     "moreApplications_other": "외 {count}개",
-    "applicationsWithoutProfile": "사용자 지정 프로필이 없는 애플리케이션"
+    "applicationsWithoutProfile": "사용자 지정 프로필이 없는 애플리케이션",
+    "cropDefaultProfile": "기본 프로필",
+    "cropFillImageMissing": "{targets}에서 Performance Crop 채우기가 내 그림으로 설정되어 있지만 선택한 PNG가 없습니다. 선택할 때까지 잘라낸 영역은 검게 유지됩니다."
   },
   "store": {
     "loadBlocked": "설정을 로드할 수 없으므로 디스크의 파일을 보존하기 위해 저장이 꺼져 있습니다: {error}. 파일을 수정한 후 VectorXR을 다시 열거나, 구성을 가져오거나, 기본값으로 초기화하십시오.",

@@ -29,7 +29,9 @@
     "layers": {
       "label": "OpenXR-Layer",
       "subtitle": "Reihenfolge impliziter Layer prüfen und verwalten",
-      "status": "System"
+      "status": "System",
+      "conflictCount_one": "{count} Konflikt",
+      "conflictCount_other": "{count} Konflikte"
     },
     "guides": {
       "label": "Anleitungen",
@@ -54,6 +56,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "Flüssigere Bewegung mit generierten Bildern"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "Weniger Pixel rendern durch Abschneiden der Bildränder"
+    },
+    "image": {
+      "label": "Schärfe & Farbe",
+      "subtitle": "Bild schärfen und Farben anpassen"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -80,7 +90,8 @@
     "debugExported": "Debuginformationen exportiert",
     "debugExportCanceled": "Debugexport abgebrochen",
     "debugExportFailed": "Debuginformationen konnten nicht exportiert werden",
-    "importInvalidJson": "Import fehlgeschlagen: Die Datei ist kein gültiges JSON"
+    "importInvalidJson": "Import fehlgeschlagen: Die Datei ist kein gültiges JSON",
+    "launchWithWindowsFailed": "Windows-Autostart konnte nicht aktualisiert werden"
   },
   "resetConfirm": "VectorXR auf Standardwerte zurücksetzen?\n\nDadurch werden alle gespeicherten Einstellungen, Einträge im Anwendungsregister, Profile und Erkennungsdaten der OpenXR-Anwendungen gelöscht. Dies kann nicht rückgängig gemacht werden.",
   "updates": {
@@ -244,5 +255,10 @@
   },
   "setupGuide": {
     "title": "Einrichtungsanleitung"
+  },
+  "layerConflictBanner": {
+    "title": "Möglicherweise inkompatible OpenXR-Ebenen erkannt:",
+    "openLayers": "OpenXR-Ebenen öffnen",
+    "dismiss": "Ausblenden"
   }
 }

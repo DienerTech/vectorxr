@@ -76,10 +76,10 @@ public:
         std::uint32_t count{};auto xr=api.images(s,0,&count,nullptr);
         if(XR_FAILED(xr)||!count){error="Vulkan image enumeration count XrResult="+std::to_string(xr);return false;}
         images.assign(count,{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
-        image_rows.assign(count,OsdBitmap::texture_height);staging_rows=OsdBitmap::texture_height;
+        image_rows.assign(count,TextureHeight());staging_rows=TextureHeight();
         xr=api.images(s,count,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
         if(XR_FAILED(xr)){error="Vulkan image enumeration XrResult="+std::to_string(xr);return false;}
-        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer.size=OsdBitmap::width*4*768;buffer.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;buffer.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer.size=static_cast<VkDeviceSize>(TextureWidth())*4*TextureHeight();buffer.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;buffer.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         if(!Check(vkCreateBuffer(binding.device,&buffer,nullptr,&staging),"vkCreateBuffer",error))return false;
         VkMemoryRequirements requirements{};vkGetBufferMemoryRequirements(binding.device,staging,&requirements);
         VkPhysicalDeviceMemoryProperties props{};memoryProperties(binding.physicalDevice,&props);
@@ -100,16 +100,20 @@ public:
         VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};return Check(vkCreateFence(binding.device,&fc,nullptr,&fence),"vkCreateFence",error);
     }
     OsdUpload Upload(std::uint32_t index,const OsdBitmap& b,std::string& error) override {
-        if(!b.Valid()){error="Invalid OSD bitmap bounds";return OsdUpload::Failed;}
+        if(!b.Valid()||TextureWidth()!=OsdBitmap::width||TextureHeight()!=OsdBitmap::texture_height){error="Invalid OSD bitmap bounds";return OsdUpload::Failed;}
+        return UploadRows(index,b.pixels.data(),b.height,error);
+    }
+    OsdUpload UploadRows(std::uint32_t index,const std::uint32_t* pixels,int height,std::string& error) override {
+        if(!pixels||height<1||height>TextureHeight()){error="Invalid image rows";return OsdUpload::Failed;}
         if(index>=images.size()||!images[index].image){error="Invalid Vulkan image index";return OsdUpload::Failed;}
         if(pending){auto r=vkGetFenceStatus(binding.device,fence);if(r==VK_NOT_READY)return OsdUpload::Busy;if(!Check(r,"vkGetFenceStatus",error))return OsdUpload::Failed;pending=false;}
         if(!Check(vkResetCommandPool(binding.device,pool,0),"vkResetCommandPool",error))return OsdUpload::Failed;
-        constexpr std::size_t pitch=OsdBitmap::width*4;
-        std::memcpy(mapped,b.pixels.data(),b.pixels.size()*4);
-        if(staging_rows>b.height)std::memset(static_cast<std::byte*>(mapped)+b.height*pitch,0,(staging_rows-b.height)*pitch);
-        staging_rows=b.height;
-        const auto rows=static_cast<std::uint32_t>(std::max(b.height,image_rows[index]));
-        image_rows[index]=b.height;
+        const std::size_t pitch=static_cast<std::size_t>(TextureWidth())*4;
+        std::memcpy(mapped,pixels,pitch*height);
+        if(staging_rows>height)std::memset(static_cast<std::byte*>(mapped)+height*pitch,0,(staging_rows-height)*pitch);
+        staging_rows=height;
+        const auto rows=static_cast<std::uint32_t>(std::max(height,image_rows[index]));
+        image_rows[index]=height;
         if(!coherent){VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};range.memory=memory;range.size=VK_WHOLE_SIZE;if(!Check(vkFlushMappedMemoryRanges(binding.device,1,&range),"vkFlushMappedMemoryRanges",error))return OsdUpload::Failed;}
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if(!Check(vkBeginCommandBuffer(commands,&begin),"vkBeginCommandBuffer",error))return OsdUpload::Failed;
@@ -117,7 +121,7 @@ public:
         barrier.oldLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=images[index].image;barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
         vkCmdPipelineBarrier(commands,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
-        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={OsdBitmap::width,rows,1};
+        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={static_cast<std::uint32_t>(TextureWidth()),rows,1};
         vkCmdCopyBufferToImage(commands,staging,images[index].image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
         barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

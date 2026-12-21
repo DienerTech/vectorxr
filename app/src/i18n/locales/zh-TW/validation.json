@@ -28,6 +28,12 @@
     "aspect": "{field} 必須是 {values}",
     "monitor": "{field} 必須是不超過 {max} 個字元的文字"
   },
+  "cropFill": {
+    "style": "{field} 必須是 helmet、visor、halo、color 或 image",
+    "fit": "{field} 必須是 stretch、cover 或 contain",
+    "tint": "{field} 必須是 #RRGGBB 這樣的顏色",
+    "imagePath": "{field} 必須是 PNG 檔案的完整路徑，例如 D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} 必須包含至少一個按鍵",
     "chordUnsupportedKey": "{field} 包含不支援的按鍵：{key}",
@@ -71,10 +77,13 @@
   "version": "version 必須等於 {version}",
   "warnings": {
     "turboFrameGenOverlap": "{targets} 同時開啟了 Turbo 與 Frame Generation。Frame Generation 會接管影格節奏；在執行 Frame Generation 的工作階段中，Turbo 會保持關閉。",
+    "cropQuadviewsOverlap": "{targets} 同時開啟了 Performance Crop 與 Quadviews。在 Direct3D 11 或 12 遊戲中，Performance Crop 會裁切周邊視圖。使用頭戴裝置內建的四視圖（Varjo）時，以及在其他開啟 Quadviews 的遊戲中，它會保持關閉。",
     "mirrorFillNoMonitorDefault": "防手震鏡像視窗：預設設定檔中已開啟「填滿螢幕」，但尚未選擇螢幕。在選擇螢幕之前，鏡像會以一般視窗開啟。",
     "mirrorFillNoMonitorProfile": "防手震鏡像視窗：設定檔 {profile} 中已開啟「填滿螢幕」，但尚未選擇螢幕。在選擇螢幕之前，鏡像會以一般視窗開啟。",
     "moreApplications_other": "另外 {count} 個",
-    "applicationsWithoutProfile": "沒有自訂設定檔的應用程式"
+    "applicationsWithoutProfile": "沒有自訂設定檔的應用程式",
+    "cropDefaultProfile": "預設設定檔",
+    "cropFillImageMissing": "{targets} 中的 Performance Crop 填滿設定為自己的圖片，但尚未選擇 PNG。在選擇之前，裁切區域保持黑色。"
   },
   "store": {
     "loadBlocked": "無法載入設定，因此已關閉儲存功能，以保留磁碟上的檔案：{error}。請修正檔案後重新開啟 VectorXR、匯入設定，或重設為預設值。",

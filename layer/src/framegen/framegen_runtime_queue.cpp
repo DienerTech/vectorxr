@@ -72,6 +72,7 @@ struct FrameGenQueueSubstitution::Impl {
         std::uint32_t releases{0};     // releases in `held_back`
         std::uint32_t held{0};         // acquired by the application, not released by it
         std::uint32_t image_count{0};  // as acquiring last said
+        std::uint32_t acquire_limit{0}; // tighter cap learned from runtime -37 (0 = image_count - 1)
         std::uint32_t direct_waits{0}; // waits not held back: an image was shown since
         bool shown_lazily{false};      // the frame showing it last did so lazily (Flush)
         bool runtime_released{false};  // the runtime got a release of it
@@ -172,12 +173,23 @@ struct FrameGenQueueSubstitution::Impl {
     // Forwards held-back calls from the oldest (holding `state.calls`).
     // A refused call stays at the front for retry. A later call cannot
     // overtake it in the runtime's acquisition order.
-    XrResult Forward(XrSwapchain swapchain, Swapchain& state, const Calls& next, Until until) {
+    XrResult Forward(XrSwapchain swapchain, Swapchain& state, const Calls& next, Until until,
+                     bool force_release = false) {
         if (state.held_back.empty()) return XR_SUCCESS;
         UINT64 done = released->GetCompletedValue();
-        // Without an enumerated count, one real release still guarantees room.
+        // OpenXR allows a runtime to keep one swapchain image (typically the
+        // latest released one for reprojection), capping simultaneous acquires
+        // at image_count - 1. Apply that preemptively for 3+ image swapchains;
+        // on 2-image swapchains (e.g. shown-lazily UI quads), keep allowing the
+        // 2nd acquire so Wait() can run its unlocked CPU wait (2026-11-01), and
+        // fall back to acquire_limit = 1 via the -37 flush-and-retry path if the
+        // runtime reserves one image. Without an enumerated count, one real
+        // release still guarantees room (audit 2.3b).
+        const std::uint32_t safe_limit = state.image_count > 2 ? state.image_count - 1 : state.image_count;
+        const std::uint32_t limit =
+            state.acquire_limit && (!safe_limit || state.acquire_limit < safe_limit) ? state.acquire_limit : safe_limit;
         bool needs_release = until == Until::kAcquire && state.releases &&
-                             (!state.image_count || state.runtime_acquired.size() >= state.image_count);
+                             (force_release || !limit || state.runtime_acquired.size() >= limit);
         XrResult result = XR_SUCCESS;
         while (!state.held_back.empty()) {
             const Call call = state.held_back.front();
@@ -398,7 +410,19 @@ XrResult FrameGenQueueSubstitution::Acquire(XrSwapchain swapchain, std::uint32_t
     }
     const XrResult forwarded = impl_->Forward(swapchain, *state, next, Impl::Until::kAcquire);
     if (XR_FAILED(forwarded)) return forwarded;
-    const XrResult result = next.acquire(swapchain, info, index);
+    XrResult result = next.acquire(swapchain, info, index);
+    if (result == XR_ERROR_CALL_ORDER_INVALID && state->releases > 0) {
+        // Runtimes that reserve more than one image (e.g. image_count - 2)
+        // refuse the acquire with -37. Record the observed cap, flush one
+        // held-back release in FIFO order, and retry once (audit 2.3b).
+        const auto observed = static_cast<std::uint32_t>(state->runtime_acquired.size());
+        if (!state->acquire_limit || observed < state->acquire_limit) {
+            state->acquire_limit = observed;
+        }
+        const XrResult retried_flush = impl_->Forward(swapchain, *state, next, Impl::Until::kAcquire, true);
+        if (XR_FAILED(retried_flush)) return retried_flush;
+        result = next.acquire(swapchain, info, index);
+    }
     if (XR_SUCCEEDED(result)) {
         ++state->held;
         state->runtime_acquired.push_back(index ? *index : Impl::kUnknownImage);

@@ -1152,6 +1152,102 @@ void TestDepthFormats(Game& game) {
     Check(GameRuns(game), "the game's device works after the depth formats");
 }
 
+// E2-4a: Queueing >2 unsubmitted depth releases on one triple-buffered swapchain
+// (which has a 2-slot staging twin pool) before Released() drains them must not
+// overwrite an in-flight staging twin with a newer release's data.
+void TestStagingPoolNoOverwriteOverTwoReleases(Game& game) {
+    GameDepthDraw draw(game);
+    D3D11Bridge bridge;
+    Session session(game.device.Get());
+    BeginBridge(game, bridge, session);
+    ID3D12Device* device = BridgeDevice(bridge);
+    constexpr std::uint32_t kWidth = 32;
+    constexpr std::uint32_t kHeight = 32;
+    MakeRuntimeDepthImages(device, 3, kWidth, kHeight, DXGI_FORMAT_D32_FLOAT, 1);
+    const XrSwapchain swapchain = Handle(0xe24a);
+    std::string reason;
+    Check(bridge.AddSwapchain(swapchain, DepthSwapchainInfo(DXGI_FORMAT_D32_FLOAT, kWidth, kHeight, 1), FakeEnumerate,
+                              reason),
+          "E2-4a: depth swapchain accepted: " + reason);
+    const std::vector<ID3D11Texture2D*> images = bridge.Images(swapchain);
+    Check(images.size() == 3, "E2-4a: three depth images");
+
+    // Acquire and draw three distinct frames on images 0, 1, 2, queueing all 3
+    // pending releases before StageReleases() and Released() run.
+    std::array<std::vector<std::uint32_t>, 3> expected;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        bridge.Acquired(swapchain, i);
+        draw.Draw(game, images[i], DXGI_FORMAT_D32_FLOAT, 0, i + 1);
+        expected[i] = ReadGameDepth(game, images[i], 0);
+        bridge.ReleaseCalled(swapchain);
+    }
+    bridge.StageReleases(swapchain);
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        Check(bridge.Released(swapchain), "E2-4a: release " + std::to_string(i) + " submitted");
+    }
+    Check(bridge.WaitIdle(10000), "E2-4a: bridge queue finishes");
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const DepthCompare cmp =
+            CompareDepth(expected[i], ReadRuntimeDepth(device, i, DXGI_FORMAT_R32_TYPELESS, 0), DXGI_FORMAT_R32_TYPELESS);
+        Check(cmp.wrong == 0, "E2-4a: runtime image " + std::to_string(i) + " was overwritten by staging pool (" +
+                                  std::to_string(cmp.wrong) + " texels wrong, " + cmp.first_wrong + ")");
+    }
+    CheckClean(bridge, game, "E2-4a staging pool");
+    Check(bridge.RemoveSwapchain(swapchain), "E2-4a remove swapchain");
+    bridge.End();
+    std::cout << "E2-4a staging pool no-overwrite (>2 unsubmitted releases): ok\n";
+}
+
+// E2-4b: A failed D3D11 context11->Signal in either single Stage() or batched
+// StageReleases() must not enqueue a D3D12 queue->Wait on an unsignaled fence
+// value (which would strand the bridge queue indefinitely).
+void TestSignalFailureDoesNotStrandQueue(Game& game) {
+    D3D11Bridge bridge;
+    Session session(game.device.Get());
+    BeginBridge(game, bridge, session);
+    ID3D12Device* device = BridgeDevice(bridge);
+    MakeRuntimeImages(device, 2, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    const XrSwapchain swapchain = Handle(0xe24b);
+    std::string reason;
+    Check(bridge.AddSwapchain(swapchain, ColorInfo(32, 32), FakeEnumerate, reason), "E2-4b: color swapchain: " + reason);
+    const std::vector<ID3D11Texture2D*> images = bridge.Images(swapchain);
+    const std::array<std::uint8_t, 4> red{210, 30, 30, 255};
+    const std::array<std::uint8_t, 4> green{30, 210, 30, 255};
+    const std::array<std::uint8_t, 4> blue{30, 30, 210, 255};
+
+    // 1. Batched StageReleases() Signal failure.
+    bridge.Acquired(swapchain, 0);
+    Clear(game, images[0], red);
+    bridge.ReleaseCalled(swapchain);
+    bridge.SetFailNextSignalForTest(true);
+    bridge.StageReleases(swapchain);
+    const bool batch_ok = bridge.Released(swapchain);
+    Check(!batch_ok, "E2-4b: batched release with failed Signal must skip copy and return false");
+    Check(bridge.WaitIdle(1500), "E2-4b: D3D12 bridge queue stranded on unsignaled batch fence value");
+
+    // 2. Single Stage() Signal failure inside Released().
+    bridge.Acquired(swapchain, 1);
+    Clear(game, images[1], green);
+    bridge.SetFailNextSignalForTest(true);
+    const bool single_ok = bridge.Released(swapchain);
+    Check(!single_ok, "E2-4b: single release with failed Signal must skip copy and return false");
+    Check(bridge.WaitIdle(1500), "E2-4b: D3D12 bridge queue stranded on unsignaled single fence value");
+
+    // 3. Subsequent normal release still copies cleanly.
+    bridge.Acquired(swapchain, 0);
+    Clear(game, images[0], blue);
+    Check(bridge.Released(swapchain), "E2-4b: subsequent release after Signal failures must succeed");
+    Check(bridge.WaitIdle(5000), "E2-4b: queue finishes subsequent release");
+    Check(Near(ReadRuntimeImage(device, 0), blue), "E2-4b: runtime image holds subsequent release");
+    Check(g_log.size() == 1 && Contains(g_log[0], "signalling the written fence"),
+          "E2-4b: expected one-shot signal failure log line");
+    g_log.clear();
+    CheckClean(bridge, game, "E2-4b signal failure");
+    Check(bridge.RemoveSwapchain(swapchain), "E2-4b remove swapchain");
+    bridge.End();
+    std::cout << "E2-4b Signal HRESULT failure handling (single + batched): ok\n";
+}
+
 // A game still holding its depth image as the depth target at release (it
 // draws, then releases without unbinding), with compute state of its own
 // bound: the copy reads the depth all the same, and the game's depth target
@@ -2558,7 +2654,7 @@ void TestUnmatched(Game& game) {
     const XrSwapchain swapchain = Handle(0x80);
     std::string reason;
     Check(bridge.AddSwapchain(swapchain, ColorInfo(16, 16), FakeEnumerate, reason), "bridged: " + reason);
-    bridge.Released(swapchain);
+    Check(!bridge.Released(swapchain), "an unmatched release copies nothing");
     bridge.Acquired(swapchain, 1);
     bridge.Abandoned(swapchain);
     const std::string summary = bridge.Summary();
@@ -2849,6 +2945,17 @@ int main(int argc, char** argv) {
         std::cout << "skipped: `hw` needs a hardware adapter (the default adapter renders on the processor)\n";
         return kSkip;
     }
+    const char* only = std::getenv("BRIDGE_TEST_ONLY");
+    if (only && std::string(only) == "exp2-e24a") {
+        TestStagingPoolNoOverwriteOverTwoReleases(game);
+        g_runtime_images.clear();
+        return 0;
+    }
+    if (only && std::string(only) == "exp2-e24b") {
+        TestSignalFailureDoesNotStrandQueue(game);
+        g_runtime_images.clear();
+        return 0;
+    }
     TestBegin(game);
     TestSessionGraphics(game, hardware);
     TestCreateInfo();
@@ -2863,6 +2970,8 @@ int main(int argc, char** argv) {
     TestResolve(game);
     TestArray(game);
     TestDepthFormats(game);
+    TestStagingPoolNoOverwriteOverTwoReleases(game);
+    TestSignalFailureDoesNotStrandQueue(game);
     TestDepthStillBound(game);
     TestDepthKeepsGameState(game);
     TestDepthCopyHoldsContext(game);

@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "裁掉每隻眼睛視野中很少注視的邊緣，讓遊戲算繪更小、像素更少的影像。依遊戲設定，並比較影格速率。",
+  "restartNote": "在下次啟動遊戲時生效。",
+  "restartToApply": {
+    "label": "重新啟動遊戲以套用：",
+    "body": "{label}遊戲在啟動時決定影像尺寸，因此開啟或關閉 Performance Crop 以及本頁上的每項變更，都會在下次啟動時生效。"
+  },
+  "notes": {
+    "title": "使用前須知",
+    "summary": "黑邊、HUD 被裁切以及何時有效",
+    "borders": {
+      "label": "黑邊。",
+      "body": "{label}裁掉的邊緣在頭戴裝置中顯示為黑色，兩側和上下能看到的範圍會變小。如感到不適請休息。"
+    },
+    "hud": {
+      "label": "HUD 被裁切。",
+      "body": "{label}靠近視野邊緣的 HUD 元素和儀表可能會被裁掉。"
+    },
+    "fps": {
+      "label": "不保證提升 FPS。",
+      "body": "{label}只有當遊戲依 VectorXR 要求的較小尺寸算繪，且影格速率受 GPU 限制時才有幫助。"
+    },
+    "quadviews": {
+      "label": "與 Quadviews 同時使用。",
+      "body": "{label}在由 VectorXR 自行產生四視圖的 Direct3D 11 或 12 遊戲中，Performance Crop 會裁切周邊視圖，焦點視圖會保持在裁切區域之內。使用頭戴裝置內建的四視圖（Varjo）時，以及在其他開啟 Quadviews 的遊戲中，它會保持關閉。"
+    },
+    "runtime": {
+      "label": "執行階段支援。",
+      "body": "{label}需要允許變更視野的 OpenXR 執行階段。"
+    },
+    "conflicts": {
+      "label": "其他視野層。",
+      "body": "{label}只要已載入 OpenXR-Layer-crop-fov，Performance Crop 就會保持關閉。與 Quad-Views-Foveated 一起使用時，在 Direct3D 11 遊戲中，如果該層在層順序中位於 VectorXR 之上，或其設定變更了視野，Performance Crop 也會保持關閉。使用 OpenXR Toolkit 時，請關閉其視野覆寫：兩次視野變更會疊加。如果 OpenXR Toolkit 在層順序中位於 VectorXR 之下，其注視點渲染和升頻會作用於未裁切的影像，渲染尺寸會被縮小兩次：請將它放在 VectorXR 之上，或關閉這些功能。"
+    }
+  },
+  "status": {
+    "heading": "執行中的遊戲",
+    "unavailable": "執行階段狀態暫時無法使用。",
+    "noSession": "沒有執行中的 VR 應用程式"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "已生效 · 影像較小",
+    "fullSize": "已開啟，但遊戲保留了全尺寸影像",
+    "pending": "正在等待遊戲的影像",
+    "immutable": "無法使用：執行階段固定了視野",
+    "noQuery": "未套用：遊戲從未要求檢視尺寸",
+    "quadviews": "已關閉：不適用於此遊戲的四視圖",
+    "layerConflict": "已關閉：已載入另一個視野層",
+    "restart": "重新啟動遊戲以套用",
+    "notStereo": "已關閉：遊戲未算繪立體檢視",
+    "off": "關閉",
+    "needsLayer": "需要更新後的 VectorXR 層",
+    "unknown": "狀態無法使用"
+  },
+  "defaultProfile": {
+    "heading": "預設設定檔",
+    "appliesTo": "適用於沒有已啟用自訂設定檔的遊戲",
+    "toggleOn": "預設設定檔已開啟",
+    "toggleOff": "預設設定檔已關閉",
+    "offNote": "對沒有自訂設定檔的遊戲關閉。下方的自訂設定檔仍會為其遊戲開啟。",
+    "onWarning": {
+      "label": "對每個沒有自訂設定檔的遊戲開啟，",
+      "body": "{label}包括 HUD 靠近邊緣的遊戲。較安全的做法是保持關閉，並為每個已檢查的遊戲新增設定檔。"
+    }
+  },
+  "customProfiles": {
+    "heading": "自訂設定檔",
+    "description": "依遊戲開啟 Performance Crop。第一個符合的已啟用設定檔優先。",
+    "add": "新增設定檔",
+    "empty": "還沒有自訂設定檔。新增設定檔以為某個遊戲開啟 Performance Crop。",
+    "duplicateApplication": "{application} 已被設定檔 {profile} 指定。第一個啟用的設定檔優先。"
+  },
+  "summary": {
+    "kept": "{width}% × {height}%",
+    "none": "不裁切"
+  },
+  "fields": {
+    "presets": {
+      "heading": "預設組合",
+      "intro": "作為起點；在下方調整各邊緣。",
+      "buttonTitle": "設定上、下和外側邊緣",
+      "mild": "輕度",
+      "cockpit": "座艙",
+      "simRacing": "模擬賽車"
+    },
+    "edges": "裁切的邊緣",
+    "percentOfImage": "裁掉的眼睛影像百分比",
+    "valueLabel": "{edge}，百分比",
+    "top": {
+      "label": "上",
+      "help": "從雙眼影像的頂部裁掉。"
+    },
+    "bottom": {
+      "label": "下",
+      "help": "從雙眼影像的底部裁掉。"
+    },
+    "vertical": {
+      "label": "上和下",
+      "help": "從雙眼影像的頂部和底部裁掉相同的量。"
+    },
+    "linked": {
+      "label": "連動上下",
+      "help": "一個控制項同時設定上和下。開啟時，下會設為上的值。"
+    },
+    "outer": {
+      "label": "外側邊緣",
+      "help": "從左眼的左邊緣和右眼的右邊緣裁掉。"
+    },
+    "advanced": "進階",
+    "inner": {
+      "label": "鼻側",
+      "help": "從每隻眼睛靠近鼻子的內側邊緣裁掉。雙眼都看得到這個區域，請謹慎裁切。"
+    },
+    "result": {
+      "heading": "結果",
+      "kept": "保留的影像：寬 {width}% × 高 {height}%",
+      "pixels": "估計算繪像素：{percent}%",
+      "note": "相對於完整的眼睛影像，前提是遊戲依 VectorXR 要求的尺寸算繪。",
+      "diagram": "每隻眼睛影像保留的區域",
+      "leftEye": "左眼",
+      "rightEye": "右眼"
+    }
+  },
+  "fill": {
+    "heading": "填滿裁切區域",
+    "intro": "在裁掉的區域顯示圖像而不是黑色：頭盔、面罩邊框、賽車 Halo、純色或你自己的圖片。",
+    "live": "遊戲執行時生效",
+    "toggleOn": "填滿已開啟",
+    "toggleOff": "填滿已關閉",
+    "offNote": "關閉：裁切區域顯示為黑色。",
+    "style": {
+      "legend": "圖像",
+      "helmet": {
+        "label": "頭盔",
+        "description": "頭盔的開口：視野周圍一圈明亮的邊緣，外側是較暗的外殼。"
+      },
+      "visor": {
+        "label": "面罩",
+        "description": "深色的面罩邊框，視野周圍有一條亮線，下方有肋條。"
+      },
+      "halo": {
+        "label": "賽車 Halo",
+        "description": "深色的座艙，Halo 橫桿呈拱形跨過視野上方。"
+      },
+      "color": {
+        "label": "純色",
+        "description": "只顯示色調顏色。"
+      },
+      "image": {
+        "label": "自己的圖片",
+        "description": "你自己的 PNG 檔案，鋪滿雙眼的整個視野。"
+      }
+    },
+    "tint": {
+      "label": "色調",
+      "help": "與圖像的顏色相乘。白色保持原樣。",
+      "colorAria": "色調顏色",
+      "hexAria": "十六進位色調顏色，例如 #FFFFFF"
+    },
+    "opacity": {
+      "label": "不透明度",
+      "help": "圖像在裁切區域的黑色之上顯示的程度。"
+    },
+    "brightness": {
+      "label": "亮度",
+      "help": "100 保持圖像原樣；200 為兩倍。"
+    },
+    "softness": {
+      "label": "邊緣柔和度",
+      "help": "圖像在距離遊戲畫面多遠處從黑色中漸顯。為 0 時緊貼邊緣開始。"
+    },
+    "rounding": {
+      "label": "圓角程度",
+      "help": "開口的四角有多圓。0 為裁切後的矩形，100 為橢圓。遊戲仍然算繪矩形；填充會蓋住它的四角。",
+      "needsFill": "圓角需要開啟填充：黑色邊框沒有可以變圓的地方。"
+    },
+    "valueLabel": "{name}，百分比",
+    "image": {
+      "title": "圖片檔案",
+      "none": "尚未選擇圖片",
+      "choose": "選擇 PNG…",
+      "clear": "清除",
+      "pickerFailed": "無法開啟檔案選擇器。",
+      "notPng": "圖片必須是 PNG 檔案。"
+    },
+    "fit": {
+      "legend": "調整方式",
+      "stretch": {
+        "label": "延展",
+        "description": "圖片的邊緣與視野的邊緣對齊；比例可能改變。"
+      },
+      "cover": {
+        "label": "覆蓋",
+        "description": "保持圖片比例並覆蓋整個視野；圖片的一部分會被裁掉。"
+      },
+      "contain": {
+        "label": "完整顯示",
+        "description": "保持圖片比例並完整顯示；旁邊為黑色。"
+      }
+    },
+    "preview": {
+      "heading": "預覽",
+      "diagram": "每隻眼睛影像保留區域周圍的填滿",
+      "note": "以一般頭戴裝置為例。在 VR 中，圖像會跟隨你自己頭戴裝置的視野。",
+      "placeholder": "{file} 會顯示在頭戴裝置中；預覽顯示的是替代圖樣。",
+      "noPicture": "尚未選擇圖片：裁切區域保持黑色。"
+    },
+    "notes": {
+      "live": "變更會在遊戲執行時生效，不需要重新啟動。",
+      "cropOnly": "只有在 Performance Crop 套用到遊戲時才會顯示。",
+      "layer": "它是 VectorXR 自己的圖層，環繞遊戲畫面，並混合疊加在其上，在遊戲畫面所在位置留有開口，重投影時會隨遊戲畫面一起移動，因此不會出現在螢幕擷取畫面或鏡像視窗中，銳利化與色彩也不會改變它。"
+    }
+  }
+}

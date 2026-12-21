@@ -43,6 +43,11 @@
       "observed_one": "{count} aplicativo OpenXR observado.",
       "observed_other": "{count} aplicativos OpenXR observados.",
       "none": "Nenhum aplicativo OpenXR foi observado ainda."
+    },
+    "layerConflicts": {
+      "label": "Camadas OpenXR em conflito",
+      "detail_one": "{count} camada OpenXR potencialmente em conflito está ativada ({layers}). Verifique a página Camadas OpenXR.",
+      "detail_other": "{count} camadas OpenXR potencialmente em conflito estão ativadas ({layers}). Verifique a página Camadas OpenXR."
     }
   },
   "overall": {

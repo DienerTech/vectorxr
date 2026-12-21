@@ -40,6 +40,10 @@
       "label": "應用程式探索",
       "observed_other": "已偵測到 {count} 個 OpenXR 應用程式。",
       "none": "尚未偵測到任何 OpenXR 應用程式。"
+    },
+    "layerConflicts": {
+      "label": "存在衝突的 OpenXR 層",
+      "detail_other": "已啟用 {count} 個可能衝突的 OpenXR 層（{layers}）。請查看 OpenXR 層頁面。"
     }
   },
   "overall": {

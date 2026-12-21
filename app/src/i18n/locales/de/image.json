@@ -1,0 +1,113 @@
+{
+  "title": "Schärfe & Farbe",
+  "intro": "Schärft das Bild des Spiels und passt Helligkeit, Kontrast, Sättigung und Farbbalance an, bevor es das Headset erreicht. Stelle es für alle Spiele oder pro Spiel ein.",
+  "liveNote": "Änderungen wirken in einem laufenden Spiel, sobald du speicherst; kein Neustart nötig.",
+  "notes": {
+    "title": "Gut zu wissen",
+    "summary": "Unterstützte Spiele, Kosten und Frame Generation",
+    "support": {
+      "label": "Unterstützte Spiele.",
+      "body": "{label} Funktioniert in Spielen mit D3D11 und D3D12. Spiele mit Vulkan werden noch nicht unterstützt."
+    },
+    "cost": {
+      "label": "Geringe Kosten.",
+      "body": "{label} Braucht pro Auge etwas GPU-Zeit und Videospeicher, solange eine Einstellung nicht neutral ist. Ist jede Einstellung neutral, läuft nichts."
+    },
+    "framegen": {
+      "label": "Mit Frame Generation.",
+      "body": "{label} Das Bild wird geschärft und farblich angepasst, bevor Frame Generation es bekommt. So passen echte und generierte Bilder zusammen, und das Bild bleibt gleich, wenn Frame Generation pausiert oder in Bereitschaft ist. Wo Frame Generation die Ansichten von Quadviews selbst zusammensetzt, wendet es dasselbe Schärfen und dieselben Farbeinstellungen auf die zusammengesetzten Augenbilder an."
+    },
+    "osd": {
+      "label": "Bildschirmanzeige.",
+      "body": "{label} Die Bildschirmanzeige wird nicht verändert."
+    },
+    "screenshots": {
+      "label": "Screenshots.",
+      "body": "{label} Screenshots speichern das bearbeitete Bild."
+    }
+  },
+  "status": {
+    "heading": "Laufende Spiele",
+    "unavailable": "Der Runtime-Status ist vorübergehend nicht verfügbar.",
+    "noSession": "Keine VR-Anwendung läuft"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Aktiv",
+    "pending": "Warte auf das erste Bild",
+    "framegen": "Durch Frame Generation angewendet",
+    "framegenNoSharpening": "Farbe durch Frame Generation angewendet · kein Schärfen",
+    "unsupported": "Mit der Grafik-API dieses Spiels nicht unterstützt",
+    "failed": "Fehlgeschlagen · das eigene Bild des Spiels wird gezeigt",
+    "off": "Aus",
+    "needsLayer": "Benötigt den aktualisierten VectorXR-Layer",
+    "unknown": "Status nicht verfügbar"
+  },
+  "defaultProfile": {
+    "heading": "Standardprofil",
+    "appliesTo": "Gilt für Spiele ohne aktiviertes eigenes Profil",
+    "toggleOn": "Standardprofil an",
+    "toggleOff": "Standardprofil aus",
+    "offNote": "Aus für Spiele ohne eigenes Profil. Eigene Profile unten schalten es für ihre Spiele trotzdem ein."
+  },
+  "customProfiles": {
+    "heading": "Eigene Profile",
+    "description": "Stelle Schärfe und Farbe pro Spiel ein. Das erste aktivierte passende Profil gewinnt.",
+    "add": "Profil hinzufügen",
+    "empty": "Noch keine eigenen Profile. Füge ein Profil hinzu, um Schärfe und Farbe für ein Spiel einzustellen.",
+    "duplicateApplication": "{application} wird bereits von Profil {profile} verwendet. Das erste aktive Profil gewinnt."
+  },
+  "summary": {
+    "none": "Keine Wirkung",
+    "sharpening": "Schärfe {value}",
+    "color": "Farbe angepasst",
+    "both": "Schärfe {value} · Farbe angepasst"
+  },
+  "fields": {
+    "neutralNote": "Alles ist neutral: Das Bild bleibt unverändert, und nichts läuft.",
+    "scaleNote": "Jede Einstellung reicht von 0 bis 100.",
+    "resetAll": "Alle zurücksetzen",
+    "resetAllTitle": "Setzt jede Einstellung auf neutral zurück",
+    "resetSetting": "{setting} zurücksetzen",
+    "valueLabel": "{setting}, 0 bis 100",
+    "sharpening": {
+      "heading": "Schärfen"
+    },
+    "sharpness": {
+      "label": "Schärfe",
+      "help": "Kontrastadaptives Schärfen. 0 ist aus, 100 am stärksten.",
+      "off": "Aus"
+    },
+    "frameGenNote": "Funktioniert auch mit Frame Generation, auch dort, wo es die Ansichten von Quadviews selbst zusammensetzt.",
+    "sharpeningUnavailable": "In {application} wird gerade nicht geschärft: {reason}",
+    "sharpeningUnavailableNoReason": "In {application} wird gerade nicht geschärft.",
+    "color": {
+      "heading": "Farbe"
+    },
+    "brightness": {
+      "label": "Helligkeit",
+      "help": "50 ist unverändert. Niedriger macht das Bild dunkler, höher heller."
+    },
+    "contrast": {
+      "label": "Kontrast",
+      "help": "50 ist unverändert. 0 halbiert den Kontrast, 100 verdoppelt ihn."
+    },
+    "saturation": {
+      "label": "Sättigung",
+      "help": "50 ist unverändert. 0 ist Graustufen, 100 verdoppelt die Farbe."
+    },
+    "balance": {
+      "heading": "Farbbalance",
+      "help": "Die Stärke jedes Farbkanals. 50 ist unverändert; 0 ist die Hälfte, 100 das Anderthalbfache."
+    },
+    "gainRed": {
+      "label": "Rot"
+    },
+    "gainGreen": {
+      "label": "Grün"
+    },
+    "gainBlue": {
+      "label": "Blau"
+    }
+  }
+}

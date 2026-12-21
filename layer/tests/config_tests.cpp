@@ -22,6 +22,10 @@
 #include "depthxr/framegen_plan.h"
 #include "depthxr/input_devices.h"
 #include "depthxr/logger.h"
+#include "depthxr/image_postfx.h"
+#include "depthxr/crop_fill.h"
+#include "depthxr/api_layer_manifests.h"
+#include "depthxr/performance_crop.h"
 #include "depthxr/pivot_routing.h"
 #include "depthxr/pivot_step.h"
 #include "depthxr/pivot_view.h"
@@ -1507,6 +1511,194 @@ void TestFrameGenEyePrediction() {
            "quadratic with two frames moves the eye at its last velocity");
 }
 
+// Over-prediction dampening's pure parts: the pose time, the strength's
+// slew, and the table that answers a display time with its pose time.
+void TestFrameGenPoseTime() {
+    using depthxr::FrameGenDampeningSlew;
+    using depthxr::FrameGenPoseTime;
+    using depthxr::FrameGenPoseTimes;
+    const std::int64_t app = 1'044'444'444;
+    const std::int64_t native = 1'011'111'111;
+    Expect(FrameGenPoseTime(app, native, 0.0) == app, "Dampening 0 should leave the display time");
+    Expect(FrameGenPoseTime(app, native, 1.0) == native, "Dampening 100 should give the runtime's own time");
+    Expect(FrameGenPoseTime(app, native, 0.5) == app - (app - native + 1) / 2,
+           "Dampening 50 should take half the lead back");
+    Expect(FrameGenPoseTime(app, native, 7.0) == native && FrameGenPoseTime(app, native, -1.0) == app &&
+               FrameGenPoseTime(app, native, std::nan("")) == app,
+           "The strength should clamp to 0..1");
+    Expect(FrameGenPoseTime(app, app + 5, 1.0) == app && FrameGenPoseTime(app, app, 1.0) == app &&
+               FrameGenPoseTime(app, 0, 1.0) == app,
+           "No lead (or no runtime time) should leave the display time");
+    std::int64_t before = app;
+    for (int percent = 0; percent <= 100; ++percent) {
+        const std::int64_t pose = FrameGenPoseTime(app, native, percent / 100.0);
+        Expect(pose <= before && pose >= native && pose <= app,
+               "The pose time should fall monotonically with the strength, within the lead");
+        before = pose;
+    }
+    // The slew: 5 points a frame, either way, never past the target.
+    double strength = 0.0;
+    int frames = 0;
+    while (strength < 1.0 && frames < 100) {
+        const double next = FrameGenDampeningSlew(strength, 1.0);
+        Expect(next > strength && next - strength <= 0.05 + 1e-12, "The strength should rise at most 5 points a frame");
+        strength = next;
+        ++frames;
+    }
+    Expect(frames == 20 && strength == 1.0, "0 to 100 should take 20 frames (" + std::to_string(frames) + ")");
+    Expect(std::abs(FrameGenDampeningSlew(1.0, 0.0) - 0.95) < 1e-12 && FrameGenDampeningSlew(0.03, 0.0) == 0.0 &&
+               FrameGenDampeningSlew(0.48, 0.5) == 0.5 && FrameGenDampeningSlew(0.5, 0.5) == 0.5,
+           "The strength should fall 5 points a frame and stop at its target");
+    Expect(FrameGenDampeningSlew(0.2, 3.0) == 0.25 && FrameGenDampeningSlew(std::nan(""), 1.0) == 0.05 &&
+               FrameGenDampeningSlew(0.2, 0.9, 0.0) == 0.9,
+           "The slew should clamp its inputs, and step at once without a step");
+
+    // The table.
+    FrameGenPoseTimes times;
+    const std::int64_t period = 22'222'222; // reported (2x at 90 Hz)
+    Expect(times.For(app) == app && !times.Shifts(), "An empty table should answer the time asked");
+    times.Add(app, app - 5'000'000, period);
+    Expect(times.Shifts() && times.For(app) == app - 5'000'000, "A time told should answer its pose time");
+    Expect(times.For(app) == times.For(app), "The same time should have the same answer");
+    // MSFS asks one reported period on: moved back as far.
+    Expect(times.For(app + period) == app + period - 5'000'000 && times.For(app + period / 2) == app + period / 2 - 5'000'000 &&
+               times.For(app + period + period / 4) == app + period + period / 4 - 5'000'000 &&
+               times.For(app - period / 4) == app - period / 4 - 5'000'000,
+           "A time up to one reported period on (and a little either side) should be moved as far as the frame");
+    // Not this frame's: a head asked "now" (a frame or more before the time
+    // told), the frame after next, anything far away.
+    Expect(times.For(app - period / 4 - 1) == app - period / 4 - 1 && times.For(app - period) == app - period &&
+               times.For(app - 2 * period) == app - 2 * period &&
+               times.For(app + period + period / 4 + 1) == app + period + period / 4 + 1 &&
+               times.For(app + 2 * period) == app + 2 * period && times.For(5) == 5,
+           "A time before the frame's or more than a period after it should be answered as it is");
+    Expect(depthxr::FrameGenPoseTimeNear(app + period, app, period) && !depthxr::FrameGenPoseTimeNear(app + period, app, 0) &&
+               !depthxr::FrameGenPoseTimeNear(app - period, app, period),
+           "Near is the frame's own period, forward");
+    // A second answer for a time already told never replaces the first.
+    times.Add(app, app - 9'000'000, period);
+    Expect(times.For(app) == app - 5'000'000, "A time told twice should keep its first pose time");
+    // The nearest frame's offset; the older of two as near.
+    times.Add(app + period, app + period - 7'000'000, period);
+    Expect(times.For(app + period) == app + period - 7'000'000 && times.For(app + period + 10) == app + period + 10 - 7'000'000 &&
+               times.For(app + 10) == app + 10 - 5'000'000 && times.For(app + period / 2) == app + period / 2 - 5'000'000,
+           "A near time should take the nearest frame's offset (the older frame's when as near)");
+    // Eight are kept: the ninth drops the oldest.
+    for (int i = 2; i <= 8; ++i) {
+        times.Add(app + i * period, app + i * period - 1'000'000 * i, period);
+    }
+    Expect(times.Size() == FrameGenPoseTimes::kKept && times.For(app) == app &&
+               times.For(app + period) == app + period - 7'000'000 &&
+               times.For(app + 8 * period) == app + 8 * period - 8'000'000,
+           "The table should keep the newest eight frames (a dropped frame's time is before every frame kept)");
+    // Frames told their own time (strength back at 0) shift nothing.
+    FrameGenPoseTimes plain;
+    plain.Add(app, app, period);
+    Expect(!plain.Shifts() && plain.For(app + 3) == app + 3, "Frames located at the time told should shift nothing");
+    times.Clear();
+    Expect(times.Size() == 0 && !times.Shifts() && times.For(app) == app, "A cleared table should answer the time asked");
+}
+
+// The pose probe's meter: rendered pose against located pose, the part of
+// the error along the head's own motion, its change frame to frame, and the
+// window's percentiles.
+void TestFrameGenPredictionMeter() {
+    using depthxr::FrameGenHeadPose;
+    using depthxr::FrameGenPredictionError;
+    using depthxr::FrameGenPredictionMeter;
+    const double kPi = 3.14159265358979323846;
+    const auto yaw = [&](double degrees) {
+        const double half = degrees * kPi / 360.0;
+        return std::array<double, 4>{0.0, std::sin(half), 0.0, std::cos(half)};
+    };
+    const auto close_to = [](double a, double b, double tolerance = 1e-6) { return std::abs(a - b) <= tolerance; };
+    const std::int64_t frame = 22'222'222;
+    FrameGenPredictionMeter meter;
+    // The head turns 1 degree a frame (45 deg/s) and moves 2 mm a frame along
+    // x; the game rendered 0.3 degrees and 0.5 mm past it each frame.
+    for (int i = 0; i < 10; ++i) {
+        const FrameGenHeadPose located{{0.002 * i, 1.6, 0.0}, yaw(1.0 * i)};
+        const FrameGenHeadPose rendered{{0.002 * i + 0.0005, 1.6, 0.0}, yaw(1.0 * i + 0.3)};
+        const FrameGenPredictionError error = meter.Add(1'000'000'000 + i * frame, rendered, located, i > 0);
+        Expect(close_to(error.degrees, 0.3) && close_to(error.millimeters, 0.5), "The error should be the turn and distance between the poses");
+        if (i == 0) {
+            Expect(!error.ahead_degrees && !error.ahead_millimeters && !error.jitter_degrees,
+                   "The first frame has no motion to measure along");
+        } else {
+            Expect(error.ahead_degrees && close_to(*error.ahead_degrees, 0.3) && error.ahead_millimeters &&
+                       close_to(*error.ahead_millimeters, 0.5),
+                   "Rendered past the head's motion should count as overshoot");
+            Expect(error.jitter_degrees && close_to(*error.jitter_degrees, 0.0) && close_to(*error.jitter_millimeters, 0.0),
+                   "A steady error has no jitter");
+        }
+    }
+    Expect(meter.Frames() == 10 && meter.Degrees().count == 10 && meter.AheadDegrees().count == 9 &&
+               close_to(meter.AheadDegrees().p50, 0.3) && close_to(meter.AheadDegrees().p95, 0.3) &&
+               close_to(meter.AheadMillimeters().p95, 0.5) && close_to(meter.JitterDegrees().p95, 0.0),
+           "The window should hold every frame's samples");
+    Expect(meter.Text().find(", poseAheadDeg=0.300/0.300, poseAheadMm=0.500/0.500, poseErrDeg=0.300/0.300") == 0 &&
+               meter.Text().find("poseFrames=10") != std::string::npos,
+           "The summary text was " + meter.Text());
+    // Behind the head (what dampening does): negative.
+    {
+        const FrameGenHeadPose located{{0.020, 1.6, 0.0}, yaw(10.0)};
+        const FrameGenHeadPose rendered{{0.019, 1.6, 0.0}, yaw(9.5)};
+        const FrameGenPredictionError error = meter.Add(1'000'000'000 + 10 * frame, rendered, located, true);
+        Expect(error.ahead_degrees && close_to(*error.ahead_degrees, -0.5) && close_to(*error.ahead_millimeters, -1.0) &&
+                   close_to(error.degrees, 0.5),
+               "Rendered behind the head's motion should count negative");
+        Expect(close_to(*error.jitter_degrees, 0.8) && close_to(*error.jitter_millimeters, 1.5),
+               "Jitter should be the change of the error since the frame before");
+    }
+    // The head stops: its last direction is kept for 200 ms, so the stop's
+    // overshoot is still measured along it; then there is none.
+    {
+        const FrameGenHeadPose located{{0.020, 1.6, 0.0}, yaw(10.0)};
+        const FrameGenHeadPose rendered{{0.0204, 1.6, 0.0}, yaw(10.4)};
+        const FrameGenPredictionError stopped = meter.Add(1'000'000'000 + 11 * frame, rendered, located, true);
+        Expect(stopped.ahead_degrees && close_to(*stopped.ahead_degrees, 0.4) && close_to(*stopped.ahead_millimeters, 0.4),
+               "A stop's overshoot should be measured along the head's last motion");
+        FrameGenPredictionError still;
+        for (int i = 12; i < 24; ++i) still = meter.Add(1'000'000'000 + i * frame, rendered, located, true);
+        Expect(!still.ahead_degrees && !still.ahead_millimeters && still.jitter_degrees,
+               "A head still for over 200 ms has no direction to measure along");
+    }
+    // An error across the motion is no overshoot.
+    {
+        FrameGenPredictionMeter side;
+        side.Add(1'000'000'000, {{0.0, 0.0, 0.0}, yaw(0.0)}, {{0.0, 0.0, 0.0}, yaw(0.0)}, false);
+        const FrameGenPredictionError error =
+            side.Add(1'000'000'000 + frame, {{0.002, 0.001, 0.0}, {std::sin(0.25 * kPi / 180.0), std::sin(0.5 * kPi / 180.0), 0.0, 1.0}},
+                     {{0.002, 0.0, 0.0}, yaw(1.0)}, true);
+        Expect(error.ahead_millimeters && close_to(*error.ahead_millimeters, 0.0) && close_to(error.millimeters, 1.0),
+               "An offset across the head's movement is error, not overshoot");
+        Expect(error.ahead_degrees && std::abs(*error.ahead_degrees) < 0.01 && error.degrees > 0.4,
+               "A turn about another axis is error, not overshoot");
+    }
+    // A break forgets the motion; a new window forgets the samples only.
+    meter.NewWindow();
+    Expect(meter.Frames() == 0 && meter.Degrees().count == 0 && meter.Text().find("poseAheadDeg=-, ") != std::string::npos,
+           "A new window should start empty");
+    {
+        const FrameGenHeadPose pose{{0.5, 1.6, 0.0}, yaw(40.0)};
+        const FrameGenPredictionError broken = meter.Add(2'000'000'000, pose, pose, false);
+        Expect(!broken.jitter_degrees && !broken.ahead_degrees && broken.degrees == 0.0,
+               "A frame that follows nothing has only its own error");
+        const FrameGenPredictionError backwards = meter.Add(1'900'000'000, pose, pose, true);
+        Expect(!backwards.jitter_degrees, "A frame before the last one follows nothing");
+    }
+    // Percentiles: nearest rank.
+    {
+        FrameGenPredictionMeter spread;
+        for (int i = 1; i <= 100; ++i) {
+            spread.Add(1'000'000'000 + i * frame, {{0.001 * i, 0.0, 0.0}, yaw(0.0)}, {{0.0, 0.0, 0.0}, yaw(0.0)}, false);
+        }
+        Expect(close_to(spread.Millimeters().p50, 50.0, 1e-3) && close_to(spread.Millimeters().p95, 95.0, 1e-3) &&
+                   spread.Millimeters().count == 100,
+               "p50 and p95 should be the nearest ranks");
+    }
+}
+
 void TestFrameGenProfileResolution() {
     const std::string module = R"json({
       "enabled": false,
@@ -1813,6 +2005,120 @@ void TestFrameGenPlan() {
         Expect(same, "flow_view_fine leaves every constant as it was without the Flow view");
         tuning.diagnostic = depthxr::FrameGenDiagnosticView::kFlow;
     }
+    // The two layers (research): interpolating without depth only; off, or
+    // extrapolating, or with depth, every constant stays as it was.
+    {
+        depthxr::FrameGenViewRequest plain_request = request;
+        plain_request.depth = false;
+        depthxr::FrameGenTuning interpolate = tuning;
+        interpolate.mode = depthxr::FrameGenSynthesisMode::kInterpolate;
+        const auto constants_of = [](const depthxr::FrameGenViewPlan& plan) {
+            std::vector<depthxr::FrameGenConstants> out;
+            for (const auto& dispatch : plan.dispatches) out.push_back(dispatch.constants);
+            return out;
+        };
+        const auto same_constants = [&](const depthxr::FrameGenViewPlan& a, const depthxr::FrameGenViewPlan& b) {
+            const auto x = constants_of(a), y = constants_of(b);
+            return x.size() == y.size() &&
+                   (x.empty() || std::memcmp(x.data(), y.data(), x.size() * sizeof(depthxr::FrameGenConstants)) == 0);
+        };
+        const auto off = depthxr::BuildFrameGenViewPlan(plain_request, interpolate);
+        Expect((off.dispatches.back().constants.options[2] & depthxr::kFrameGenFlagLayers) == 0,
+               "The two layers are off by default");
+        depthxr::FrameGenTuning layered = interpolate;
+        layered.layers = depthxr::ParseFrameGenLayers("1");
+        const depthxr::FrameGenLayers tuned = depthxr::ParseFrameGenLayers("0.03,-0.01,nocover+rotation");
+        Expect(layered.layers.enabled && !layered.layers.margin && tuned.enabled && tuned.margin &&
+                   std::abs(*tuned.margin + 0.01f) < 1e-6f && tuned.no_cover && tuned.rotation && !tuned.strict && std::abs(tuned.still - 0.03f) < 1e-6f &&
+                   !depthxr::ParseFrameGenLayers("0").enabled && !depthxr::ParseFrameGenLayers("on").enabled &&
+                   !depthxr::ParseFrameGenLayers("").enabled,
+               "VECTORXR_FRAMEGEN_SYNTH_LAYERS parses as named");
+        const auto on = depthxr::BuildFrameGenViewPlan(plain_request, layered);
+        Expect((on.dispatches.back().constants.options[2] & depthxr::kFrameGenFlagLayers) != 0 &&
+                   on.dispatches.size() == off.dispatches.size() &&
+                   on.dispatches.back().pass == FrameGenPass::kSynthesizeFloat16Layers &&
+                   off.dispatches.back().pass == FrameGenPass::kSynthesizeFloat16,
+               "The two layers are flagged interpolating without depth, with no dispatch added");
+        depthxr::FrameGenTuning extrapolating = layered;
+        extrapolating.mode = depthxr::FrameGenSynthesisMode::kExtrapolate;
+        depthxr::FrameGenTuning extrapolating_off = interpolate;
+        extrapolating_off.mode = depthxr::FrameGenSynthesisMode::kExtrapolate;
+        Expect(same_constants(depthxr::BuildFrameGenViewPlan(plain_request, extrapolating),
+                              depthxr::BuildFrameGenViewPlan(plain_request, extrapolating_off)),
+               "The two layers leave extrapolation as it was unless asked");
+        extrapolating.layers = depthxr::ParseFrameGenLayers("0.04,any,strict+extrapolate");
+        Expect(extrapolating.layers.extrapolate && extrapolating.layers.strict &&
+                   (depthxr::BuildFrameGenViewPlan(plain_request, extrapolating).dispatches.back().constants.options[2] &
+                    depthxr::kFrameGenFlagLayers) != 0,
+               "The two layers extrapolate when asked");
+        depthxr::FrameGenViewRequest depth_request = plain_request;
+        depth_request.depth = true;
+        Expect(same_constants(depthxr::BuildFrameGenViewPlan(depth_request, layered),
+                              depthxr::BuildFrameGenViewPlan(depth_request, interpolate)),
+               "The two layers leave a view with depth as it was");
+        // Their switches live in options[2] of the research passes alone:
+        // the flow's flag bits in options[1] (the coarsest search's, 28 and
+        // 29) are not theirs.
+        Expect((on.dispatches.back().constants.options[1] & (1u << 28 | 1u << 29 | 1u << 30 | 1u << 31)) == 0 &&
+                   (on.dispatches.back().constants.options[2] & 0xfu) == (off.dispatches.back().constants.options[2] & 0xfu),
+               "The two layers keep off options[1]'s high flag bits and the diagnostic view");
+        // Per-pixel choice at motion boundaries (research): parsed as named,
+        // the research passes with its flags in options[2], extrapolating
+        // too unless told not to, never with depth; off, every constant as it
+        // was.
+        const depthxr::FrameGenEdges edges = depthxr::ParseFrameGenEdges("0.005,0.01,onesided+keep2");
+        Expect(edges.enabled && std::abs(edges.bias - 0.005f) < 1e-6f && std::abs(edges.far_bias - 0.01f) < 1e-6f &&
+                   edges.one_sided && edges.keep == 2u && edges.extrapolate && depthxr::ParseFrameGenEdges("1").keep == 0u &&
+                   depthxr::ParseFrameGenEdges("1").enabled && !depthxr::ParseFrameGenEdges("0.5").enabled &&
+                   !depthxr::ParseFrameGenEdges("").enabled && !depthxr::ParseFrameGenEdges("0,0,interpolate").extrapolate,
+               "VECTORXR_FRAMEGEN_SYNTH_EDGES parses as named");
+        depthxr::FrameGenTuning edged = interpolate;
+        edged.edges = edges;
+        const auto edge_plan = depthxr::BuildFrameGenViewPlan(plain_request, edged);
+        const std::uint32_t edge_options = edge_plan.dispatches.back().constants.options[2];
+        Expect(edge_plan.dispatches.back().pass == FrameGenPass::kSynthesizeFloat16Layers &&
+                   (edge_options & depthxr::kFrameGenFlagEdges) != 0 &&
+                   (edge_options & depthxr::kFrameGenFlagEdgesOneSided) != 0 &&
+                   (edge_options >> depthxr::kFrameGenEdgesKeepShift & 3u) == 2u &&
+                   (edge_options & depthxr::kFrameGenFlagLayers) == 0 &&
+                   (edge_options >> depthxr::kFrameGenEdgesBiasShift & 15u) == 2u &&
+                   (edge_options >> depthxr::kFrameGenEdgesFarBiasShift) == 4u &&
+                   edge_plan.dispatches.size() == off.dispatches.size(),
+               "The boundary choice runs the research passes with its flags and biases in options[2]");
+        depthxr::FrameGenTuning edged_extrapolating = edged;
+        edged_extrapolating.mode = depthxr::FrameGenSynthesisMode::kExtrapolate;
+        Expect((depthxr::BuildFrameGenViewPlan(plain_request, edged_extrapolating).dispatches.back().constants.options[2] &
+                depthxr::kFrameGenFlagEdges) != 0,
+               "The boundary choice extrapolates too");
+        Expect(same_constants(depthxr::BuildFrameGenViewPlan(depth_request, edged),
+                              depthxr::BuildFrameGenViewPlan(depth_request, interpolate)),
+               "The boundary choice leaves a view with depth as it was");
+        // The filter's split (research): its flag and still motion on the
+        // filter alone.
+        Expect(depthxr::ParseFrameGenFilterSplit("1") == 1.0f && depthxr::ParseFrameGenFilterSplit("2.5") == 2.5f &&
+                   depthxr::ParseFrameGenFilterSplit("0") == 0.0f && depthxr::ParseFrameGenFilterSplit("x") == 0.0f,
+               "VECTORXR_FRAMEGEN_FILTER_SPLIT parses as named");
+        depthxr::FrameGenTuning split = interpolate;
+        split.filter_split = 1.5f;
+        const auto split_plan = depthxr::BuildFrameGenViewPlan(plain_request, split);
+        std::size_t split_filters = 0;
+        bool split_right = split_plan.dispatches.size() == off.dispatches.size();
+        for (std::size_t i = 0; split_right && i < split_plan.dispatches.size(); ++i) {
+            const auto& with = split_plan.dispatches[i];
+            const auto& without = off.dispatches[i];
+            const bool filter = with.pass == FrameGenPass::kFilter || with.pass == FrameGenPass::kFilterPrior;
+            if (filter) {
+                ++split_filters;
+                split_right = (with.constants.options[1] & depthxr::kFrameGenFlagFilterSplit) != 0 &&
+                              (with.constants.options[0] >> depthxr::kFrameGenFilterSplitShift & 0xffu) == 6u;
+            } else {
+                split_right = std::memcmp(&with.constants, &without.constants, sizeof(depthxr::FrameGenConstants)) == 0;
+            }
+        }
+        Expect(split_right && split_filters > 0 &&
+                   (off.dispatches.back().constants.options[1] & depthxr::kFrameGenFlagFilterSplit) == 0,
+               "The filter's split flags the filter alone, and is off by default");
+    }
     // The head-motion shimmer research: Catmull-Rom resampling and the smooth
     // eye-shift lookup set their flags (the smooth lookup with depth only),
     // and off they leave every constant as it was.
@@ -2069,6 +2375,154 @@ void TestFrameGenPlan() {
         }
         Expect(same, "Bilinear resampling leaves every constant as it was");
         request.depth = false;
+    }
+    // The implicit near mask (research): a view without depth plans its six
+    // passes right before its filter, which reads the mask with synthesis;
+    // with depth, or without the request asking, the plan is as it was.
+    {
+        using depthxr::FrameGenTextureKind;
+        Expect(depthxr::ParseFrameGenImplicitUses("1") == depthxr::kFrameGenImplicitUseDefault &&
+                   depthxr::ParseFrameGenImplicitUses("mask") == std::uint8_t{0} &&
+                   depthxr::ParseFrameGenImplicitUses("group+resample") ==
+                       (depthxr::kFrameGenImplicitUseGroup | depthxr::kFrameGenImplicitUseResample) &&
+                   depthxr::ParseFrameGenImplicitUses("hold") == depthxr::kFrameGenImplicitUseHold &&
+                   !depthxr::ParseFrameGenImplicitUses("0") && !depthxr::ParseFrameGenImplicitUses("") &&
+                   !depthxr::ParseFrameGenImplicitUses("hold+") && !depthxr::ParseFrameGenImplicitUses("on"),
+               "VECTORXR_FRAMEGEN_DEPTH_IMPLICIT is 1, mask, or the uses joined by +");
+        depthxr::FrameGenTuning quiet = tuning;
+        quiet.diagnostic = depthxr::FrameGenDiagnosticView::kOff;
+        quiet.analyze_only = false;
+        quiet.hardware_flow = false;
+        quiet.resample = depthxr::FrameGenResample::kCubic;
+        quiet.resample_near = true;
+        depthxr::FrameGenViewRequest bare = request;
+        bare.depth = false;
+        bare.synthesize = true;
+        bare.output = depthxr::FrameGenOutputKind::kSrgb8;
+        // The head 10 mm to the right of where the previous frame saw from.
+        bare.previous = bare.newest;
+        bare.previous.position[0] -= 0.010f;
+        depthxr::FrameGenViewRequest masked = bare;
+        masked.implicit_near = true;
+        masked.implicit_uses = depthxr::kFrameGenImplicitUseHold | depthxr::kFrameGenImplicitUseResample;
+        masked.implicit_stereo = true;
+        masked.implicit_history = true;
+        masked.implicit_partner = masked.newest;
+        masked.implicit_partner.position[0] += 0.064f;
+        masked.implicit_partner_extent = masked.extent;
+        // (Compared with the frames read bilinearly: the resampling's flags
+        // ride in every dispatch's constants.)
+        depthxr::FrameGenTuning bilinear = quiet;
+        bilinear.resample = depthxr::FrameGenResample::kBilinear;
+        const auto without = depthxr::BuildFrameGenViewPlan(bare, bilinear);
+        const auto with = depthxr::BuildFrameGenViewPlan(masked, bilinear);
+        const FrameGenPass order[] = {FrameGenPass::kImplicitStereoCost,   FrameGenPass::kImplicitStereo,
+                                      FrameGenPass::kImplicitStereoCheck,  FrameGenPass::kImplicitParallaxCost,
+                                      FrameGenPass::kImplicitParallaxBox,  FrameGenPass::kImplicitFuse,
+                                      FrameGenPass::kFilter};
+        std::size_t next = 0, filter = 0, synthesis = 0;
+        bool reads = false, others_same = with.dispatches.size() == without.dispatches.size() + 6;
+        for (std::size_t i = 0, j = 0; i < with.dispatches.size(); ++i) {
+            const depthxr::FrameGenDispatch& dispatch = with.dispatches[i];
+            if (next < std::size(order) && dispatch.pass == order[next]) {
+                filter = dispatch.pass == FrameGenPass::kFilter ? i : filter;
+                ++next;
+            }
+            const bool own = dispatch.pass >= FrameGenPass::kImplicitStereoCost && dispatch.pass <= FrameGenPass::kImplicitFuse;
+            if (dispatch.pass == FrameGenPass::kSynthesizeUnorm8) synthesis = i;
+            // Every other dispatch but the filter and the frames is as it was.
+            if (!own && others_same && j < without.dispatches.size()) {
+                others_same = dispatch.pass == without.dispatches[j].pass &&
+                              (dispatch.pass == FrameGenPass::kFilter || dispatch.pass == FrameGenPass::kSynthesizeUnorm8 ||
+                               std::memcmp(&dispatch.constants, &without.dispatches[j].constants,
+                                           sizeof(depthxr::FrameGenConstants)) == 0);
+                ++j;
+            }
+            reads = reads || (!own && dispatch.pass != FrameGenPass::kFilter && dispatch.pass != FrameGenPass::kSynthesizeUnorm8 &&
+                              std::any_of(dispatch.inputs.begin(), dispatch.inputs.end(), [](const depthxr::FrameGenTexture& t) {
+                                  return t.kind == FrameGenTextureKind::kImplicitNear;
+                              }));
+        }
+        Expect(next == std::size(order) && others_same && !reads,
+               "The implicit near mask's passes come in order before the filter, and nothing else changes or reads it");
+        const auto resampled = depthxr::BuildFrameGenViewPlan(masked, quiet);
+        Expect(resampled.dispatches.size() == with.dispatches.size(), "Resampling near content plans the same dispatches");
+        const depthxr::FrameGenDispatch& held = with.dispatches[filter];
+        const depthxr::FrameGenDispatch& frame = resampled.dispatches[synthesis];
+        Expect(held.inputs[4].kind == FrameGenTextureKind::kImplicitNear && held.inputs[2].kind == FrameGenTextureKind::kNone &&
+                   (held.constants.options[1] & depthxr::kFrameGenFlagImplicitNear) != 0 &&
+                   (held.constants.options[1] & depthxr::kFrameGenFlagDepth) == 0 && held.constants.options[0] == 0u,
+               "The filter reads the mask in place of the labels, never with depth, and holds nothing while the head moves");
+        {
+            // The head 0.2 mm on: cockpit content is held, extrapolating only
+            // (interpolating, by the cover filter alone).
+            depthxr::FrameGenViewRequest still = masked;
+            still.previous = still.newest;
+            still.previous.position[0] -= 0.0002f;
+            const auto filter_options = [&](depthxr::FrameGenSynthesisMode mode, bool cover) {
+                depthxr::FrameGenTuning t = quiet;
+                t.mode = mode;
+                t.analyze_only = cover;
+                t.cover = cover;
+                std::vector<std::uint32_t> options;
+                for (const auto& dispatch : depthxr::BuildFrameGenViewPlan(still, t).dispatches) {
+                    if (dispatch.pass == FrameGenPass::kFilter) options.push_back(dispatch.constants.options[0]);
+                }
+                return options;
+            };
+            Expect(depthxr::FrameGenImplicitStill(still.newest, still.previous, still.extent) &&
+                       !depthxr::FrameGenImplicitStill(masked.newest, masked.previous, masked.extent) &&
+                       filter_options(depthxr::FrameGenSynthesisMode::kExtrapolate, false) ==
+                           std::vector<std::uint32_t>{depthxr::kFrameGenImplicitFilterHold} &&
+                       filter_options(depthxr::FrameGenSynthesisMode::kInterpolate, false) == std::vector<std::uint32_t>{0u} &&
+                       filter_options(depthxr::FrameGenSynthesisMode::kInterpolate, true) ==
+                           std::vector<std::uint32_t>{0u, depthxr::kFrameGenImplicitFilterHold},
+                   "Cockpit cells are held only while the head stands still, and only moved past the newest frame");
+        }
+        Expect(synthesis > filter && frame.inputs[5].kind == FrameGenTextureKind::kImplicitNear &&
+                   frame.inputs[3].kind == FrameGenTextureKind::kNone && frame.inputs[4].kind == FrameGenTextureKind::kNone &&
+                   (frame.constants.options[1] & depthxr::kFrameGenFlagImplicitNear) != 0 &&
+                   (frame.constants.options[1] & depthxr::kFrameGenFlagResampleNear) != 0 &&
+                   (frame.constants.options[1] & (depthxr::kFrameGenFlagDepth | depthxr::kFrameGenFlagShift)) == 0,
+               "Synthesis reads the mask for its near-only resampling: no depth, no eye shift");
+        // Only the uses asked for read it.
+        masked.implicit_uses = 0;
+        const auto unread = depthxr::BuildFrameGenViewPlan(masked, quiet);
+        bool none = unread.dispatches.size() == with.dispatches.size();
+        for (const depthxr::FrameGenDispatch& dispatch : unread.dispatches) {
+            none = none && (dispatch.pass == FrameGenPass::kImplicitFuse ||
+                            (dispatch.constants.options[1] & depthxr::kFrameGenFlagImplicitNear) == 0) &&
+                   (dispatch.constants.options[1] & depthxr::kFrameGenFlagResampleCubic) == 0;
+        }
+        Expect(none, "A mask nothing reads leaves the filter and the frames as they were");
+        // With depth the request's mask is never planned.
+        masked.implicit_uses = depthxr::kFrameGenImplicitUseDefault;
+        masked.depth = bare.depth = true;
+        const auto deep = depthxr::BuildFrameGenViewPlan(masked, quiet);
+        const auto deep_plain = depthxr::BuildFrameGenViewPlan(bare, quiet);
+        bool same = deep.dispatches.size() == deep_plain.dispatches.size();
+        for (std::size_t i = 0; same && i < deep.dispatches.size(); ++i) {
+            same = deep.dispatches[i].pass == deep_plain.dispatches[i].pass &&
+                   std::memcmp(&deep.dispatches[i].constants, &deep_plain.dispatches[i].constants,
+                               sizeof(depthxr::FrameGenConstants)) == 0;
+        }
+        Expect(same, "A view with depth plans no implicit near mask");
+        // The sweeps: none while the head stands still or the pair has no
+        // baseline; within the atlas's hypotheses however far the head moved.
+        const depthxr::FrameGenExtent cells = depthxr::FrameGenPyramid(bare.extent)[depthxr::kFrameGenImplicitLevel];
+        const depthxr::FrameGenImplicitSweep still = depthxr::FrameGenImplicitParallaxSweep(bare.newest, bare.newest, cells);
+        const depthxr::FrameGenImplicitSweep moved = depthxr::FrameGenImplicitParallaxSweep(bare.newest, bare.previous, cells);
+        depthxr::FrameGenViewGeometry far_off = bare.newest;
+        far_off.position[0] -= 0.25f;
+        const depthxr::FrameGenImplicitSweep leapt = depthxr::FrameGenImplicitParallaxSweep(bare.newest, far_off, cells);
+        Expect(still.near_count == 0 && moved.near_count >= 2 && moved.far_count >= 1 && moved.near_step > 0.0f &&
+                   moved.near_start == 0.25f &&
+                   moved.near_start + moved.near_step * static_cast<float>(moved.near_count - 1) <= 4.0f + 1e-4f &&
+                   leapt.far_count + leapt.near_count <= depthxr::kFrameGenImplicitParallaxHypotheses,
+               "The parallax sweep is silent while the head stands still and fits its atlas");
+        Expect(depthxr::FrameGenImplicitStereoStep(bare.newest, bare.newest, cells) == 0.0f &&
+                   depthxr::FrameGenImplicitStereoStep(bare.newest, masked.implicit_partner, cells) > 0.0f,
+               "The stereo sweep steps a pixel of disparity, and has none without a baseline");
     }
     // The flow research switches (shortest, evidence, reach): each changes its
     // own pass's constants only; off, or with a value it does not know, every
@@ -6563,6 +7017,11 @@ void TestRuntimeRelayControlAndStatusRoundTrip() {
     status.framegen_flow = "shader";
     status.framegen_flow_mode = "auto";
     status.framegen_flow_reason = "hardware late";
+    status.crop_state = "full-size";
+    status.crop_reason = "the game kept full-size images";
+    status.image_state = "framegen";
+    status.image_reason = "Frame Generation applies the color";
+    status.image_sharpening = "unavailable";
     status.mirror_state = "hidden";
     status.mirror_reason = "the window is hidden";
     status.quadviews_diagnostic_visualization_available = true;
@@ -6579,6 +7038,14 @@ void TestRuntimeRelayControlAndStatusRoundTrip() {
                status_content.str().find("\"framegenFlowMode\": \"auto\"") != std::string::npos &&
                status_content.str().find("\"framegenFlowReason\": \"hardware late\"") != std::string::npos,
            "Runtime status lost the active Interpolate flow and its reason");
+    Expect(status_content.str().find("\"cropState\": \"full-size\"") != std::string::npos &&
+               status_content.str().find("\"cropReason\": \"the game kept full-size images\"") != std::string::npos,
+           "Runtime status lost Performance Crop's state and reason");
+    Expect(status_content.str().find("\"imageState\": \"framegen\"") != std::string::npos &&
+               status_content.str().find("\"imageReason\": \"Frame Generation applies the color\"") !=
+                   std::string::npos &&
+               status_content.str().find("\"imageSharpening\": \"unavailable\"") != std::string::npos,
+           "Runtime status lost Sharpening & Color's state, reason and sharpening");
     Expect(status_content.str().find("\"mirrorState\": \"hidden\"") != std::string::npos &&
                status_content.str().find("\"mirrorReason\": \"the window is hidden\"") != std::string::npos,
            "Runtime status lost the mirror window's state and reason");
@@ -6679,18 +7146,293 @@ void TestQuadViewConvergenceKeepsInsetOffsetsAligned() {
            "Inset horizontal FoV span changed under convergence");
 }
 
-std::string MirrorConfig(const std::string& mirror_module) {
+std::string CropConfig(const std::string& crop_module) {
     return R"({"version":3,"core":{"enabled":true,"logLevel":"info"},)"
            R"("applications":[{"id":"dcs","name":"DCS","enabled":true,"match":{"exe":"DCS.exe"}},)"
            R"({"id":"ac","name":"Assetto Corsa","enabled":true,"match":{"exe":"acs.exe"}}],)"
            R"("modules":{"depthxr":{"enabled":false,"defaults":{"stereoBoost":1,"convergence":0},)"
            R"("bindings":{"toggleEnabled":{"type":"none"}},"profiles":[]},)"
            R"("pivotxr":{"enabled":false,"defaults":{},"profiles":[]})" +
-           (mirror_module.empty() ? std::string() : std::string(R"(,"mirror":)") + mirror_module) + "}}";
+           (crop_module.empty() ? std::string() : std::string(R"(,"crop":)") + crop_module) + "}}";
+}
+
+void TestCropConfigParsingAndResolution() {
+    const auto absent = depthxr::ParseConfig(CropConfig(""));
+    Expect(absent.ok, "A config without a crop block must parse: " + absent.error);
+    Expect(!absent.document.crop.enabled && absent.document.crop.profiles.empty() &&
+               depthxr::CropIsNeutral(absent.document.crop.defaults),
+           "A config without a crop block must leave Performance Crop off and neutral");
+    Expect(!depthxr::ResolveRuntimeConfig(absent.document, "DCS.exe").crop.enabled,
+           "Performance Crop must resolve off without a crop block");
+
+    const auto parsed = depthxr::ParseConfig(CropConfig(
+        R"({"enabled":false,"defaults":{"top":2,"bottom":3,"outer":4,"inner":1,"linked":true},)"
+        R"("profiles":[{"name":"Off one","enabled":false,"applicationIds":["dcs"],"settings":{"top":30}},)"
+        R"({"name":"Cockpit","enabled":true,"mode":"custom","applicationIds":["dcs"],)"
+        R"("settings":{"top":8,"bottom":15.5,"outer":10,"inner":0,"linked":false}}]})"));
+    Expect(parsed.ok, "A crop block must parse: " + parsed.error);
+    Expect(parsed.warnings.empty(), "A complete crop block must not warn");
+    const auto& defaults = parsed.document.crop.defaults;
+    Expect(defaults.top == 2.0 && defaults.bottom == 3.0 && defaults.outer == 4.0 && defaults.inner == 1.0 &&
+               defaults.linked,
+           "Crop defaults must parse every edge and the linked flag");
+    Expect(parsed.document.crop.profiles.size() == 2, "Both crop profiles must parse");
+
+    const auto dcs = depthxr::ResolveRuntimeConfig(parsed.document, "C:\\Games\\DCS.exe").crop;
+    Expect(dcs.enabled && dcs.profile_name == "Cockpit", "The first enabled crop profile must own its application");
+    Expect(dcs.top == 8.0 && dcs.bottom == 15.5 && dcs.outer == 10.0 && dcs.inner == 0.0,
+           "A crop profile's settings must resolve as written");
+    const auto other = depthxr::ResolveRuntimeConfig(parsed.document, "acs.exe").crop;
+    Expect(!other.enabled, "An application without a crop profile must stay off while the default profile is off");
+
+    const auto defaults_on = depthxr::ParseConfig(CropConfig(R"({"enabled":true,"defaults":{"top":5}})"));
+    Expect(defaults_on.ok, "A crop default profile must parse");
+    const auto via_defaults = depthxr::ResolveRuntimeConfig(defaults_on.document, "acs.exe").crop;
+    Expect(via_defaults.enabled && via_defaults.top == 5.0 && via_defaults.profile_name.empty(),
+           "The crop default profile must apply to applications without their own profile");
+
+    for (const char* bad : {R"({"defaults":{"top":41}})", R"({"defaults":{"inner":-1}})",
+                            R"({"defaults":{"outer":"10"}})", R"({"profiles":[{"name":"x","settings":{}}]})",
+                            R"({"profiles":[{"applicationIds":["dcs"],"settings":{"bottom":50}}]})"}) {
+        Expect(!depthxr::ParseConfig(CropConfig(bad)).ok, std::string("An invalid crop block was accepted: ") + bad);
+    }
+    const auto unknown = depthxr::ParseConfig(CropConfig(R"({"defaults":{"top":1,"left":3}})"));
+    Expect(unknown.ok && !unknown.warnings.empty(), "An unknown crop key must warn, not fail");
+}
+
+// Performance Crop with VectorXR Quadviews: the focus view's field of view
+// inside a cropped eye, its share of the image, and the judgement of the
+// peripheral views a game submits.
+void TestCropQuadViewsMath() {
+    using depthxr::ViewFov;
+    const auto Close = [](double lhs, double rhs) { return std::abs(lhs - rhs) < 1e-9; };
+    const ViewFov native{std::atan(-1.4), std::atan(1.0), std::atan(1.1), std::atan(-1.3)};
+    depthxr::CropFractions fractions;
+    fractions.left = 0.15;
+    fractions.right = 0.05;
+    fractions.top = 0.10;
+    fractions.bottom = 0.20;
+    const ViewFov cropped = depthxr::CropViewFov(native, fractions);
+    const auto tangents = [](const ViewFov& fov) {
+        return std::array<double, 4>{std::tan(fov.angle_left), std::tan(fov.angle_right), std::tan(fov.angle_down),
+                                     std::tan(fov.angle_up)};
+    };
+    const std::array<double, 4> kept = tangents(cropped);
+    Expect(Close(kept[0], -1.4 + 0.15 * 2.4) && Close(kept[1], 1.0 - 0.05 * 2.4) &&
+               Close(kept[2], -1.3 + 0.20 * 2.4) && Close(kept[3], 1.1 - 0.10 * 2.4),
+           "The cropped eye must be the kept tangent spans");
+
+    // In the middle: the size it has without the crop (40% of 2.4), centred.
+    std::array<double, 4> focus = tangents(depthxr::CropQuadFocusFov(native, cropped, 0.0, 0.0, 40.0, 30.0));
+    Expect(Close(focus[0], -0.48) && Close(focus[1], 0.48) && Close(focus[2], -0.36) &&
+               Close(focus[3], 0.36),
+           "A focus view in the middle keeps its share of the uncropped eye");
+    // About a gaze off the middle, still inside.
+    focus = tangents(depthxr::CropQuadFocusFov(native, cropped, std::atan(0.2), std::atan(-0.3), 40.0, 30.0));
+    Expect(Close(focus[0], -0.28) && Close(focus[1], 0.68) && Close(focus[2], -0.66) &&
+               Close(focus[3], 0.06),
+           "A focus view follows its centre");
+    // A gaze at, and past, each cropped edge: moved whole to lie inside.
+    for (const double reach : {0.9, 1.5, 5.0, 60.0}) {
+        const ViewFov left = depthxr::CropQuadFocusFov(native, cropped, std::atan(-reach), 0.0, 40.0, 30.0);
+        const ViewFov right = depthxr::CropQuadFocusFov(native, cropped, std::atan(reach), 0.0, 40.0, 30.0);
+        const ViewFov up = depthxr::CropQuadFocusFov(native, cropped, 0.0, std::atan(reach), 40.0, 30.0);
+        const ViewFov down = depthxr::CropQuadFocusFov(native, cropped, 0.0, std::atan(-reach), 40.0, 30.0);
+        Expect(left.angle_left == cropped.angle_left && Close(std::tan(left.angle_right), kept[0] + 0.96),
+               "A gaze past the cropped left edge holds the focus view on it, whole");
+        Expect(right.angle_right == cropped.angle_right && Close(std::tan(right.angle_left), kept[1] - 0.96),
+               "A gaze past the cropped right edge holds the focus view on it, whole");
+        Expect(up.angle_up == cropped.angle_up && Close(std::tan(up.angle_down), kept[3] - 0.72),
+               "A gaze past the cropped upper edge holds the focus view on it, whole");
+        Expect(down.angle_down == cropped.angle_down && Close(std::tan(down.angle_up), kept[2] + 0.72),
+               "A gaze past the cropped lower edge holds the focus view on it, whole");
+    }
+    // Every centre: inside the cropped eye, its size kept.
+    for (int x = -20; x <= 20; ++x) {
+        for (int y = -20; y <= 20; ++y) {
+            const std::array<double, 4> each =
+                tangents(depthxr::CropQuadFocusFov(native, cropped, 0.07 * x, 0.07 * y, 40.0, 30.0));
+            Expect(each[0] >= kept[0] - 1e-12 && each[1] <= kept[1] + 1e-12 && each[2] >= kept[2] - 1e-12 &&
+                       each[3] <= kept[3] + 1e-12 && Close(each[1] - each[0], 0.96) &&
+                       Close(each[3] - each[2], 0.72),
+                   "A focus view must stay inside the cropped eye at its own size");
+        }
+    }
+    // As large as the cropped eye or larger on an axis: the cropped eye there.
+    const ViewFov wide = depthxr::CropQuadFocusFov(native, cropped, std::atan(0.5), std::atan(0.5), 90.0, 100.0);
+    Expect(wide.angle_left == cropped.angle_left && wide.angle_right == cropped.angle_right &&
+               wide.angle_up == cropped.angle_up && wide.angle_down == cropped.angle_down,
+           "A focus view larger than the cropped eye must be the cropped eye");
+    // No crop: the eye's own bounds hold it, as Quadviews does by itself.
+    focus = tangents(depthxr::CropQuadFocusFov(native, native, std::atan(-5.0), 0.0, 40.0, 30.0));
+    Expect(Close(focus[0], -1.4) && Close(focus[1], -1.4 + 0.96),
+           "Without a crop the focus view is held inside the eye");
+    // Percentages out of range clamp as Quadviews' own do; a centre that is
+    // not a number leaves the cropped eye.
+    focus = tangents(depthxr::CropQuadFocusFov(native, cropped, 0.0, 0.0, 0.0, 250.0));
+    Expect(Close(focus[1] - focus[0], 0.024) && Close(focus[2], kept[2]) && Close(focus[3], kept[3]),
+           "Focus sizes must clamp to 1..100 percent");
+    const ViewFov odd = depthxr::CropQuadFocusFov(native, cropped, std::nan(""), 0.0, 40.0, 30.0);
+    Expect(odd.angle_left == cropped.angle_left && odd.angle_right == cropped.angle_right,
+           "A centre that is not a number must give the cropped eye");
+
+    Expect(Close(depthxr::CropQuadFocusShare(40.0, 0.8), 0.4) &&
+               Close(depthxr::CropQuadFocusShare(90.0, 0.8), 0.8) &&
+               Close(depthxr::CropQuadFocusShare(100.0, 1.0), 1.0) &&
+               Close(depthxr::CropQuadFocusShare(0.0, 0.8), 0.01) &&
+               Close(depthxr::CropQuadFocusShare(40.0, std::nan("")), 0.4),
+           "A focus view's share of the image is its own, or the kept part where smaller");
+
+    depthxr::CropSwapchainExtents peripheral;
+    peripheral.native_width = 2000;
+    peripheral.native_height = 1800;
+    peripheral.cropped_width = 1600;
+    peripheral.cropped_height = 1260;
+    using depthxr::CropSwapchainFit;
+    Expect(depthxr::JudgeCropQuadPeripheral(1600, 1260, peripheral) == CropSwapchainFit::kHonored &&
+               depthxr::JudgeCropQuadPeripheral(1700, 1400, peripheral) == CropSwapchainFit::kHonored &&
+               depthxr::JudgeCropQuadPeripheral(800, 630, peripheral) == CropSwapchainFit::kHonored &&
+               depthxr::JudgeCropQuadPeripheral(2000, 1800, peripheral) == CropSwapchainFit::kFullSize &&
+               depthxr::JudgeCropQuadPeripheral(1600, 1800, peripheral) == CropSwapchainFit::kFullSize &&
+               depthxr::JudgeCropQuadPeripheral(4000, 3600, peripheral) == CropSwapchainFit::kFullSize &&
+               depthxr::JudgeCropQuadPeripheral(0, 1260, peripheral) == CropSwapchainFit::kIgnored &&
+               depthxr::JudgeCropQuadPeripheral(1600, 1260, {}) == CropSwapchainFit::kIgnored,
+           "Submitted peripheral views are judged against the cropped recommendation");
+    peripheral.cropped_width = 2000; // only the height is cut
+    Expect(depthxr::JudgeCropQuadPeripheral(2000, 1260, peripheral) == CropSwapchainFit::kHonored,
+           "An axis that is not cut always passes");
+}
+
+void TestCropFillConfigParsingAndResolution() {
+    using depthxr::CropFillFit;
+    using depthxr::CropFillStyle;
+    // Absent: off, with the defaults a file written before the fill existed gets.
+    const auto plain = depthxr::ParseConfig(CropConfig(R"({"enabled":true,"defaults":{"top":5}})"));
+    Expect(plain.ok, "A crop block without a fill must parse: " + plain.error);
+    const depthxr::CropFillSettings& off = plain.document.crop.defaults.fill;
+    Expect(!off.enabled && off.style == CropFillStyle::kHelmet && off.tint == 0xFFFFFF && off.opacity == 100.0 &&
+               off.brightness == 100.0 && off.softness == 30.0 && off.rounding == 0.0 && off.image_path.empty() &&
+               off.image_fit == CropFillFit::kStretch,
+           "A crop block without a fill must leave it off with its defaults");
+    Expect(!depthxr::ResolveRuntimeConfig(plain.document, "acs.exe").crop.fill.enabled,
+           "The fill must resolve off without a fill block");
+
+    const auto parsed = depthxr::ParseConfig(CropConfig(
+        R"({"enabled":false,"defaults":{"top":2,"fill":{"enabled":true,"style":"halo","tint":"#3060ff",)"
+        R"("opacity":80,"brightness":150,"softness":12.5,"rounding":62.5}},)"
+        R"("profiles":[{"name":"Cockpit","enabled":true,"applicationIds":["dcs"],"settings":{"top":8,)"
+        R"("fill":{"enabled":true,"style":"image","tint":"#FFEEDD","opacity":100,"brightness":90,"softness":0,"rounding":100,)"
+        R"("imagePath":"C:\\Users\\me\\Pictures\\helmet.png","imageFit":"cover"}}},)"
+        R"({"name":"Plain","enabled":true,"applicationIds":["ac"],"settings":{"top":8}}]})"));
+    Expect(parsed.ok, "A crop block with fills must parse: " + parsed.error);
+    Expect(parsed.warnings.empty(), "A complete fill block must not warn");
+    const depthxr::CropFillSettings& defaults = parsed.document.crop.defaults.fill;
+    Expect(defaults.enabled && defaults.style == CropFillStyle::kHalo && defaults.tint == 0x3060FF &&
+               defaults.opacity == 80.0 && defaults.brightness == 150.0 && defaults.softness == 12.5 &&
+               defaults.rounding == 62.5,
+           "The default profile's fill must parse every value");
+    const auto dcs = depthxr::ResolveRuntimeConfig(parsed.document, "DCS.exe").crop;
+    Expect(dcs.enabled && dcs.fill.enabled && dcs.fill.style == CropFillStyle::kImage && dcs.fill.tint == 0xFFEEDD &&
+               dcs.fill.brightness == 90.0 && dcs.fill.softness == 0.0 && dcs.fill.rounding == 100.0 &&
+               dcs.fill.image_path == "C:\\Users\\me\\Pictures\\helmet.png" &&
+               dcs.fill.image_fit == CropFillFit::kCover,
+           "A profile's fill must resolve with its application, the PNG's path as written");
+    const auto ac = depthxr::ResolveRuntimeConfig(parsed.document, "acs.exe").crop;
+    Expect(ac.enabled && !ac.fill.enabled && ac.fill.style == CropFillStyle::kHelmet && ac.fill.rounding == 0.0,
+           "A profile without a fill block has it off: it does not take the default profile's");
+    for (const char* style : {"helmet", "visor", "halo", "color", "image"}) {
+        const auto each = depthxr::ParseConfig(
+            CropConfig(std::string(R"({"defaults":{"fill":{"style":")") + style + R"("}}})"));
+        Expect(each.ok && depthxr::CropFillStyleName(each.document.crop.defaults.fill.style) == style,
+               std::string("The fill style must parse: ") + style);
+    }
+    for (const char* fit : {"stretch", "cover", "contain"}) {
+        const auto each = depthxr::ParseConfig(
+            CropConfig(std::string(R"({"defaults":{"fill":{"imageFit":")") + fit + R"("}}})"));
+        Expect(each.ok && depthxr::CropFillFitName(each.document.crop.defaults.fill.image_fit) == fit,
+               std::string("The fill's fit must parse: ") + fit);
+    }
+    for (const char* bad :
+         {R"({"defaults":{"fill":true}})", R"({"defaults":{"fill":{"enabled":"yes"}}})",
+          R"({"defaults":{"fill":{"style":"cockpit"}}})", R"({"defaults":{"fill":{"tint":"red"}}})",
+          R"({"defaults":{"fill":{"tint":"#12345"}}})", R"({"defaults":{"fill":{"tint":"#12345G"}}})",
+          R"({"defaults":{"fill":{"opacity":101}}})", R"({"defaults":{"fill":{"brightness":201}}})",
+          R"({"defaults":{"fill":{"softness":-1}}})", R"({"defaults":{"fill":{"imagePath":5}}})",
+          R"({"defaults":{"fill":{"rounding":101}}})", R"({"defaults":{"fill":{"rounding":-0.5}}})",
+          R"({"defaults":{"fill":{"rounding":"oval"}}})",
+          R"({"defaults":{"fill":{"imageFit":"tile"}}})",
+          R"({"profiles":[{"applicationIds":["dcs"],"settings":{"fill":{"opacity":"full"}}}]})"}) {
+        Expect(!depthxr::ParseConfig(CropConfig(bad)).ok, std::string("An invalid fill block was accepted: ") + bad);
+    }
+    const auto unknown = depthxr::ParseConfig(CropConfig(R"({"defaults":{"fill":{"enabled":true,"glow":3}}})"));
+    Expect(unknown.ok && !unknown.warnings.empty() && unknown.document.crop.defaults.fill.enabled,
+           "An unknown fill key must warn, not fail");
+}
+
+void TestImageConfigParsingAndResolution() {
+    const auto image_config = [](const std::string& image_module) {
+        std::string config = CropConfig("");
+        config.insert(config.size() - 2, std::string(R"(,"image":)") + image_module);
+        return config;
+    };
+    const auto absent = depthxr::ParseConfig(CropConfig(""));
+    Expect(absent.ok && !absent.document.image.enabled && absent.document.image.profiles.empty() &&
+               depthxr::ImageSettingsAreNeutral(absent.document.image.defaults),
+           "A config without an image block must leave Sharpening & Color off and neutral");
+    Expect(!depthxr::ResolveRuntimeConfig(absent.document, "DCS.exe").image.enabled,
+           "Sharpening & Color must resolve off without an image block");
+
+    const auto parsed = depthxr::ParseConfig(image_config(
+        R"({"enabled":false,"defaults":{"sharpness":20,"brightness":55,"contrast":45,"saturation":60,)"
+        R"("gainRed":51,"gainGreen":49,"gainBlue":52.5},)"
+        R"("profiles":[{"name":"Off one","enabled":false,"applicationIds":["dcs"],"settings":{"sharpness":99}},)"
+        R"({"name":"Crisp","enabled":true,"mode":"custom","applicationIds":["dcs"],)"
+        R"("settings":{"sharpness":70,"saturation":65}}]})"));
+    Expect(parsed.ok, "An image block must parse: " + parsed.error);
+    Expect(parsed.warnings.empty(), "A complete image block must not warn");
+    const auto& defaults = parsed.document.image.defaults;
+    Expect(defaults.sharpness == 20.0 && defaults.brightness == 55.0 && defaults.contrast == 45.0 &&
+               defaults.saturation == 60.0 && defaults.gain_red == 51.0 && defaults.gain_green == 49.0 &&
+               defaults.gain_blue == 52.5,
+           "Image defaults must parse every value");
+    Expect(parsed.document.image.profiles.size() == 2, "Both image profiles must parse");
+
+    const auto dcs = depthxr::ResolveRuntimeConfig(parsed.document, "C:\\Games\\DCS.exe").image;
+    Expect(dcs.enabled && dcs.profile_name == "Crisp", "The first enabled image profile must own its application");
+    Expect(dcs.sharpness == 70.0 && dcs.saturation == 65.0 && dcs.brightness == 50.0 && dcs.contrast == 50.0 &&
+               dcs.gain_red == 50.0 && dcs.gain_green == 50.0 && dcs.gain_blue == 50.0,
+           "An image profile's settings must resolve as written, a value it leaves out neutral");
+    const auto other = depthxr::ResolveRuntimeConfig(parsed.document, "acs.exe").image;
+    Expect(!other.enabled, "An application without an image profile must stay off while the default profile is off");
+
+    const auto defaults_on = depthxr::ParseConfig(image_config(R"({"enabled":true,"defaults":{"contrast":60}})"));
+    Expect(defaults_on.ok, "An image default profile must parse");
+    const auto via_defaults = depthxr::ResolveRuntimeConfig(defaults_on.document, "acs.exe").image;
+    Expect(via_defaults.enabled && via_defaults.contrast == 60.0 && via_defaults.sharpness == 0.0 &&
+               via_defaults.profile_name.empty() && !depthxr::ImageSettingsAreNeutral(via_defaults),
+           "The image default profile must apply to applications without their own profile");
+    const auto on_neutral = depthxr::ParseConfig(image_config(R"({"enabled":true})"));
+    Expect(on_neutral.ok &&
+               depthxr::ImageSettingsAreNeutral(depthxr::ResolveRuntimeConfig(on_neutral.document, "acs.exe").image),
+           "An image module that is on with nothing set must be neutral");
+
+    for (const char* bad : {R"({"defaults":{"sharpness":101}})", R"({"defaults":{"brightness":-1}})",
+                            R"({"defaults":{"gainRed":"50"}})", R"({"profiles":[{"name":"x","settings":{}}]})",
+                            R"({"profiles":[{"applicationIds":["dcs"],"settings":{"saturation":150}}]})",
+                            R"({"enabled":"yes"})"}) {
+        Expect(!depthxr::ParseConfig(image_config(bad)).ok, std::string("An invalid image block was accepted: ") + bad);
+    }
+    const auto unknown = depthxr::ParseConfig(image_config(R"({"defaults":{"sharpness":1,"gamma":3}})"));
+    Expect(unknown.ok && !unknown.warnings.empty(), "An unknown image key must warn, not fail");
 }
 
 void TestMirrorConfigParsingAndResolution() {
-    const auto absent = depthxr::ParseConfig(MirrorConfig(""));
+    const auto mirror_config = [](const std::string& mirror_module) {
+        std::string config = CropConfig("");
+        config.insert(config.size() - 2, std::string(R"(,"mirror":)") + mirror_module);
+        return config;
+    };
+    const auto absent = depthxr::ParseConfig(CropConfig(""));
     const depthxr::MirrorSettings built_in;
     Expect(absent.ok && !absent.document.mirror.enabled && absent.document.mirror.profiles.empty() &&
                absent.document.mirror.bindings.empty(),
@@ -6703,7 +7445,7 @@ void TestMirrorConfigParsingAndResolution() {
            "The mirror window must resolve off without a mirror block");
 
     // As the app writes it: whole numbers as floats where the field is a number.
-    const auto parsed = depthxr::ParseConfig(MirrorConfig(
+    const auto parsed = depthxr::ParseConfig(mirror_config(
         R"({"enabled":false,"bindings":[{"type":"keyboard","chord":["Ctrl","Alt","M"]}],)"
         R"("defaults":{"smoothing":60.0,"levelHorizon":false,"eye":"left","margin":15.0,"aspect":"16:9",)"
         R"("width":1280,"frameRate":60},)"
@@ -6727,7 +7469,7 @@ void TestMirrorConfigParsingAndResolution() {
     Expect(!other.enabled && other.bindings.size() == 1,
            "An application without a mirror profile must stay off while the default profile is off");
 
-    const auto defaults_on = depthxr::ParseConfig(MirrorConfig(R"({"enabled":true,"defaults":{"aspect":"4:3"}})"));
+    const auto defaults_on = depthxr::ParseConfig(mirror_config(R"({"enabled":true,"defaults":{"aspect":"4:3"}})"));
     Expect(defaults_on.ok, "A mirror default profile must parse");
     const auto via_defaults = depthxr::ResolveRuntimeConfig(defaults_on.document, "acs.exe").mirror;
     Expect(via_defaults.enabled && via_defaults.aspect == depthxr::MirrorAspect::k4x3 &&
@@ -6735,7 +7477,7 @@ void TestMirrorConfigParsingAndResolution() {
            "The mirror default profile must apply to applications without their own, a value left out the default");
     for (const char* aspect : {"16:9", "16:10", "4:3", "1:1", "21:9"}) {
         const auto each = depthxr::ParseConfig(
-            MirrorConfig(std::string(R"({"defaults":{"aspect":")") + aspect + R"("}})"));
+            mirror_config(std::string(R"({"defaults":{"aspect":")") + aspect + R"("}})"));
         Expect(each.ok && std::string(depthxr::ToString(each.document.mirror.defaults.aspect)) == aspect,
                std::string("A mirror aspect must parse and name itself: ") + aspect);
     }
@@ -6751,16 +7493,262 @@ void TestMirrorConfigParsingAndResolution() {
                             R"({"defaults":{"fillMonitor":1}})", R"({"defaults":{"monitor":7}})",
                             R"({"defaults":{"monitor":"01234567890123456789012345678901234567890123456789012345678901234"}})",
                             R"({"bindings":"F9"})", R"({"enabled":"yes"})"}) {
-        Expect(!depthxr::ParseConfig(MirrorConfig(bad)).ok,
+        Expect(!depthxr::ParseConfig(mirror_config(bad)).ok,
                std::string("An invalid mirror block was accepted: ") + bad);
     }
     const auto fill_only =
-        depthxr::ParseConfig(MirrorConfig(R"({"enabled":true,"defaults":{"fillMonitor":true,"monitor":""}})"));
+        depthxr::ParseConfig(mirror_config(R"({"enabled":true,"defaults":{"fillMonitor":true,"monitor":""}})"));
     Expect(fill_only.ok && fill_only.document.mirror.defaults.fill_monitor &&
                fill_only.document.mirror.defaults.monitor.empty(),
            "Fill a monitor with no monitor chosen must parse (the mirror is then a window)");
-    const auto unknown = depthxr::ParseConfig(MirrorConfig(R"({"defaults":{"smoothing":1,"zoom":3}})"));
+    const auto unknown = depthxr::ParseConfig(mirror_config(R"({"defaults":{"smoothing":1,"zoom":3}})"));
     Expect(unknown.ok && !unknown.warnings.empty(), "An unknown mirror key must warn, not fail");
+}
+
+void TestCropTangentMath() {
+    // Asymmetric, canted-style FOV: left -55, right 45, up 50, down -60 degrees.
+    constexpr double kDeg = 3.14159265358979323846 / 180.0;
+    const depthxr::ViewFov fov{-55.0 * kDeg, 45.0 * kDeg, 50.0 * kDeg, -60.0 * kDeg};
+    depthxr::CropSettings settings;
+    settings.top = 10.0;
+    settings.bottom = 20.0;
+    settings.outer = 15.0;
+    settings.inner = 5.0;
+
+    const depthxr::CropFractions left_eye = depthxr::CropFractionsForEye(settings, 0);
+    const depthxr::CropFractions right_eye = depthxr::CropFractionsForEye(settings, 1);
+    Expect(left_eye.left == 0.15 && left_eye.right == 0.05 && right_eye.left == 0.05 && right_eye.right == 0.15,
+           "Outer must be the left eye's left edge and the right eye's right edge");
+    Expect(left_eye.top == 0.10 && right_eye.bottom == 0.20, "Top and bottom must apply to both eyes");
+
+    const depthxr::ViewFov cropped = depthxr::CropViewFov(fov, left_eye);
+    const double l = std::tan(fov.angle_left), r = std::tan(fov.angle_right);
+    const double u = std::tan(fov.angle_up), d = std::tan(fov.angle_down);
+    const double hspan = r - l, vspan = u - d;
+    Expect(std::abs(std::tan(cropped.angle_left) - (l + 0.15 * hspan)) < 1e-12, "Left edge must move in by 15% of the tangent span");
+    Expect(std::abs(std::tan(cropped.angle_right) - (r - 0.05 * hspan)) < 1e-12, "Right edge must move in by 5% of the tangent span");
+    Expect(std::abs(std::tan(cropped.angle_up) - (u - 0.10 * vspan)) < 1e-12, "Top edge must move in by 10% of the tangent span");
+    Expect(std::abs(std::tan(cropped.angle_down) - (d + 0.20 * vspan)) < 1e-12, "Bottom edge must move in by 20% of the tangent span");
+    const double kept_width = (std::tan(cropped.angle_right) - std::tan(cropped.angle_left)) / hspan;
+    const double kept_height = (std::tan(cropped.angle_up) - std::tan(cropped.angle_down)) / vspan;
+    Expect(std::abs(kept_width - depthxr::CropRetainedWidth(settings)) < 1e-12 &&
+               std::abs(kept_height - depthxr::CropRetainedHeight(settings)) < 1e-12,
+           "The tangent spans kept must match the retained width and height");
+    Expect(std::abs(depthxr::CropRetainedPixels(settings) - 0.8 * 0.7) < 1e-12, "Retained pixels must be width x height");
+
+    // Neutral settings leave the FOV exactly as it was; out-of-range values clamp to 40%.
+    const depthxr::ViewFov same = depthxr::CropViewFov(fov, depthxr::CropFractionsForEye({}, 0));
+    Expect(std::abs(same.angle_left - fov.angle_left) < 1e-12 && std::abs(same.angle_down - fov.angle_down) < 1e-12,
+           "A neutral crop must not change the FOV");
+    Expect(depthxr::CropIsNeutral({}) && !depthxr::CropIsNeutral(settings), "Neutral detection");
+    depthxr::CropSettings extreme;
+    extreme.outer = 90.0;
+    extreme.inner = 90.0;
+    Expect(std::abs(depthxr::CropRetainedWidth(extreme) - 0.2) < 1e-12, "Each edge must clamp to 40%");
+
+    // Recommendation scaling: a cut dimension down to a multiple of four, at
+    // least four, never above max or the original; an uncut one untouched.
+    Expect(depthxr::CropRecommendedDimension(4000, 0.8, 8000) == 3200, "4000 x 0.8 must recommend 3200");
+    Expect(depthxr::CropRecommendedDimension(3001, 0.5, 0) == 1500, "A cut size must round down to a multiple of 4");
+    Expect(depthxr::CropRecommendedDimension(2468, 0.85, 0) == 2096, "2468 x 0.85 = 2097.8 must recommend 2096");
+    Expect(depthxr::CropRecommendedDimension(3500, 0.9, 0) == 3148, "3500 x 0.9 = 3150 must recommend 3148");
+    for (std::uint32_t size = 1000; size < 1040; ++size) {
+        const std::uint32_t cut = depthxr::CropRecommendedDimension(size, 0.73, 0);
+        Expect(cut % 4 == 0 && cut <= size * 0.73 + 0.5 && cut + 4 > size * 0.73 - 0.5,
+               "Every cut size must be the multiple of 4 at or under the scaled one");
+    }
+    Expect(depthxr::CropRecommendedDimension(4000, 1.0, 3000) == 3000, "Scaling must respect the maximum");
+    Expect(depthxr::CropRecommendedDimension(3001, 1.0, 0) == 3001, "An uncut dimension must stay the runtime's");
+    Expect(depthxr::CropRecommendedDimension(10, 0.0, 0) == 4, "A cut size must keep at least four pixels");
+    Expect(depthxr::CropRecommendedDimension(3, 0.5, 0) == 3, "A size under four pixels must not grow");
+    Expect(depthxr::CropRecommendedDimension(4000, 0.5, 1001) == 1001, "A cut size must respect the maximum");
+    Expect(depthxr::CropRecommendedDimension(4000, 1.5, 0) == 4000, "Scaling must never raise the recommendation");
+}
+
+void TestCropGateAndSwapchainJudgement() {
+    using depthxr::CropGate;
+    depthxr::CropGateInput input;
+    input.configured = true;
+    input.fov_mutable = true;
+    Expect(depthxr::DecideCropGate(input) == CropGate::kApply, "A mutable runtime must allow the crop");
+    input.fov_mutable = false;
+    Expect(depthxr::DecideCropGate(input) == CropGate::kImmutable, "An immutable runtime must keep the crop off");
+    input.fov_mutable.reset();
+    Expect(depthxr::DecideCropGate(input) == CropGate::kImmutable,
+           "An unknown fovMutable must never be treated as mutable");
+    input.fov_mutable = true;
+    input.quadviews = true;
+    Expect(depthxr::DecideCropGate(input) == CropGate::kQuadviews, "Quadviews must keep the crop off");
+    input.quadviews = false;
+    input.conflicting_layer = true;
+    Expect(depthxr::DecideCropGate(input) == CropGate::kLayerConflict, "A FOV layer must keep the crop off");
+    input.configured = false;
+    Expect(depthxr::DecideCropGate(input) == CropGate::kOff, "Unconfigured crop is off");
+
+    Expect(depthxr::IsFovCropLayerName("XR_APILAYER_MLEDOUR_fov_crop") &&
+               depthxr::IsFovCropLayerName("xr_apilayer_mledour_fov_crop.dll") &&
+               !depthxr::IsFovCropLayerName("XR_APILAYER_MBUCCHIA_toolkit"),
+           "The fov_crop layer must be recognised by name");
+
+    // A layer above VectorXR is found by the name in its manifest, whatever
+    // its DLL is called.
+    {
+        using depthxr::ApiLayerManifest;
+        using depthxr::ImplicitApiLayer;
+        const char* text = R"({
+  "file_format_version": "1.0.0",
+  "api_layer": {
+    "instance_extensions": [{"name": "XR_EXT_not_the_layer", "extension_version": 1}],
+    "functions": {"xrNegotiateLoaderApiLayerInterface": "negotiate"},
+    "name": "XR_APILAYER_MLEDOUR_fov_crop",
+    "library_path": ".\\bin\\crop \"fov\".dll",
+    "api_version": "1.0",
+    "implementation_version": "1",
+    "description": "FOV crop { with braces ] in a string",
+    "disable_environment": "DISABLE_XR_APILAYER_MLEDOUR_fov_crop"
+  }
+})";
+        ApiLayerManifest manifest;
+        Expect(depthxr::ParseApiLayerManifest(text, manifest) && manifest.name == "XR_APILAYER_MLEDOUR_fov_crop" &&
+                   manifest.library_path == ".\\bin\\crop \"fov\".dll" &&
+                   manifest.disable_environment == "DISABLE_XR_APILAYER_MLEDOUR_fov_crop" &&
+                   manifest.enable_environment.empty(),
+               "A manifest's layer name, library and disable variable must be read, not a nested name: " +
+                   manifest.name + " / " + manifest.library_path);
+        Expect(!depthxr::ParseApiLayerManifest("{\"file_format_version\": \"1.0.0\"}", manifest) &&
+                   !depthxr::ParseApiLayerManifest("{\"api_layer\": {\"library_path\": \"a.dll\"}}", manifest) &&
+                   !depthxr::ParseApiLayerManifest("not json", manifest) &&
+                   !depthxr::ParseApiLayerManifest("{\"api_layer\": {\"name\": \"unterminated", manifest),
+               "A file that names no layer is not a manifest");
+        const std::vector<std::string> names = depthxr::ExplicitApiLayerNames(" XR_APILAYER_one;XR_APILAYER_two ;;");
+        Expect(names.size() == 2 && names[0] == "XR_APILAYER_one" && names[1] == "XR_APILAYER_two",
+               "XR_ENABLE_API_LAYERS is a list of layer names");
+
+        ImplicitApiLayer crop;
+        crop.manifest.name = "XR_APILAYER_MLEDOUR_fov_crop";
+        crop.manifest.disable_environment = "DISABLE_CROP";
+        crop.library = L"C:\\Layers\\renamed-by-its-installer.dll"; // not the name anyone would guess
+        ImplicitApiLayer other;
+        other.manifest.name = "XR_APILAYER_MBUCCHIA_toolkit";
+        other.library = L"C:\\Layers\\toolkit.dll";
+        ImplicitApiLayer opt_in;
+        opt_in.manifest.name = "XR_APILAYER_MLEDOUR_fov_crop";
+        opt_in.manifest.enable_environment = "ENABLE_CROP";
+        opt_in.library = L"C:\\Layers\\opt-in.dll";
+        const auto is_crop = [](std::string_view name) { return depthxr::IsFovCropLayerName(name); };
+        std::vector<std::wstring> in_process = {L"C:\\Layers\\renamed-by-its-installer.dll", L"C:\\Layers\\toolkit.dll"};
+        std::vector<std::string> set;
+        const auto loaded = [&](const std::wstring& library) {
+            return std::find(in_process.begin(), in_process.end(), library) != in_process.end();
+        };
+        const auto environment = [&](const std::string& variable) {
+            return std::find(set.begin(), set.end(), variable) != set.end();
+        };
+        Expect(depthxr::ApiLayerEnabled({other, crop}, {}, is_crop, loaded, environment),
+               "An enabled implicit layer is found by its manifest's name, whatever its DLL is called");
+        Expect(!depthxr::ApiLayerEnabled({other}, {}, is_crop, loaded, environment), "Another layer is not it");
+        set = {"DISABLE_CROP"};
+        Expect(!depthxr::ApiLayerEnabled({crop}, {}, is_crop, loaded, environment),
+               "A layer switched off by its disable variable is not in the chain");
+        set.clear();
+        in_process = {L"C:\\Layers\\toolkit.dll"};
+        Expect(!depthxr::ApiLayerEnabled({crop}, {}, is_crop, loaded, environment),
+               "A registered layer whose library is not loaded is not in the chain");
+        in_process = {L"C:\\Layers\\opt-in.dll"};
+        Expect(!depthxr::ApiLayerEnabled({opt_in}, {}, is_crop, loaded, environment),
+               "A layer that needs its enable variable is not in the chain without it");
+        set = {"ENABLE_CROP"};
+        Expect(depthxr::ApiLayerEnabled({opt_in}, {}, is_crop, loaded, environment), "...and is with it");
+        Expect(depthxr::ApiLayerEnabled({}, {"XR_APILAYER_other", "XR_APILAYER_MLEDOUR_fov_crop"}, is_crop, loaded,
+                                        environment) &&
+                   !depthxr::ApiLayerEnabled({}, {"XR_APILAYER_other"}, is_crop, loaded, environment),
+               "A layer enabled by name (XR_ENABLE_API_LAYERS, the application's list) is found too");
+    }
+
+    // Quad-Views-Foveated beside the crop: a conflict only where it changes
+    // the application's views.
+    {
+        using depthxr::QuadViewsFoveatedCropConflict;
+        Expect(QuadViewsFoveatedCropConflict({"absent", true, true}).empty() &&
+                   QuadViewsFoveatedCropConflict({}).empty(),
+               "No Quad-Views-Foveated, no conflict");
+        for (const char* position : {"above", "below"}) {
+            for (const bool fov_override : {false, true}) {
+                Expect(QuadViewsFoveatedCropConflict({position, false, fov_override}).empty(),
+                       "It bypasses itself for an application without XR_KHR_D3D11_enable");
+            }
+        }
+        const std::string above = QuadViewsFoveatedCropConflict({"above", true, false});
+        Expect(above.find("loaded above VectorXR") != std::string::npos &&
+                   above.find("Direct3D 11") != std::string::npos &&
+                   above == QuadViewsFoveatedCropConflict({"above", true, true}),
+               "Above a Direct3D 11 application it is a conflict, whatever its settings: " + above);
+        const std::string below = QuadViewsFoveatedCropConflict({"below", true, true});
+        Expect(below.find("loaded below VectorXR") != std::string::npos &&
+                   below.find("fov_tangent") != std::string::npos,
+               "Below, its field-of-view override is the conflict: " + below);
+        Expect(QuadViewsFoveatedCropConflict({"below", true, false}).empty(),
+               "Below with no field-of-view override it is no conflict");
+        depthxr::QuadViewsFoveatedCropInput unknown;
+        unknown.position = "below";
+        Expect(!QuadViewsFoveatedCropConflict(unknown).empty(), "What is not known counts as a conflict");
+
+        using depthxr::QuadViewsFoveatedSettingsOverrideFov;
+        // Its shipped file sets none.
+        Expect(!QuadViewsFoveatedSettingsOverrideFov("") &&
+                   !QuadViewsFoveatedSettingsOverrideFov("# Common settings\r\nsmoothen_focus_view_edges=0.2\r\n"
+                                                         "sharpen_focus_view=0.7\r\nturbo_mode=0\r\n\r\n[Oculus]\r\n"
+                                                         "peripheral_multiplier=0.4\r\nfocus_multiplier=1.1\r\n"),
+               "Settings without fov_tangent override nothing");
+        Expect(QuadViewsFoveatedSettingsOverrideFov("fov_tangent_x=0.8\n") &&
+                   QuadViewsFoveatedSettingsOverrideFov("turbo_mode=0\nfov_tangent_y=0.75") &&
+                   QuadViewsFoveatedSettingsOverrideFov("[PimaxXR]\r\nfov_tangent_x=0.9\r\n") &&
+                   QuadViewsFoveatedSettingsOverrideFov("[exe:DCS]\n  FOV_Tangent_Y = 0.5 \n"),
+               "fov_tangent_x or fov_tangent_y below 1 is an override, in any section");
+        Expect(!QuadViewsFoveatedSettingsOverrideFov("fov_tangent_x=1\nfov_tangent_y=1.0\n") &&
+                   !QuadViewsFoveatedSettingsOverrideFov("fov_tangent_x=1.5\n") &&
+                   !QuadViewsFoveatedSettingsOverrideFov("#fov_tangent_x=0.8\n// fov_tangent_y=0.8\n") &&
+                   !QuadViewsFoveatedSettingsOverrideFov("my_fov_tangent_x=0.8\nfov_tangent_x\n"),
+               "1 (or more: it clamps to 1), comments and other names are no override");
+        Expect(QuadViewsFoveatedSettingsOverrideFov("fov_tangent_x=\n") &&
+                   QuadViewsFoveatedSettingsOverrideFov("fov_tangent_y=abc\n") &&
+                   QuadViewsFoveatedSettingsOverrideFov("fov_tangent_x=1\nfov_tangent_x=0.7\n"),
+               "A value that cannot be read, or a later one below 1, counts as an override");
+    }
+
+    // OpenXR Toolkit beside the crop: what is said depends on where it is.
+    {
+        const std::string above = depthxr::PerformanceCropToolkitAdvice("above");
+        const std::string below = depthxr::PerformanceCropToolkitAdvice("below");
+        Expect(above.find("above VectorXR") != std::string::npos && above.find("FOV override") != std::string::npos &&
+                   above.find("foveat") == std::string::npos,
+               "Above, only the Toolkit's FOV override matters: " + above);
+        Expect(below.find("below VectorXR") != std::string::npos && below.find("uncropped") != std::string::npos &&
+                   below.find("foveated rendering") != std::string::npos && below.find("upscaling") != std::string::npos &&
+                   below.find("compound") != std::string::npos && below.find("FOV override") != std::string::npos &&
+                   below.find("above VectorXR") != std::string::npos,
+               "Below, its foveation and upscaling work from the uncropped views, and the sizes compound: " + below);
+        Expect(depthxr::PerformanceCropToolkitAdvice("absent").empty() &&
+                   depthxr::PerformanceCropToolkitAdvice("below-bypassed").empty(),
+               "No Toolkit at work, nothing to say");
+    }
+
+    const depthxr::CropSwapchainExtents extents{4000, 4000, 3200, 2800};
+    using depthxr::CropSwapchainFit;
+    Expect(depthxr::JudgeCropSwapchain(3200, 2800, extents) == CropSwapchainFit::kHonored, "The recommendation is honored");
+    Expect(depthxr::JudgeCropSwapchain(6400, 2800, extents) == CropSwapchainFit::kHonored,
+           "A double-wide image of the recommendation is honored");
+    Expect(depthxr::JudgeCropSwapchain(4000, 4000, extents) == CropSwapchainFit::kFullSize, "A native-size image is full size");
+    Expect(depthxr::JudgeCropSwapchain(8000, 4000, extents) == CropSwapchainFit::kFullSize,
+           "A double-wide native image is full size");
+    Expect(depthxr::JudgeCropSwapchain(3200, 4000, extents) == CropSwapchainFit::kFullSize,
+           "A full-height image is full size even when its width follows");
+    Expect(depthxr::JudgeCropSwapchain(1024, 512, extents) == CropSwapchainFit::kIgnored, "A HUD-sized image is ignored");
+
+    Expect(depthxr::CropStateName(depthxr::CropState::kFullSize) == "full-size" &&
+               depthxr::CropStateName(depthxr::CropState::kNoQuery) == "no-query" &&
+               depthxr::CropStateName(depthxr::CropState::kImmutable) == "immutable",
+           "Crop state names are the app's");
 }
 
 void TestDepthSubmissionRestorePreservesApplicationDeltas() {
@@ -8341,6 +9329,8 @@ int main() {
     TestFrameGenModuleOptional();
     TestFrameGenProfileResolution();
     TestFrameGenEyePrediction();
+    TestFrameGenPoseTime();
+    TestFrameGenPredictionMeter();
     TestFrameGenInvalidSettingsRejected();
     TestFrameGenToggleBindingList();
     TestFrameGenOsdRows();
@@ -8390,7 +9380,13 @@ int main() {
     TestStereoBoostScalesRotatedEyeBaseline();
     TestQuadViewConvergenceKeepsInsetOffsetsAligned();
     TestDepthSubmissionRestorePreservesApplicationDeltas();
+    TestCropConfigParsingAndResolution();
+    TestCropQuadViewsMath();
+    TestCropFillConfigParsingAndResolution();
+    TestImageConfigParsingAndResolution();
     TestMirrorConfigParsingAndResolution();
+    TestCropTangentMath();
+    TestCropGateAndSwapchainJudgement();
     TestPivotYawAmplifiesBeyondDeadzone();
     TestPivotYawNoOpInsideDeadzone();
     TestSwapchainImageQueuePreservesFifo();

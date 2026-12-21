@@ -31,6 +31,15 @@ class DelayedActionSetAttachment {
         private_action_set_attached_ = false;
         fallback_attempted_ = false;
         has_seen_frame_boundary_ = false;
+        application_has_action_sets_ = false;
+    }
+
+    void SetApplicationHasActionSets(bool has_action_sets) noexcept {
+        application_has_action_sets_ = has_action_sets;
+    }
+
+    [[nodiscard]] bool ApplicationHasActionSets() const noexcept {
+        return application_has_action_sets_;
     }
 
     void SetPrivateActionSet(ActionSetHandle action_set) noexcept {
@@ -66,7 +75,7 @@ class DelayedActionSetAttachment {
 
     [[nodiscard]] std::optional<Attempt> PrepareFallbackAttachment() noexcept {
         if (private_action_set_ == ActionSetHandle{} || session_attachment_completed_ ||
-            private_action_set_attached_ || fallback_attempted_ ||
+            private_action_set_attached_ || fallback_attempted_ || application_has_action_sets_ ||
             completed_frames_ <= fallback_grace_frames_) {
             return std::nullopt;
         }
@@ -130,6 +139,7 @@ class DelayedActionSetAttachment {
     bool private_action_set_attached_{false};
     bool fallback_attempted_{false};
     bool has_seen_frame_boundary_{false};
+    bool application_has_action_sets_{false};
 };
 
 } // namespace depthxr

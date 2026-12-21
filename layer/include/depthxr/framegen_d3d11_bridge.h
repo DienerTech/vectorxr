@@ -110,6 +110,10 @@ class D3D11Bridge {
     // write the runtime's colour images as render targets do, multisampled
     // images are resolved to one sample, and depth images are depth targets.
     static XrSwapchainCreateInfo RuntimeCreateInfo(const XrSwapchainCreateInfo& info);
+    // Session-aware variant: shrinks upfront-known private depth swapchains to
+    // 1x1, sampleCount=1 (unless VECTORXR_FRAMEGEN_PRIVATE_DEPTH_1X1=off).
+    XrSwapchainCreateInfo RuntimeCreateInfoForSession(const XrSwapchainCreateInfo& info,
+                                                      bool* private_depth_1x1 = nullptr) const;
     // After the runtime created `swapchain` from RuntimeCreateInfo(info):
     // makes an image for each of its images (`enumerate` is the runtime's).
     bool AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateInfo& info,
@@ -166,6 +170,9 @@ class D3D11Bridge {
     // context's lock (multithread protection on), on the thread entering it.
     // Set and cleared while no bridge call runs.
     void SetContextWaitHookForTest(std::function<void()> hook);
+    // Tests: fail the next Direct3D 11 written-fence Signal call with E_FAIL
+    // without signalling the fence (one-shot).
+    void SetFailNextSignalForTest(bool fail);
     // A release of an image nothing was drawn into: no copy; the runtime's
     // image keeps what it had.
     void Abandoned(XrSwapchain swapchain);

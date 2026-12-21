@@ -31,7 +31,11 @@
     "layers": {
       "label": "Слои OpenXR",
       "subtitle": "Просмотр и управление порядком неявных слоёв",
-      "status": "Система"
+      "status": "Система",
+      "conflictCount_one": "{count} конфликт",
+      "conflictCount_few": "{count} конфликта",
+      "conflictCount_many": "{count} конфликтов",
+      "conflictCount_other": "{count} конфликта"
     },
     "guides": {
       "label": "Руководства",
@@ -56,6 +60,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "Более плавное движение за счёт генерируемых кадров"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "Меньше пикселей за счёт обрезки краёв обзора"
+    },
+    "image": {
+      "label": "Резкость и цвет",
+      "subtitle": "Повышение резкости и настройка цветов"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -82,7 +94,8 @@
     "debugExported": "Отладочные сведения экспортированы",
     "debugExportCanceled": "Экспорт отладки отменён",
     "debugExportFailed": "Не удалось экспортировать отладочные сведения",
-    "importInvalidJson": "Ошибка импорта: файл не является допустимым JSON"
+    "importInvalidJson": "Ошибка импорта: файл не является допустимым JSON",
+    "launchWithWindowsFailed": "Не удалось обновить автозапуск с Windows"
   },
   "resetConfirm": "Сбросить VectorXR до значений по умолчанию?\n\nБудут удалены все сохранённые параметры, записи реестра приложений, профили и данные обнаружения приложений OpenXR. Это действие невозможно отменить.",
   "updates": {
@@ -252,5 +265,10 @@
   },
   "setupGuide": {
     "title": "Руководство по настройке"
+  },
+  "layerConflictBanner": {
+    "title": "Обнаружены потенциально конфликтующие слои OpenXR:",
+    "openLayers": "Открыть слои OpenXR",
+    "dismiss": "Скрыть"
   }
 }

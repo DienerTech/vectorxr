@@ -29,7 +29,9 @@
     "layers": {
       "label": "OpenXR Layers",
       "subtitle": "Inspect and manage implicit layer order",
-      "status": "System"
+      "status": "System",
+      "conflictCount_one": "{count} conflict",
+      "conflictCount_other": "{count} conflicts"
     },
     "guides": {
       "label": "Guides",
@@ -54,6 +56,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "Smoother motion with generated frames"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "Render fewer pixels by cropping the view's edges"
+    },
+    "image": {
+      "label": "Sharpening & Color",
+      "subtitle": "Sharpen the image and adjust its colors"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -80,7 +90,8 @@
     "debugExported": "Debug information exported",
     "debugExportCanceled": "Debug export canceled",
     "debugExportFailed": "Failed to export debug information",
-    "importInvalidJson": "Import failed: file is not valid JSON"
+    "importInvalidJson": "Import failed: file is not valid JSON",
+    "launchWithWindowsFailed": "Failed to update Windows startup setting"
   },
   "resetConfirm": "Reset VectorXR to defaults?\n\nThis will erase all saved settings, application registry entries, profiles, and OpenXR application discovery data. This cannot be undone.",
   "updates": {
@@ -244,5 +255,10 @@
   },
   "setupGuide": {
     "title": "Setup guide"
+  },
+  "layerConflictBanner": {
+    "title": "Potentially conflicting OpenXR layers detected:",
+    "openLayers": "Open OpenXR Layers",
+    "dismiss": "Dismiss"
   }
 }

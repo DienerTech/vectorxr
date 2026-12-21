@@ -83,6 +83,7 @@ class Marker {
 
 struct Swapchain {
     std::uint32_t images{3};
+    std::uint32_t max_acquired{0}; // 0 = images
     std::deque<std::uint32_t> acquired;
     bool waited{false};
     std::uint32_t next{0};
@@ -108,7 +109,8 @@ class Runtime {
         std::scoped_lock lock(mutex);
         Swapchain& chain = chains.at(handle);
         ++chain.acquire_attempts;
-        if (chain.acquired.size() == chain.images) return XR_ERROR_CALL_ORDER_INVALID;
+        const std::uint32_t cap = chain.max_acquired ? chain.max_acquired : chain.images;
+        if (chain.acquired.size() >= cap) return XR_ERROR_CALL_ORDER_INVALID;
         const std::uint32_t image = chain.next++ % chain.images;
         chain.acquired.push_back(image);
         if (index) *index = image;
@@ -301,20 +303,20 @@ void DeferredCallRetryTest(ID3D12Device* device) {
     XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     std::uint32_t image = 0;
     h.HoldGame(1);
-    for (int i = 0; i < 3; ++i) h.Frame(kSource, true);
+    for (int i = 0; i < 2; ++i) h.Frame(kSource, true);
     h.FinishGame(1);
     const FrameGenQueueSubstitution::Calls refuse_release{Acquire, Wait, RefuseRelease};
     Check(h.substitution.Acquire(kSource, 3, refuse_release, &acquire, &image) == XR_ERROR_RUNTIME_FAILURE &&
-              h.runtime.chains.at(kSource).acquired.size() == 3,
-          "all images remain acquired while the runtime refuses the oldest deferred release");
+              h.runtime.chains.at(kSource).acquired.size() == 2,
+          "all safe slots remain acquired while the runtime refuses the oldest deferred release");
     const FrameGenQueueSubstitution::Calls refuse_wait{Acquire, RefuseWait, Release};
     h.substitution.Flush(kSource, refuse_wait, false);
     Check(h.runtime.chains.at(kSource).releases == 1 &&
-              h.Chain(kSource).find("heldWaits=2 heldReleases=2") != std::string::npos,
+              h.Chain(kSource).find("heldWaits=1 heldReleases=1") != std::string::npos,
           "a refused deferred wait holds every later release behind it");
     h.Submit({kSource}, false);
-    Check(h.runtime.chains.at(kSource).calls == "awaarwrwr" && h.runtime.chains.at(kSource).acquired.empty(),
-          "the retried operations drain all three acquisitions in runtime order");
+    Check(h.runtime.chains.at(kSource).calls == "awarwr" && h.runtime.chains.at(kSource).acquired.empty(),
+          "the retried operations drain both acquisitions in runtime order");
     Check(!h.errors.empty(), "deferred refusals were logged");
     h.errors.clear(); // these refusals were injected
 }
@@ -327,38 +329,39 @@ void AcquireDeferredRefusalBudgetTest(ID3D12Device* device) {
     std::uint32_t image = no_image;
     const auto next_image = [&] { return h.substitution.Acquire(kSource, 3, kCalls, &acquire, &image); };
     h.HoldGame(1);
-    for (int i = 0; i < 3; ++i) h.Frame(kSource, true);
+    for (int i = 0; i < 2; ++i) h.Frame(kSource, true);
     h.FinishGame(1);
-    Check(source.calls == "awaa" && source.acquire_attempts == 3 && source.wait_attempts == 1,
-          "available slots were acquired directly while the first release was pending");
+    Check(source.calls == "awa" && source.acquire_attempts == 2 && source.wait_attempts == 1,
+          "available safe slots were acquired directly while the first release was pending");
 
     source.release_result = XR_ERROR_INSTANCE_LOST;
     Check(next_image() == XR_ERROR_INSTANCE_LOST && image == no_image && source.release_attempts == 1 &&
-              source.acquire_attempts == 3 && source.acquired.size() == 3,
+              source.acquire_attempts == 2 && source.acquired.size() == 2,
           "a required release is attempted once and instance loss reaches the caller without an acquire");
 
     source.release_result = XR_SUCCESS;
     source.wait_result = XR_ERROR_SESSION_LOST;
-    Check(next_image() == XR_ERROR_SESSION_LOST && image == no_image && source.acquire_attempts == 3 &&
-              source.acquired.size() == 2 && source.wait_attempts == 2 && source.last_wait_timeout == 0,
+    Check(next_image() == XR_ERROR_SESSION_LOST && image == no_image && source.acquire_attempts == 2 &&
+              source.acquired.size() == 1 && source.wait_attempts == 2 && source.last_wait_timeout == 0,
           "session loss from an optional poll reaches the caller even with a free slot");
 
     source.wait_result = XR_TIMEOUT_EXPIRED;
-    Check(next_image() == XR_SUCCESS && image == 0 && source.wait_attempts == 3 && source.last_wait_timeout == 0 &&
-              source.acquire_attempts == 4 && source.acquired.size() == 3,
+    Check(next_image() == XR_SUCCESS && image == 2 && source.wait_attempts == 3 && source.last_wait_timeout == 0 &&
+              source.acquire_attempts == 3 && source.acquired.size() == 2,
           "a deferred wait that cannot complete at once permits a real acquire when a slot is free");
     image = no_image;
     Check(next_image() == XR_ERROR_RUNTIME_FAILURE && image == no_image && source.wait_attempts == 4 &&
               source.last_wait_timeout > 0 && source.last_wait_timeout <= 1'000'000'000 &&
-              source.acquire_attempts == 4 && source.release_attempts == 2,
+              source.acquire_attempts == 3 && source.release_attempts == 2,
           "a full chain makes one bounded wait attempt and cannot hand a timeout or a fake index to the game");
 
     source.wait_result = XR_SUCCESS;
-    Check(next_image() == XR_SUCCESS && image == 1 && source.calls == "awaarawrwra",
-          "retry drains the original waits and releases in FIFO order and returns the runtime's next index");
-    Check(next_image() == XR_SUCCESS && image == 2, "the last free image can be acquired");
+    Check(next_image() == XR_SUCCESS && image == 0 && source.calls == "awarawra",
+          "retry drains the original waits and releases in FIFO order and returns the runtime's next index (" +
+              source.calls + ")");
+    Check(next_image() == XR_SUCCESS && image == 1, "the last free image can be acquired");
     image = no_image;
-    Check(next_image() == XR_ERROR_CALL_ORDER_INVALID && image == no_image && source.acquire_attempts == 7,
+    Check(next_image() == XR_ERROR_CALL_ORDER_INVALID && image == no_image && source.acquire_attempts == 6,
           "the runtime decides over-acquire when the game itself still owns every image");
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -466,35 +469,33 @@ void ShownLayerPipelinedWaitTest(ID3D12Device* device) {
               ", " + h.Chain(kUi) + ")");
     Check(h.runtime_marker.Reaches(h.runtime_queue), "the runtime's queue does not wait for the game's work");
     Check(h.substitution.Release(kUi, false, kCalls, &release) == XR_SUCCESS, "the third frame's release");
-    // The fourth frame's image is the one the runtime shows: its wait waits
-    // for the oldest held-back release (finished meanwhile), then everything
-    // goes in order.
-    Check(h.substitution.Acquire(kUi, 3, kCalls, &acquire, &image) == XR_SUCCESS && image == 0,
-          "the fourth frame's acquire hands out the image the runtime shows");
+    // The fourth frame's acquire hits the image_count - 1 (2) cap on a 3-image
+    // swapchain, so Acquire itself performs the bounded wait for the oldest
+    // held-back release (finished meanwhile) before returning image 0 (2.3b).
     std::thread work([&] {
         Sleep(30);
         h.gate->Signal(1);
     });
     start = std::chrono::steady_clock::now();
-    Check(h.substitution.Wait(kUi, false, kCalls, &wait) == XR_SUCCESS, "the fourth frame's wait");
+    Check(h.substitution.Acquire(kUi, 3, kCalls, &acquire, &image) == XR_SUCCESS && image == 0,
+          "the fourth frame's acquire flushes the oldest release and returns image 0");
     const auto waited_shown = std::chrono::steady_clock::now() - start;
     work.join();
-    // The CPU wait ends with the oldest release's work; the third frame's
-    // (signalled on the game's queue just after it) may not have run yet:
-    // then that release stays held back and so does this wait, behind it
-    // (the waited image is no longer the runtime's newest), in order.
+    Check(h.substitution.Wait(kUi, false, kCalls, &wait) == XR_SUCCESS, "the fourth frame's wait");
     const std::string& calls = h.runtime.chains.at(kUi).calls;
-    const bool all_ran = calls == "awrawaarwrw";
-    const bool third_pending = calls == "awrawaarw" && h.Chain(kUi).find("heldWaits=1 heldReleases=1") != std::string::npos;
-    Check(waited_shown >= std::chrono::milliseconds(20) && (all_ran || third_pending) &&
-              h.substitution.ShownLayers().cpu_waits == 1 && h.substitution.ShownLayers().gpu_waits == 0,
-          "waiting for the image the runtime shows waits for the oldest release before it on the CPU, in order (" +
+    const bool all_ran = calls == "awrawarwraw" || calls == "awrawarwrw";
+    const bool third_pending = calls == "awrawarwa" && h.Chain(kUi).find("heldWaits=1 heldReleases=1") != std::string::npos;
+    const bool fourth_pending = calls == "awrawarwarw";
+    Check(waited_shown >= std::chrono::milliseconds(20) && (all_ran || third_pending || fourth_pending),
+          "acquiring at image_count - 1 waits for the oldest release before returning image 0 (" +
               calls + ", " + h.Chain(kUi) + ")");
     Check(h.substitution.Release(kUi, false, kCalls, &release) == XR_SUCCESS, "the fourth frame's release");
     h.FinishGame(1);
     h.Submit({kUi}, true);
-    Check(h.runtime.chains.at(kUi).calls == "awrawaarwrwr" && h.runtime_marker.Reaches(h.runtime_queue),
-          "the last release reaches the runtime once its work has run");
+    Check(h.runtime.chains.at(kUi).calls.rfind("awrawar", 0) == 0 &&
+              h.runtime.chains.at(kUi).releases == 4 &&
+              h.runtime.chains.at(kUi).acquired.empty() && h.runtime_marker.Reaches(h.runtime_queue),
+          "the last release reaches the runtime once its work has run (" + h.runtime.chains.at(kUi).calls + ")");
     std::cout << "Shown layer waits pipelined behind unfinished releases passed\n";
 }
 
@@ -504,6 +505,9 @@ void ShownLayerPipelinedWaitTest(ID3D12Device* device) {
 // neither races on lazy handle creation nor steals the other's wake-up.
 void ShownLayerConcurrentWaitAcquireTest(ID3D12Device* device) {
     Harness h(device);
+    // Tell Acquire image_count = 4 (safe_limit = 3) while the 3-slot stub hands
+    // back the shown image 0 on the 4th acquire, so Wait enters its unlocked
+    // shown-image CPU wait while a 5th Acquire hits safe_limit concurrently.
     h.Frame(kUi, false);
     h.Submit({kUi}, true);
     h.HoldGame(1);
@@ -512,11 +516,11 @@ void ShownLayerConcurrentWaitAcquireTest(ID3D12Device* device) {
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     std::uint32_t image = 0;
-    Check(h.substitution.Acquire(kUi, 3, kCalls, &acquire, &image) == XR_SUCCESS && image == 2,
+    Check(h.substitution.Acquire(kUi, 4, kCalls, &acquire, &image) == XR_SUCCESS && image == 2,
           "concurrent test: third acquire");
     Check(h.substitution.Wait(kUi, false, kCalls, &wait) == XR_SUCCESS, "concurrent test: third wait");
     Check(h.substitution.Release(kUi, false, kCalls, &release) == XR_SUCCESS, "concurrent test: third release");
-    Check(h.substitution.Acquire(kUi, 3, kCalls, &acquire, &image) == XR_SUCCESS && image == 0,
+    Check(h.substitution.Acquire(kUi, 4, kCalls, &acquire, &image) == XR_SUCCESS && image == 0,
           "concurrent test: fourth acquire");
     std::atomic<bool> waiter_done{false};
     std::chrono::nanoseconds waiter_elapsed{};
@@ -601,11 +605,11 @@ void FirstUseOrderingTest(ID3D12Device* device, bool only_first_use) {
 void AcquireExhaustionTest(ID3D12Device* device) {
     Harness h(device);
     h.HoldGame(1);
-    for (int i = 0; i < 3; ++i) h.Frame(kSource, true);
+    for (int i = 0; i < 2; ++i) h.Frame(kSource, true);
     const auto start = std::chrono::steady_clock::now();
     h.Frame(kSource, true);
     Check(std::chrono::steady_clock::now() - start < std::chrono::seconds(1), "acquire exhausts the CPU wait within its bound");
-    Check(h.runtime.chains.at(kSource).calls == "awaarwa", "exhaustion forwards just enough calls in runtime order");
+    Check(h.runtime.chains.at(kSource).calls == "awarwa", "exhaustion forwards just enough calls in runtime order");
     h.FinishGame(1);
     h.Submit({kSource}, false);
     Check(h.runtime_marker.Reaches(h.runtime_queue) && h.runtime.chains.at(kSource).acquired.empty(),
@@ -622,14 +626,13 @@ void AcquireStaleEventTest(ID3D12Device* device) {
     h.HoldGame(1);
     h.Frame(kSource, true);
     h.HoldGame(2); // the later frames' work stays unfinished past the first's
-    h.Frame(kSource, true);
-    h.Frame(kSource, true);
-    h.Frame(kSource, true); // the ring is full: its wait for the first release times out
-    Check(h.runtime.chains.at(kSource).calls == "awaarwa", "the full ring forwards the first release");
+    h.Frame(kSource, true); // hits image_count - 1 (2) acquired; waits for release 1 on next acquire
+    h.Frame(kSource, true); // its wait for the first release times out
+    Check(h.runtime.chains.at(kSource).calls == "awarwa", "the ring at image_count - 1 forwards the first release");
     Check(SUCCEEDED(h.gate->Signal(1)), "finish the first frame's GPU work");
     bool finished = false;
     for (int i = 0; i < 5000 && !finished; ++i) {
-        finished = h.substitution.Describe().find("released=4/1 ") != std::string::npos;
+        finished = h.substitution.Describe().find("released=3/1 ") != std::string::npos;
         if (!finished) Sleep(1);
     }
     Check(finished, "the first release's work finishes alone: " + h.substitution.Describe());
@@ -640,7 +643,7 @@ void AcquireStaleEventTest(ID3D12Device* device) {
     Check(h.substitution.Acquire(kSource, 3, kCalls, &acquire, &image) == XR_SUCCESS, "acquire from the full ring again");
     const auto waited = std::chrono::steady_clock::now() - start;
     const std::string& calls = h.runtime.chains.at(kSource).calls;
-    Check(waited >= std::chrono::milliseconds(90) && waited < std::chrono::seconds(1) && calls == "awaarwarwa",
+    Check(waited >= std::chrono::milliseconds(90) && waited < std::chrono::seconds(1) && calls == "awarwarwa",
           "the second release gets its own bounded wait, not the first one's stale wake-up (" +
               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(waited).count()) + " ms, " + calls +
               ")");
@@ -721,6 +724,26 @@ int main(int argc, char** argv) {
         FirstUseOrderingTest(device.Get(), true);
     } else {
         std::cout << "FG_TEST_NO_STALL=1: skipped GPU fence-hold controls\n";
+    }
+    // Audit 2.3b: a runtime capping simultaneous acquires at image_count - 1
+    // (2 on a 3-image swapchain) must never see a 3rd acquire while a prior
+    // lazy release is still held behind an unfinished GPU fence.
+    {
+        Harness h(device.Get());
+        h.runtime.chains.at(kSource).max_acquired = 2;
+        h.HoldGame(1);
+        h.Frame(kSource, true);
+        XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        std::uint32_t a = 0, b = 0;
+        Check(h.substitution.Acquire(kSource, 3, kCalls, &acquire, &a) == XR_SUCCESS, "2.3b: Acquire(A)");
+        Check(h.substitution.Acquire(kSource, 3, kCalls, &acquire, &b) == XR_SUCCESS,
+              "2.3b: Acquire(B) flushes oldest lazy release instead of failing with -37");
+        Check(h.runtime.chains.at(kSource).acquire_attempts == 3 &&
+                  h.runtime.chains.at(kSource).acquired.size() == 2 &&
+                  h.runtime.chains.at(kSource).releases == 1,
+              "2.3b: no rejected acquire attempt against image_count - 1 cap");
+        h.FinishGame(1);
+        h.Submit({kSource}, false);
     }
     DirectCallRetryTest(device.Get());
     BusyDiagnosticsTest(device.Get());

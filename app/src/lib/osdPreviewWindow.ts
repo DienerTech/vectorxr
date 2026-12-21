@@ -12,7 +12,7 @@ export function useOsdPreviewWindow(settings: Ref<OsdSettings>, compact: Ref<boo
   let nativeWindow: WebviewWindow | null = null
   let browserWindow: Window | null = null
   let disposed = false
-  const publish = () => channel.postMessage({ type: 'settings', settings: { ...osdLayout(settings.value), compact: compact.value }, legible: legible.value, pivotSnapLine: pivotSnapLine.value, diagnostics: diagnostics.value, locale: locale.value, theme: document.documentElement.dataset.theme })
+  const publish = () => channel.postMessage({ type: 'settings', settings: { ...osdLayout(settings.value), compact: compact.value }, legible: legible.value, pivotSnapLine: pivotSnapLine.value, diagnostics: diagnostics.value, locale: locale.value, theme: document.documentElement.dataset.theme, style: document.documentElement.dataset.style })
   channel.onmessage = ({ data }) => {
     if (data?.type === 'ready') publish()
     if (data?.type === 'view' && typeof data.legible === 'boolean') legible.value = data.legible
@@ -25,7 +25,7 @@ export function useOsdPreviewWindow(settings: Ref<OsdSettings>, compact: Ref<boo
   }
   watch([settings, compact, legible, pivotSnapLine, diagnostics, locale], publish, { deep: true })
   const themeObserver = new MutationObserver(publish)
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-style'] })
   function close() {
     void nativeWindow?.close().catch(() => {})
     browserWindow?.close()

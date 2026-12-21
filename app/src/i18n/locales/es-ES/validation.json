@@ -28,6 +28,12 @@
     "aspect": "{field} debe ser {values}",
     "monitor": "{field} debe ser un texto de {max} caracteres como máximo"
   },
+  "cropFill": {
+    "style": "{field} debe ser helmet, visor, halo, color o image",
+    "fit": "{field} debe ser stretch, cover o contain",
+    "tint": "{field} debe ser un color como #RRGGBB",
+    "imagePath": "{field} debe ser la ruta completa de un archivo PNG, como D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} debe incluir al menos una tecla",
     "chordUnsupportedKey": "{field} contiene una tecla no admitida: {key}",
@@ -71,11 +77,14 @@
   "version": "version debe ser igual a {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo y Frame Generation están activados para {targets}. Frame Generation se encarga del ritmo de fotogramas; Turbo permanece desactivado en las sesiones en las que se ejecuta Frame Generation.",
+    "cropQuadviewsOverlap": "Performance Crop y Quadviews están activados para {targets}. En los juegos Direct3D 11 o 12, Performance Crop recorta las vistas periféricas. Permanece desactivado con las vistas cuádruples propias de un visor (Varjo) y en otros juegos con Quadviews activado.",
     "mirrorFillNoMonitorDefault": "Ventana espejo estabilizada: «Llenar un monitor» está activado en el perfil predeterminado sin ningún monitor elegido. El espejo se abre como una ventana normal hasta que se elija uno.",
     "mirrorFillNoMonitorProfile": "Ventana espejo estabilizada: «Llenar un monitor» está activado en el perfil {profile} sin ningún monitor elegido. El espejo se abre como una ventana normal hasta que se elija uno.",
     "moreApplications_one": "{count} más",
     "moreApplications_other": "{count} más",
-    "applicationsWithoutProfile": "aplicaciones sin perfil personalizado"
+    "applicationsWithoutProfile": "aplicaciones sin perfil personalizado",
+    "cropDefaultProfile": "el perfil predeterminado",
+    "cropFillImageMissing": "El relleno de Performance Crop está configurado con tu propia imagen en {targets}, pero no se ha elegido ningún PNG. La zona recortada seguirá negra hasta que elijas uno."
   },
   "store": {
     "loadBlocked": "No se pudo cargar la configuración, así que el guardado está desactivado para conservar el archivo en el disco: {error}. Corrige el archivo y vuelve a abrir VectorXR, importa una configuración o restablece los valores predeterminados.",

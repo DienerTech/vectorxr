@@ -7,6 +7,7 @@
     { "term": "Pivot", "strict": true, "note": "Feature: head rotation tuning. 'pivot' as an ordinary word may be translated." },
     { "term": "Quadviews", "strict": true, "note": "Feature: dynamic foveated rendering." },
     { "term": "Frame Generation", "strict": true, "note": "Feature: generated frames. Keep both words, capitalised." },
+    { "term": "Performance Crop", "strict": true, "note": "Feature: renders a narrower field of view. Keep both words, capitalised." },
     { "term": "Position Assist", "strict": true, "note": "Pivot feature." },
     { "term": "Depth Lock", "strict": true, "note": "Depth feature." },
     { "term": "Interpolate", "strict": false, "note": "Frame Generation mode name; keep where it names the mode." },

@@ -7,7 +7,7 @@
     "tools": "Wyświetlanie i narzędzia"
   },
   "badges": {
-    "new": "Nowość",
+    "new": "Nowość w 0.22",
     "beta": "Beta",
     "experimental": "Eksperymentalne"
   },
@@ -35,6 +35,8 @@
     "refresh": "Odświeżenia gogli",
     "focus": "Ostro tam, gdzie patrzysz",
     "periphery": "Mniej detali na brzegach",
+    "kept": "Renderowane",
+    "cropped": "Przycięte",
     "before": "Przed",
     "after": "Po",
     "headTurn": "Obracasz głowę",
@@ -44,13 +46,13 @@
     "depthPlane": "Płaszczyzna głębi",
     "wait": "Czekanie na środowisko",
     "render": "Gra renderuje",
-    "osdPanel": "Panel OSD",
-    "mirrorWindow": "Okno podglądu VectorXR",
-    "smoothedCopy": "Kopia, wygładzona",
     "binding": "Twoje przypisanie",
+    "pngFiles": "PNG dla każdego oka",
+    "osdPanel": "Panel OSD",
     "runtimeMirror": "Podgląd oprogramowania gogli",
     "sameImage": "Ten sam obraz",
-    "pngFiles": "PNG dla każdego oka"
+    "mirrorWindow": "Okno podglądu VectorXR",
+    "smoothedCopy": "Kopia, wygładzona"
   },
   "items": {
     "start": {
@@ -99,7 +101,7 @@
           "points": {
             "a": "**Jedno ulepszenie w jednej grze:** wyłącz profil tej gry na stronie ulepszenia.",
             "b": "**Jedno ulepszenie wszędzie:** wyłącz jego profil domyślny i profile niestandardowe.",
-            "c": "**Wszystko, na razie:** wyłącz **VectorXR włączony** w Ustawieniach albo w menu ikony w zasobniku. Większość zatrzymuje się od razu. Quadviews i taktowanie Frame Generation zostają do ponownego uruchomienia gry.",
+            "c": "**Wszystko, na razie:** wyłącz **VectorXR włączony** w Ustawieniach albo w menu ikony w zasobniku. Większość zatrzymuje się od razu. Quadviews, Performance Crop i taktowanie Frame Generation zostają do ponownego uruchomienia gry.",
             "d": "**Wyjmij z łańcucha:** wyłącz warstwę VectorXR na stronie **Warstwy OpenXR**. Gry w ogóle przestają ją ładować.",
             "e": "**Usuń:** odinstaluj VectorXR w Windows. To usuwa aplikację i wyrejestrowuje warstwę."
           }
@@ -130,7 +132,7 @@
           "body": "Quadviews renderuje każde oko jako dwa obrazy: ostry tam, gdzie patrzysz, i w niższej rozdzielczości dla reszty widoku. Ze śledzeniem wzroku ostry obszar podąża za oczami, bez niego za głową. GPU rysuje znacznie mniej pikseli, więc możesz podnieść jakość lub liczbę klatek w grze."
         },
         "when": {
-          "body": "Sama gra musi obsługiwać quad views OpenXR. **DCS** to główny testowany tytuł (Options > VR > Use Quad View). Włączenie Quadviews nie sprawi, że zwykła gra stereo zacznie renderować cztery widoki. To funkcja eksperymentalna dla gier Direct3D 11."
+          "body": "Sama gra musi obsługiwać quad views OpenXR. **DCS** to główny testowany tytuł (Options > VR > Use Quad View). Włączenie Quadviews nie sprawi, że zwykła gra stereo zacznie renderować cztery widoki. To funkcja eksperymentalna dla gier Direct3D 11 lub 12."
         },
         "setup": {
           "steps": {
@@ -211,8 +213,75 @@
           "points": {
             "a": "**Falujące krawędzie lub smużenie:** wypróbuj Interpolate albo Sprzęt NVIDIA jako źródło ruchu.",
             "b": "**FG GOTOWY:** gra już utrzymuje częstotliwość odświeżania albo środowisko trzyma klatki na połowie częstotliwości.",
-            "c": "**FG N/D:** obrazów tej gry nie da się użyć. OSD i strona podają powód."
+            "c": "**FG N/D:** obrazów tej gry nie da się użyć. OSD i strona podają powód.",
+            "d": "**Czarny pas na krawędzi przy szybkich obrotach głowy:** włącz **Wypełniaj krawędzie przy szybkich obrotach** w sekcji **Zaawansowane** profilu. To opcja eksperymentalna; wyłącz ją, jeśli obraz wygląda źle.",
+            "e": "**Widok przestrzeliwuje, gdy głowa się zatrzymuje:** wypróbuj **Zmniejsz nadmierną predykcję** w sekcji **Zaawansowane** profilu, zaczynając od 50. To opcja eksperymentalna i nie działa w środowiskach, które same ograniczają predykcję, takich jak środowisko Pimax."
           }
+        }
+      }
+    },
+    "crop": {
+      "title": "Performance Crop",
+      "summary": "Przytnij brzegi widoku, na które rzadko patrzysz, aby gra renderowała mniej pikseli.",
+      "sections": {
+        "what": {
+          "body": "Performance Crop zwęża widok każdego oka u góry, u dołu i na zewnętrznych krawędziach, a grę prosi o renderowanie odpowiednio mniejszego obrazu. Przycięcie 8% u góry, 15% u dołu i 10% na zewnętrznych krawędziach zostawia około 69% pikseli."
+        },
+        "when": {
+          "body": "Pomaga w grach ograniczonych przez GPU, które dobierają rozmiar obrazu według zalecenia OpenXR. Gra, która sama wybiera rozmiar obrazu, oszczędza niewiele. Środowisko uruchomieniowe musi pozwalać na zmianę pola widzenia. Z Quadviews VectorXR funkcja przycina widoki peryferyjne w grach Direct3D 11 lub 12, a z własnymi poczwórnymi widokami gogli pozostaje wyłączona."
+        },
+        "setup": {
+          "steps": {
+            "1": "Zarejestruj grę i dodaj dla niej profil Performance Crop.",
+            "2": "Zacznij od ustawienia **Łagodne**, albo **Kokpit** lub **Sim racing**.",
+            "3": "Kliknij **Zapisz zmiany** i uruchom grę ponownie.",
+            "4": "Zwiększaj przycięcie stopniowo, dopóki nie zauważasz brzegów."
+          }
+        },
+        "check": {
+          "body": "Stan działających gier na stronie mówi, czy przycięcie działa, a wyświetlacz ekranowy pokazuje **Crop** w wierszu modułów. Dziennik podaje rozmiary obrazu zaproponowane grze."
+        },
+        "fill": {
+          "heading": "Wypełnij odcięty obszar",
+          "body": "Zamiast czerni VectorXR może pokazać w przyciętym obszarze obraz: **Hełm**, **Wizjer**, **Wyścigowe halo**, **Jednolity kolor** lub **Własny obraz** (plik PNG). Włącz to w profilu, wybierz obraz i ustaw jego odcień, krycie, jasność, miękkość krawędzi i zaokrąglenie rogów, korzystając z podglądu na stronie. Działa w trakcie gry i domyślnie jest wyłączone. Wyłącz, jeśli przycięty obszar pozostaje czarny albo obraz wygląda źle."
+        },
+        "off": {
+          "body": "Wyłącz profil gry, zapisz i uruchom grę ponownie. Przycięcie zostaje do ponownego uruchomienia, nawet jeśli wyłączysz VectorXR włączony."
+        },
+        "problems": {
+          "points": {
+            "a": "**Czarne ramki na brzegach:** to przycięty obszar. Przytnij mniej albo włącz **Wypełnij odcięty obszar**, aby pokazać tam obraz.",
+            "b": "**Ucięte elementy HUD:** zmniejsz krawędź, która je ucina.",
+            "c": "**Pozostaje wyłączone:** stan podaje powód, na przykład środowisko, które na to nie pozwala, własne poczwórne widoki gogli lub inną warstwę pola widzenia."
+          }
+        }
+      }
+    },
+    "image": {
+      "title": "Ostrość i kolor",
+      "summary": "Wyostrz obraz gry i dostosuj jasność, kontrast, nasycenie i balans kolorów.",
+      "sections": {
+        "what": {
+          "body": "Ostrość i kolor przetwarza obraz każdego oka, zanim trafi do gogli. **Ostrość** wydobywa miękkie detale bez dodawania wielu szumów i obwódek. **Jasność**, **Kontrast**, **Nasycenie** i balans kanałów **Czerwony**, **Zielony** i **Niebieski** zmieniają kolory. Wyświetlacz ekranowy i inne nakładki pozostają bez zmian."
+        },
+        "when": {
+          "body": "Używaj go w grze, która wygląda miękko albo zbyt ciemno lub blado w goglach. Działa w grach Direct3D 11 i Direct3D 12. Gry Vulkan nie są jeszcze obsługiwane."
+        },
+        "setup": {
+          "steps": {
+            "1": "Zarejestruj grę i dodaj dla niej profil Ostrość i kolor.",
+            "2": "Zacznij od **Ostrości** około 30–50. Zostaw suwaki koloru na 50, co niczego nie zmienia.",
+            "3": "Kliknij **Zapisz zmiany**. Zmiany działają w trakcie gry, więc możesz poprawiać i zapisywać ponownie."
+          }
+        },
+        "check": {
+          "body": "Strona pokazuje działające gry jako **Aktywne**, gdy obraz jest przetwarzany, a wyświetlacz ekranowy pokazuje **Obraz** w wierszu modułów."
+        },
+        "off": {
+          "body": "Wyłącz profil gry i zapisz albo przywróć każdy suwak do wartości neutralnej. Oba sposoby działają od razu."
+        },
+        "problems": {
+          "body": "Każde przejście kosztuje ułamek milisekundy na oko na nowej karcie graficznej. Obserwuj wiersze wydajności wyświetlacza ekranowego po włączeniu. Jeśli przetwarzanie się nie uda, wyświetlany jest oryginalny obraz gry, a strona to zgłasza."
         }
       }
     },
@@ -373,18 +442,19 @@
       "motion": "Ruch między dwiema klatkami gry",
       "interpolate": "Najczyściej, ok. 1 klatkę później",
       "extrapolate": "Bez opóźnienia, więcej artefaktów na krawędziach",
+      "rarelyLook": "Rzadko patrzysz na brzegi",
       "neck": "Tu kończy się zakres szyi",
       "deadzone": "W martwej strefie: 1:1",
       "biggerWorld": "Oczy bliżej: większy świat",
       "compactWorld": "Oczy dalej: bardziej zwarty świat",
+      "mirror": "Lustro na pulpicie",
+      "fullRes": "Pełna rozdzielczość",
+      "folder": "Obrazy\\VectorXR",
       "frames_one": "{count} klatka",
       "frames_few": "{count} klatki",
       "frames_many": "{count} klatek",
       "frames_other": "{count} klatki",
-      "windowCapture": "Przechwytywanie okna",
-      "mirror": "Lustro na pulpicie",
-      "fullRes": "Pełna rozdzielczość",
-      "folder": "Obrazy\\VectorXR"
+      "windowCapture": "Przechwytywanie okna"
     }
   },
   "walkthroughs": {
@@ -427,6 +497,24 @@
         "3": "Tworzy nową klatkę na każde odświeżenie pomiędzy nimi, więc ruch wygląda płynnie.",
         "4": "Interpolate ma najmniej artefaktów, ale pokazuje każdą klatkę gry mniej więcej klatkę później. Extrapolate nie dodaje opóźnienia, ale pokazuje więcej artefaktów na krawędziach.",
         "5": "Wyłącz wygładzanie środowiska, dodaj profil dla gry, zapisz i uruchom ją ponownie. Wtedy obok liczby klatek w OSD pojawi się FG WŁ."
+      }
+    },
+    "crop": {
+      "title": "Obejrzyj: jak działa Performance Crop",
+      "steps": {
+        "1": "Rzadko patrzysz na same brzegi widoku każdego oka, a gra i tak je renderuje.",
+        "2": "Performance Crop przycina górną, dolną i zewnętrzną krawędź widoku każdego oka.",
+        "3": "Gra dostaje prośbę o odpowiednio mniejszy obraz, więc GPU rysuje mniej pikseli: tutaj około 69%.",
+        "4": "Dodaj profil Performance Crop, zacznij od ustawienia Łagodne, zapisz i uruchom grę ponownie. Zwiększaj, dopóki nie zauważasz brzegów."
+      }
+    },
+    "image": {
+      "title": "Obejrzyj: jak działa Ostrość i kolor",
+      "steps": {
+        "1": "Obraz każdego oka przechodzi przez VectorXR w drodze do gogli.",
+        "2": "Ostrość wydobywa miękkie detale bez dodawania wielu szumów i obwódek.",
+        "3": "Jasność, kontrast, nasycenie i balans kolorów zmieniają kolory. OSD i inne nakładki pozostają bez zmian.",
+        "4": "Dodaj profil Ostrość i kolor, zacznij od Ostrości około 30–50 i zapisz. Zmiany działają w trakcie gry."
       }
     },
     "pivot": {

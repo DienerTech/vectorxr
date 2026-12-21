@@ -19,7 +19,8 @@ std::string Failure(const char* operation, HRESULT result) {
 }
 
 // Texels of an sRGB format's view and of half-float images are linear; 8-bit
-// and 10-bit UNORM images hold display-encoded values.
+// and 10-bit UNORM images hold display-encoded values (as Sharpening & Color
+// and Frame Generation take them).
 bool LinearTexels(const SubmittedFormat& format) {
     return format.srgb || format.kind == SubmittedPixelKind::kFloat16;
 }
@@ -331,8 +332,7 @@ void MirrorSwapChain::Reset() {
 
 // ---------------------------------------------------------------- Direct3D 11
 
-D3D11Mirror::D3D11Mirror(ID3D11Device* device, ID3D11DeviceContext* context, bool context_states)
-    : context_states_(context_states), device_(device), context_(context) {}
+D3D11Mirror::D3D11Mirror(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device), context_(context) {}
 
 bool D3D11Mirror::Ensure(std::string& error) {
     if (ready_) return true;
@@ -359,21 +359,6 @@ bool D3D11Mirror::Ensure(std::string& error) {
         error = Failure("Creating the mirror's constant buffer", result);
         return false;
     }
-    // A context state of the pass's own, where the device has them: the
-    // game's whole state comes back with one swap. Without, the draw's own
-    // state is saved and restored.
-    ComPtr<ID3D11Device1> device1;
-    if (context_states_ && SUCCEEDED(device_.As(&device1)) && SUCCEEDED(context_.As(&context1_))) {
-        const D3D_FEATURE_LEVEL level = device_->GetFeatureLevel();
-        const UINT flags = (device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
-                               ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
-                               : 0;
-        if (FAILED(device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
-                                                     nullptr, &state_))) {
-            state_.Reset();
-        }
-    }
-    if (!state_) context1_.Reset();
     failed_ = false;
     ready_ = true;
     return true;
@@ -432,89 +417,6 @@ MirrorDrawResult D3D11Mirror::Prepare(const MirrorDraw& draw, std::string& error
     }
     if (fresh) back_buffer_.Reset();
     return swapchain_.Ready() ? MirrorDrawResult::kShown : MirrorDrawResult::kSkipped;
-}
-
-void D3D11Mirror::BeginDraw() {
-    if (state_) {
-        context1_->SwapDeviceContextState(state_.Get(), &game_state_);
-        context_->ClearState();
-    } else {
-        unpredicated_.emplace(context_.Get());
-        Saved& s = saved_;
-        s = {};
-        context_->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.render_targets, &s.depth_stencil);
-        context_->OMGetBlendState(&s.blend, s.blend_factor, &s.sample_mask);
-        context_->OMGetDepthStencilState(&s.depth_state, &s.stencil_ref);
-        context_->RSGetState(&s.rasterizer);
-        s.viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        context_->RSGetViewports(&s.viewport_count, s.viewports);
-        context_->VSGetShader(&s.vertex_shader, nullptr, nullptr);
-        context_->PSGetShader(&s.pixel_shader, nullptr, nullptr);
-        // The stages between the pass's two shaders: a geometry, hull or
-        // domain shader the game left bound would take the pass's triangle.
-        context_->GSGetShader(&s.geometry_shader, nullptr, nullptr);
-        context_->HSGetShader(&s.hull_shader, nullptr, nullptr);
-        context_->DSGetShader(&s.domain_shader, nullptr, nullptr);
-        context_->GSSetShader(nullptr, nullptr, 0);
-        context_->HSSetShader(nullptr, nullptr, 0);
-        context_->DSSetShader(nullptr, nullptr, 0);
-        context_->IAGetInputLayout(&s.input_layout);
-        context_->IAGetPrimitiveTopology(&s.topology);
-        context_->PSGetShaderResources(0, 1, &s.shader_resource);
-        context_->PSGetConstantBuffers(0, 1, &s.constant_buffer);
-        context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
-        context_->OMSetDepthStencilState(nullptr, 0);
-        // The default rasterizer state has no scissor test, so the game's
-        // scissor rectangles stay set and unused; its vertex and index
-        // buffers stay bound and unread (no input layout, Draw).
-        context_->RSSetState(nullptr);
-    }
-}
-
-void D3D11Mirror::EndDraw() {
-    ID3D11ShaderResourceView* no_source = nullptr;
-    context_->PSSetShaderResources(0, 1, &no_source);
-    context_->OMSetRenderTargets(0, nullptr, nullptr);
-    if (state_) {
-        context1_->SwapDeviceContextState(game_state_.Get(), nullptr);
-        game_state_.Reset();
-        return;
-    }
-    Saved& s = saved_;
-    context_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, s.render_targets, s.depth_stencil);
-    context_->OMSetBlendState(s.blend, s.blend_factor, s.sample_mask);
-    context_->OMSetDepthStencilState(s.depth_state, s.stencil_ref);
-    context_->RSSetState(s.rasterizer);
-    context_->RSSetViewports(s.viewport_count, s.viewports);
-    context_->VSSetShader(s.vertex_shader, nullptr, 0);
-    context_->PSSetShader(s.pixel_shader, nullptr, 0);
-    context_->GSSetShader(s.geometry_shader, nullptr, 0);
-    context_->HSSetShader(s.hull_shader, nullptr, 0);
-    context_->DSSetShader(s.domain_shader, nullptr, 0);
-    context_->IASetInputLayout(s.input_layout);
-    context_->IASetPrimitiveTopology(s.topology);
-    context_->PSSetShaderResources(0, 1, &s.shader_resource);
-    context_->PSSetConstantBuffers(0, 1, &s.constant_buffer);
-    for (ID3D11RenderTargetView* view : s.render_targets) {
-        if (view) view->Release();
-    }
-    const auto release = [](IUnknown* object) {
-        if (object) object->Release();
-    };
-    release(s.depth_stencil);
-    release(s.blend);
-    release(s.depth_state);
-    release(s.rasterizer);
-    release(s.vertex_shader);
-    release(s.pixel_shader);
-    release(s.geometry_shader);
-    release(s.hull_shader);
-    release(s.domain_shader);
-    release(s.input_layout);
-    release(s.shader_resource);
-    release(s.constant_buffer);
-    s = {};
-    unpredicated_.reset();
 }
 
 ID3D11ShaderResourceView* D3D11Mirror::Readable(ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& source_desc,
@@ -593,12 +495,6 @@ ID3D11ShaderResourceView* D3D11Mirror::Readable(ID3D11Texture2D* source, const D
 bool D3D11Mirror::Draw(ID3D11Texture2D* source, const SubmittedView& view, const SubmittedFormat& source_format,
                        ID3D11Texture2D* target, const MirrorDraw& draw, std::string& error, ID3D11Texture2D* focus) {
     if (!Ensure(error)) return false;
-    struct DrawScope {
-        D3D11Mirror& mirror;
-        ~DrawScope() { mirror.EndDraw(); }
-    };
-    BeginDraw();
-    const DrawScope draw_scope{*this};
     D3D11_TEXTURE2D_DESC source_desc{};
     source->GetDesc(&source_desc);
     if (!CheckDraw(view, source_format, source_desc.Format, source_desc.Width, source_desc.Height,

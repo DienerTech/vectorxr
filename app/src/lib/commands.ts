@@ -321,6 +321,24 @@ export async function listMonitors(): Promise<MonitorInfo[]> {
   })
 }
 
+// A PNG chosen in the system's file picker, for Performance Crop's fill; null
+// when it is canceled.
+export async function pickCropFillImage(startIn?: string): Promise<string | null> {
+  if (!tauriAvailable()) {
+    return null
+  }
+
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    defaultPath: startIn || undefined,
+    filters: [{ name: t('settings.fileTypes.pngImage'), extensions: ['png'] }],
+  })
+
+  return typeof selected === 'string' ? selected : null
+}
+
 // Where screenshots go when no folder is chosen: VectorXR in the Windows
 // Pictures folder. Empty outside the desktop app.
 export async function defaultScreenshotFolder(): Promise<string> {
@@ -507,7 +525,7 @@ export interface RuntimeStatusSession {
   // mirrorState (the stabilized mirror window): 'off' | 'pending' | 'active' | 'hidden' |
   //   'unsupported' | 'failed', or empty from older layers; mirrorReason is the layer's
   //   English text, shown as it reads.
-  state: { osdVisible?: boolean; osdCompact?: boolean; osdMessage?: string; quadviewsDiagnosticVisualization: boolean; turboState?: string; turboReason?: string; framegenState?: string; framegenReason?: string; framegenDepth?: string; framegenFlow?: string; framegenFlowMode?: string; framegenFlowReason?: string; mirrorVisible?: boolean; mirrorState?: string; mirrorReason?: string }
+  state: { osdVisible?: boolean; osdCompact?: boolean; osdMessage?: string; quadviewsDiagnosticVisualization: boolean; turboState?: string; turboReason?: string; framegenState?: string; framegenReason?: string; framegenDepth?: string; framegenFlow?: string; framegenFlowMode?: string; framegenFlowReason?: string; cropState?: string; cropReason?: string; imageState?: string; imageReason?: string; imageSharpening?: string; mirrorVisible?: boolean; mirrorState?: string; mirrorReason?: string }
 }
 
 export interface RuntimeStatusEnvelope {

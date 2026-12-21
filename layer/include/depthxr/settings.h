@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -647,6 +648,113 @@ struct FrameGenResolvedSettings : FrameGenSettings {
     FrameGenDiagnosticView diagnostic_view{FrameGenDiagnosticView::kOff};
 };
 
+// Performance Crop: the layer narrows the field of view each eye renders, in
+// tangent (image) space, and lowers the recommended image size to match, so a
+// cooperating game renders fewer pixels. Each edge is the percentage of the
+// eye's image cut away, 0-40. Outer is the left eye's left edge and the right
+// eye's right edge; inner is the nose side of each eye. Restart-required: the
+// layer latches the settings the first time the game asks for view sizes.
+
+// What Performance Crop shows in the area it cut away, instead of black
+// (crop_fill.h): a picture the layer draws once and submits as a composition
+// layer of its own under the game's. Unlike the crop's edges it follows the
+// settings while the game runs.
+enum class CropFillStyle {
+    kHelmet, // a helmet's opening: a lit lip, padding, a darker shell
+    kVisor,  // a fighter visor's frame: an accent line, ribs below
+    kHalo,   // a racing car's halo bar across the top, a dark cockpit around
+    kColor,  // the tint alone
+    kImage,  // the user's PNG
+};
+
+// How a PNG is laid over both eyes' whole field of view.
+enum class CropFillFit {
+    kStretch, // the picture's edges on the field of view's
+    kCover,   // its proportions kept, the field of view covered (parts cut off)
+    kContain, // its proportions kept, all of it shown (black beside it)
+};
+
+struct CropFillSettings {
+    bool enabled{false};
+    CropFillStyle style{CropFillStyle::kHelmet};
+    // 0xRRGGBB (the file's "#RRGGBB"): multiplies the picture's colours.
+    std::uint32_t tint{0xFFFFFF};
+    // 0-100: how much of the picture shows over the black of the cut area.
+    double opacity{100.0};
+    // 0-200, 100 leaves the picture's colours as they are.
+    double brightness{100.0};
+    // 0-100: how far from the game's image the picture fades in from black.
+    double softness{30.0};
+    // 0-100: how round the opening's corners are, from the cropped rectangle
+    // (0) to an oval (100). The game still renders the rectangle.
+    double rounding{0.0};
+    // CropFillStyle::kImage: a PNG's full path (UTF-8).
+    std::string image_path;
+    CropFillFit image_fit{CropFillFit::kStretch};
+};
+
+struct CropSettings {
+    double top{0.0};
+    double bottom{0.0};
+    double outer{0.0};
+    double inner{0.0};
+    // The app's "top and bottom together" control; no effect in the layer.
+    bool linked{false};
+    CropFillSettings fill;
+};
+
+struct CropProfile {
+    std::string name;
+    bool enabled{true};
+    ProfileMode mode{ProfileMode::Custom};
+    std::vector<std::string> application_ids;
+    CropSettings settings;
+};
+
+struct CropModuleConfig {
+    bool enabled{false};
+    CropSettings defaults;
+    std::vector<CropProfile> profiles;
+};
+
+struct CropResolvedSettings : CropSettings {
+    bool enabled{false};
+    std::string profile_name;
+};
+
+// Sharpening & Color (image_postfx.h): the layer sharpens the game's image
+// and changes its brightness, contrast, saturation and color balance before
+// the runtime gets it. Sharpness is 0-100 with 0 off; every other value is
+// 0-100 with 50 neutral. All neutral, nothing runs. Changes apply live.
+struct ImageSettings {
+    double sharpness{0.0};
+    double brightness{50.0};
+    double contrast{50.0};
+    double saturation{50.0};
+    double gain_red{50.0};
+    double gain_green{50.0};
+    double gain_blue{50.0};
+};
+
+struct ImageProfile {
+    std::string name;
+    bool enabled{true};
+    ProfileMode mode{ProfileMode::Custom};
+    std::vector<std::string> application_ids;
+    ImageSettings settings;
+};
+
+struct ImageModuleConfig {
+    bool enabled{false};
+    ImageSettings defaults;
+    std::vector<ImageProfile> profiles;
+};
+
+struct ImageResolvedSettings : ImageSettings {
+    bool enabled{false};
+    std::string profile_name;
+};
+
 enum class MirrorEye {
     Left,
     Right,
@@ -720,6 +828,8 @@ struct ConfigDocument {
     QuadViewsModuleConfig quadviews;
     TurboModuleConfig turbo;
     FrameGenModuleConfig framegen;
+    CropModuleConfig crop;
+    ImageModuleConfig image;
     MirrorModuleConfig mirror;
 };
 
@@ -731,6 +841,8 @@ struct ResolvedRuntimeConfig {
     QuadViewsResolvedSettings quadviews;
     TurboResolvedSettings turbo;
     FrameGenResolvedSettings framegen;
+    CropResolvedSettings crop;
+    ImageResolvedSettings image;
     MirrorResolvedSettings mirror;
 };
 

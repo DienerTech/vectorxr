@@ -40,6 +40,10 @@
       "label": "アプリケーションの検出",
       "observed_other": "{count} 個の OpenXR アプリを検出しました。",
       "none": "OpenXR アプリケーションはまだ検出されていません。"
+    },
+    "layerConflicts": {
+      "label": "競合する OpenXR レイヤー",
+      "detail_other": "競合する可能性のある OpenXR レイヤーが {count} 件有効です ({layers})。OpenXR レイヤーページを確認してください。"
     }
   },
   "overall": {

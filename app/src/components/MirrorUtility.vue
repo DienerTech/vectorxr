@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import GuideLink from './GuideLink.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 import BindingConflictWarnings from './BindingConflictWarnings.vue'
 import BindingListEditor from './BindingListEditor.vue'
 import DefaultProfileExclusions from './DefaultProfileExclusions.vue'
+import GuideLink from './GuideLink.vue'
 import I18nText from './I18nText.vue'
 import MirrorSettingsFields from './MirrorSettingsFields.vue'
 import ProfileShell from './ProfileShell.vue'
@@ -145,9 +145,9 @@ function settingsSummary(settings: MirrorSettings) {
       <h2 class="text-2xl font-semibold tracking-tight">{{ t('utilities.mirror.heading') }}</h2>
       <p class="mt-2 max-w-3xl text-sm leading-6 text-muted">{{ t('utilities.mirror.intro') }}</p>
       <p class="mt-1 max-w-3xl text-xs leading-5 text-muted" role="note">{{ t('utilities.mirror.liveNote') }}</p>
+      <GuideLink guide="mirror" class="mt-2" />
     </div>
 
-    <GuideLink guide="mirror" class="mb-3" />
     <SetupGuide class="mb-3" :title="t('utilities.mirror.notes.title')" :summary="t('utilities.mirror.notes.summary')">
       <ul class="list-disc space-y-1 pl-5 text-sm leading-6">
         <I18nText v-for="note in notes" :key="note.body" :keypath="note.body" tag="li">

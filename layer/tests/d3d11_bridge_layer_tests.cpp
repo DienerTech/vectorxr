@@ -28,6 +28,7 @@
 #include "depthxr/framegen_gpu.h"
 #include "depthxr/framegen_plan.h"
 #include "depthxr/game_context_lock.h"
+#include "depthxr/image_postfx.h"
 #include "depthxr/openxr_layer.h"
 #include "depthxr/openxr_loader_api_layer.h"
 #include "depthxr/quadviews_sizing.h"
@@ -399,6 +400,14 @@ struct Game {
     bool debug{false};
 };
 
+// BRIDGE_TEST_NO_DEBUG_LAYERS=1: neither Direct3D's debug layer is turned on,
+// and only the behavioural checks run (as on a machine without them). For a
+// run of one case where the debug layers must not be loaded.
+bool NoDebugLayers() {
+    const char* off = std::getenv("BRIDGE_TEST_NO_DEBUG_LAYERS");
+    return off && std::string(off) == "1";
+}
+
 bool MakeGame(bool hardware, Game& game) {
     ComPtr<IDXGIAdapter1> adapter;
     if (hardware) {
@@ -425,8 +434,10 @@ bool MakeGame(bool hardware, Game& game) {
     }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     const D3D_DRIVER_TYPE type = hardware ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP;
-    // The Direct3D 11 debug layer when its SDK layers are installed.
-    game.debug = SUCCEEDED(D3D11CreateDevice(adapter.Get(), type, nullptr,
+    // The Direct3D 11 debug layer when its SDK layers are installed (and not
+    // turned off: NoDebugLayers).
+    game.debug = !NoDebugLayers() &&
+                 SUCCEEDED(D3D11CreateDevice(adapter.Get(), type, nullptr,
                                              D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG, levels, 2,
                                              D3D11_SDK_VERSION, &game.device, nullptr, &game.context));
     if (!game.debug && FAILED(D3D11CreateDevice(adapter.Get(), type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -652,6 +663,8 @@ struct StandInSwapchain {
 struct ShownView {
     XrSwapchain swapchain{XR_NULL_HANDLE};
     std::uint32_t slice{0};
+    XrRect2Di rect{};                           // the view's rectangle of its image
+    XrFovf fov{};                               // the view's field of view
     XrStructureType next_type{XR_TYPE_UNKNOWN}; // the first structure of the view's chain
     bool depth{false};                          // the chain had XrCompositionLayerDepthInfoKHR
     XrSwapchain depth_swapchain{XR_NULL_HANDLE}; // ...naming this depth swapchain
@@ -676,7 +689,8 @@ struct StandIn {
     bool refuse_d3d12_instance{false}; // XR_ERROR_EXTENSION_NOT_PRESENT for instances with XR_KHR_D3D12_enable
     XrResult instance_failure{XR_SUCCESS};
     bool refuse_d3d12_session{false}; // XR_ERROR_GRAPHICS_DEVICE_INVALID for Direct3D 12 sessions
-    bool refuse_transfer_dst{false};  // swapchains with TRANSFER_DST are refused
+    bool refuse_transfer_dst{false};
+    bool refuse_1x1_depth{false};  // swapchains with TRANSFER_DST are refused
     std::uint32_t width_error{0};     // images this much wider than asked for
     LUID luid{};                      // the adapter it composes on
     std::uint32_t recommended_width{kWidth}; // each stereo view's recommended size
@@ -692,6 +706,9 @@ struct StandIn {
     bool pimax{false};
     // Where each shown view's image is read besides its centre (fractions of its size).
     std::vector<std::array<float, 2>> probes;
+    // The probes are fractions of the view's rectangle instead: for views
+    // that are a part of an image they share (Direct3D 12).
+    bool probes_in_view{false};
     // xrEndFrame reads nothing back (it never waits for the frame's work, as
     // a compositor's does not): a GPU-bound game's frames overlap its CPU work.
     bool unread{false};
@@ -1654,6 +1671,32 @@ XrResult SubImageRefusal(const XrFrameEndInfo& info, std::string& why) {
             }
         }
     }
+    for (auto* ext = static_cast<const XrBaseInStructure*>(info.next); ext; ext = ext->next) {
+        if (ext->type != XR_TYPE_SECONDARY_VIEW_CONFIGURATION_FRAME_END_INFO_MSFT) continue;
+        const auto& sec = *reinterpret_cast<const XrSecondaryViewConfigurationFrameEndInfoMSFT*>(ext);
+        for (std::uint32_t c = 0; c < sec.viewConfigurationCount; ++c) {
+            const auto& layer_info = sec.viewConfigurationLayersInfo[c];
+            for (std::uint32_t i = 0; i < layer_info.layerCount; ++i) {
+                const XrCompositionLayerBaseHeader* base = layer_info.layers ? layer_info.layers[i] : nullptr;
+                if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+                const auto& projection = *reinterpret_cast<const XrCompositionLayerProjection*>(base);
+                for (std::uint32_t v = 0; v < projection.viewCount; ++v) {
+                    const XrCompositionLayerProjectionView& view = projection.views[v];
+                    if (const XrResult result = check(view.subImage, "secondary colour", false); result != XR_SUCCESS) {
+                        return result;
+                    }
+                    for (auto* chain = static_cast<const XrBaseInStructure*>(view.next); chain; chain = chain->next) {
+                        if (chain->type != XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) continue;
+                        const auto& depth = *reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(chain);
+                        if (const XrResult result = check(depth.subImage, "secondary depth", true);
+                            result != XR_SUCCESS) {
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+    }
     return XR_SUCCESS;
 }
 
@@ -1711,6 +1754,8 @@ XrResult XRAPI_CALL RtEndFrame(XrSession, const XrFrameEndInfo* info) {
             ShownView shown;
             shown.swapchain = view.subImage.swapchain;
             shown.slice = view.subImage.imageArrayIndex;
+            shown.rect = view.subImage.imageRect;
+            shown.fov = view.fov;
             const auto* chain = static_cast<const XrBaseInStructure*>(view.next);
             shown.next_type = chain ? chain->type : XR_TYPE_UNKNOWN;
             for (; chain; chain = chain->next) {
@@ -1748,7 +1793,16 @@ XrResult XRAPI_CALL RtEndFrame(XrSession, const XrFrameEndInfo* info) {
             ID3D12Resource* image = chain->images12[*chain->released].Get();
             sources.push_back({image, view.slice});
             for (const std::array<float, 2>& probe : rt.probes) {
-                sources.push_back({image, view.slice, probe});
+                std::array<float, 2> at = probe;
+                if (rt.probes_in_view && chain->info.width > 0 && chain->info.height > 0) {
+                    at = {(static_cast<float>(view.rect.offset.x) +
+                           probe[0] * static_cast<float>(view.rect.extent.width)) /
+                              static_cast<float>(chain->info.width),
+                          (static_cast<float>(view.rect.offset.y) +
+                           probe[1] * static_cast<float>(view.rect.extent.height)) /
+                              static_cast<float>(chain->info.height)};
+                }
+                sources.push_back({image, view.slice, at});
             }
         }
         // Then each view's depth, as a compositor reprojecting with it reads it.
@@ -1810,6 +1864,9 @@ XrResult XRAPI_CALL RtCreateSwapchain(XrSession session, const XrSwapchainCreate
         return XR_ERROR_FEATURE_UNSUPPORTED;
     }
     const bool depth = (info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    if (rt.refuse_1x1_depth && depth && info->width == 1 && info->height == 1) {
+        return XR_ERROR_SIZE_INSUFFICIENT;
+    }
     StandInSwapchain chain;
     chain.info = *info;
     chain.info.next = nullptr;
@@ -2048,6 +2105,20 @@ struct CaptureThreads {
         return static_cast<std::size_t>(std::count(threads.begin(), threads.end(), thread));
     }
 } g_capture_threads, g_execute_threads;
+// The swapchains the stand-in backend captured from and generated from, and
+// the Executes whose tuning carried Sharpening & Color's color.
+struct StandInSources {
+    std::mutex mutex;
+    std::vector<XrSwapchain> captured;
+    std::vector<XrSwapchain> executed;
+    int colored{0};
+    void Clear() {
+        std::scoped_lock lock(mutex);
+        captured.clear();
+        executed.clear();
+        colored = 0;
+    }
+} g_standin_sources;
 
 class StandInGpu final : public depthxr::FrameGenGpu {
   public:
@@ -2062,8 +2133,12 @@ class StandInGpu final : public depthxr::FrameGenGpu {
     XrSwapchainUsageFlags OutputUsage() const override { return XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT; }
     bool Track(XrSwapchain, PFN_xrEnumerateSwapchainImages, std::string&) override { return true; }
     void Forget(XrSwapchain) override {}
-    bool Capture(std::size_t, const depthxr::FrameGenImage&, const depthxr::FrameGenViewRequest&,
+    bool Capture(std::size_t, const depthxr::FrameGenImage& source, const depthxr::FrameGenViewRequest&,
                  depthxr::FrameGenFlowQuality, std::string&) override {
+        {
+            std::scoped_lock lock(g_standin_sources.mutex);
+            g_standin_sources.captured.push_back(source.swapchain);
+        }
         // As Direct3D 11's backend copies the released image on the game's
         // immediate context, under Frame Generation's (and the layer's) locks.
         if (ID3D11DeviceContext* context = g_capture_context.load()) {
@@ -2073,8 +2148,15 @@ class StandInGpu final : public depthxr::FrameGenGpu {
         return true;
     }
     bool WaitIdle() override { return true; }
-    bool Execute(const std::vector<depthxr::FrameGenViewSubmission>& views, const depthxr::FrameGenTuning&,
+    bool Execute(const std::vector<depthxr::FrameGenViewSubmission>& views, const depthxr::FrameGenTuning& tuning,
                  depthxr::FrameGenExecuteResult& result, std::string&) override {
+        {
+            std::scoped_lock lock(g_standin_sources.mutex);
+            for (const depthxr::FrameGenViewSubmission& view : views) {
+                g_standin_sources.executed.push_back(view.source.swapchain);
+            }
+            g_standin_sources.colored += tuning.color.Changes() ? 1 : 0;
+        }
         // As Direct3D 11's backend generates on the game's immediate context.
         if (ID3D11DeviceContext* context = g_capture_context.load()) {
             g_execute_threads.push(GetCurrentThreadId());
@@ -2877,6 +2959,10 @@ struct CaseSettings {
     std::string frame_multiplier{"auto"};
     std::string synthesis_mode;   // Frame Generation's (its default when empty)
     bool use_game_depth{true};    // Frame Generation's useGameDepth (written only when off)
+    // Sharpening & Color's module object (modules.image), when not empty.
+    std::string image;
+    // Performance Crop's module object (modules.crop), when not empty.
+    std::string crop;
 };
 
 // A fresh stand-in runtime, a log of the case's own, and the test's settings.
@@ -2930,7 +3016,14 @@ void BeginCase(const std::string& name, const Game& game, const CaseSettings& ca
         for (std::size_t i = 0; i < defaults.size(); ++i) settings << (i ? ", " : "") << defaults[i];
         settings << "}";
     }
-    settings << "}}}\n";
+    settings << "}";
+    if (!case_settings.image.empty()) {
+        settings << R"(, "image": )" << case_settings.image;
+    }
+    if (!case_settings.crop.empty()) {
+        settings << R"(, "crop": )" << case_settings.crop;
+    }
+    settings << "}}\n";
 }
 
 void BeginCase(const std::string& name, const Game& game, bool framegen = true, bool debug_log = false) {
@@ -4103,6 +4196,282 @@ void TestPrivateDepthSession(Game& game, bool by_profile) {
     EndCase(game);
 }
 
+// P1: When the runtime rejects a 1x1 private depth swapchain, CreateSwapchain
+// must log the refusal and retry at the application's full extent.
+void TestPrivateDepth1x1RefusalRetriesFullExtent(Game& game) {
+    CaseSettings case_settings;
+    case_settings.use_game_depth = false;
+    BeginCase("private-depth-1x1-refusal", game, case_settings);
+    g_runtime.refuse_1x1_depth = true;
+    App app = StartApp();
+    SessionCreate create(game.device.Get(), app.system);
+    Check(app.api.create_session(app.api.instance, &create.info, &app.session) == XR_SUCCESS && Peer::Bridge().Active(),
+          "P1 1x1 refusal: bridged session");
+    BeginSession(app);
+    Target left = MakeTarget(app, ColorInfo(), "P1 left");
+    Target right = MakeTarget(app, ColorInfo(), "P1 right");
+    const std::size_t requests_before = g_runtime.swapchain_requests.size();
+    Target depth = MakeTarget(app, DepthInfo(2), "P1 depth");
+    bool saw_1x1 = false;
+    bool saw_full = false;
+    for (std::size_t i = requests_before; i < g_runtime.swapchain_requests.size(); ++i) {
+        const auto& req = g_runtime.swapchain_requests[i];
+        if ((req.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) continue;
+        if (req.width == 1 && req.height == 1) saw_1x1 = true;
+        if (req.width == kWidth && req.height == kHeight) saw_full = true;
+    }
+    Check(saw_1x1 && saw_full, "P1 1x1 refusal: expected 1x1 attempt followed by full-extent retry");
+    Check(Contains(Peer::Log(), "Runtime rejected 1x1 private depth runtime swapchain"),
+          "P1 1x1 refusal: missing retry log line");
+    const std::vector<Color> colors{FrameColor(41, 0), FrameColor(41, 1)};
+    Check(Frame(app, game, {&left, &right}, colors, {{{&left, 0}, {&right, 0}}}, &depth) == XR_SUCCESS,
+          "P1 1x1 refusal: frame submission failed");
+    CheckValidation(game, "P1 1x1 refusal");
+    StopApp(app);
+    EndCase(game);
+}
+
+// E2-2: Private depth submitted inside an XR_MSFT_secondary_view_configuration
+// chain must be stripped by WithoutDepth so a full-size secondary depth rect
+// can never reference a 1x1 (or unmirrored) runtime depth swapchain.
+void TestSecondaryViewPrivateDepthStripped(Game& game) {
+    CaseSettings case_settings;
+    case_settings.use_game_depth = false;
+    BeginCase("secondary-view-private-depth", game, case_settings);
+    bool runtime_saw_primary_projection = false;
+    bool runtime_saw_secondary_projection = false;
+    bool runtime_saw_secondary_depth = false;
+    bool runtime_saw_local_dimming = false;
+    XrLocalDimmingModeMETA runtime_local_dimming_mode = XR_LOCAL_DIMMING_MODE_OFF_META;
+    bool runtime_saw_ml_end_info = false;
+    float runtime_ml_focus_distance = 0.0f;
+    g_runtime.on_end_frame = [&](const XrFrameEndInfo& info, ShownFrame&) {
+        for (std::uint32_t i = 0; i < info.layerCount; ++i) {
+            if (info.layers && info.layers[i] &&
+                info.layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                runtime_saw_primary_projection = true;
+            }
+        }
+        for (auto* ext = static_cast<const XrBaseInStructure*>(info.next); ext; ext = ext->next) {
+            if (ext->type == XR_TYPE_LOCAL_DIMMING_FRAME_END_INFO_META) {
+                runtime_saw_local_dimming = true;
+                runtime_local_dimming_mode =
+                    reinterpret_cast<const XrLocalDimmingFrameEndInfoMETA*>(ext)->localDimmingMode;
+                continue;
+            }
+            if (ext->type == XR_TYPE_FRAME_END_INFO_ML) {
+                runtime_saw_ml_end_info = true;
+                runtime_ml_focus_distance = reinterpret_cast<const XrFrameEndInfoML*>(ext)->focusDistance;
+                continue;
+            }
+            if (ext->type != XR_TYPE_SECONDARY_VIEW_CONFIGURATION_FRAME_END_INFO_MSFT) continue;
+            const auto& sec = *reinterpret_cast<const XrSecondaryViewConfigurationFrameEndInfoMSFT*>(ext);
+            for (std::uint32_t c = 0; c < sec.viewConfigurationCount; ++c) {
+                const auto& li = sec.viewConfigurationLayersInfo[c];
+                for (std::uint32_t i = 0; i < li.layerCount; ++i) {
+                    const auto* base = li.layers ? li.layers[i] : nullptr;
+                    if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+                    runtime_saw_secondary_projection = true;
+                    const auto& proj = *reinterpret_cast<const XrCompositionLayerProjection*>(base);
+                    for (std::uint32_t v = 0; v < proj.viewCount; ++v) {
+                        for (auto* vn = static_cast<const XrBaseInStructure*>(proj.views[v].next); vn; vn = vn->next) {
+                            if (vn->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+                                runtime_saw_secondary_depth = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    App app = StartApp();
+    SessionCreate create(game.device.Get(), app.system);
+    Check(app.api.create_session(app.api.instance, &create.info, &app.session) == XR_SUCCESS && Peer::Bridge().Active(),
+          "E2-2: bridged session");
+    BeginSession(app);
+    Target left = MakeTarget(app, ColorInfo(), "E2-2 left");
+    Target right = MakeTarget(app, ColorInfo(), "E2-2 right");
+    Target sec_color = MakeTarget(app, ColorInfo(), "E2-2 secondary color");
+    Target depth = MakeTarget(app, DepthInfo(2), "E2-2 private depth");
+    Check(Peer::Bridge().Unmirrored(depth.swapchain), "E2-2: depth swapchain must be private");
+
+    XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
+    XrFrameState frame_state{XR_TYPE_FRAME_STATE};
+    Check(app.api.wait_frame(app.session, &wait_info, &frame_state) == XR_SUCCESS, "E2-2 wait frame");
+    XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
+    Check(app.api.begin_frame(app.session, &begin_info) == XR_SUCCESS, "E2-2 begin frame");
+    auto draw_target = [&](Target& t, const Color& c) {
+        std::uint32_t idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        Check(app.api.acquire(t.swapchain, &ai, &idx) == XR_SUCCESS, "E2-2 acquire");
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XR_INFINITE_DURATION;
+        Check(app.api.wait(t.swapchain, &wi) == XR_SUCCESS, "E2-2 wait");
+        Clear(game, t.images[idx], c, 0);
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        Check(app.api.release(t.swapchain, &ri) == XR_SUCCESS, "E2-2 release");
+    };
+    draw_target(left, FrameColor(71, 0));
+    draw_target(right, FrameColor(71, 1));
+    draw_target(sec_color, FrameColor(72, 0));
+    {
+        std::uint32_t idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        Check(app.api.acquire(depth.swapchain, &ai, &idx) == XR_SUCCESS, "E2-2 acquire depth");
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XR_INFINITE_DURATION;
+        Check(app.api.wait(depth.swapchain, &wi) == XR_SUCCESS, "E2-2 wait depth");
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        Check(app.api.release(depth.swapchain, &ri) == XR_SUCCESS, "E2-2 release depth");
+    }
+
+    const XrRect2Di full_rect{{0, 0}, {static_cast<std::int32_t>(kWidth), static_cast<std::int32_t>(kHeight)}};
+    std::array<XrCompositionLayerDepthInfoKHR, 2> primary_depth{};
+    std::array<XrCompositionLayerProjectionView, 2> primary_views{};
+    for (int eye = 0; eye < 2; ++eye) {
+        primary_depth[eye] = {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+        primary_depth[eye].subImage = {depth.swapchain, full_rect, static_cast<std::uint32_t>(eye)};
+        primary_depth[eye].minDepth = 0.0f;
+        primary_depth[eye].maxDepth = 1.0f;
+        primary_depth[eye].nearZ = 0.1f;
+        primary_depth[eye].farZ = 100.0f;
+        primary_views[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        primary_views[eye].next = &primary_depth[eye];
+        primary_views[eye].pose = {{0, 0, 0, 1}, {eye == 0 ? -0.032f : 0.032f, 0, 0}};
+        primary_views[eye].fov = {-0.8f, 0.8f, 0.8f, -0.8f};
+        primary_views[eye].subImage = {eye == 0 ? left.swapchain : right.swapchain, full_rect, 0};
+    }
+    XrCompositionLayerProjection primary_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    primary_layer.space = app.space;
+    primary_layer.viewCount = 2;
+    primary_layer.views = primary_views.data();
+    const XrCompositionLayerBaseHeader* primary_ptrs[] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&primary_layer)};
+
+    XrCompositionLayerDepthInfoKHR secondary_depth{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+    secondary_depth.subImage = {depth.swapchain, full_rect, 0};
+    secondary_depth.minDepth = 0.0f;
+    secondary_depth.maxDepth = 1.0f;
+    secondary_depth.nearZ = 0.1f;
+    secondary_depth.farZ = 100.0f;
+    XrCompositionLayerProjectionView secondary_view{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+    secondary_view.next = &secondary_depth;
+    secondary_view.pose = {{0, 0, 0, 1}, {0, 0, 0}};
+    secondary_view.fov = {-0.8f, 0.8f, 0.8f, -0.8f};
+    secondary_view.subImage = {sec_color.swapchain, full_rect, 0};
+    XrCompositionLayerProjection secondary_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    secondary_layer.space = app.space;
+    secondary_layer.viewCount = 1;
+    secondary_layer.views = &secondary_view;
+    const XrCompositionLayerBaseHeader* secondary_ptrs[] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&secondary_layer)};
+    XrSecondaryViewConfigurationLayerInfoMSFT sec_layer_info{XR_TYPE_SECONDARY_VIEW_CONFIGURATION_LAYER_INFO_MSFT};
+    sec_layer_info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_SECONDARY_MONO_FIRST_PERSON_OBSERVER_MSFT;
+    sec_layer_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    sec_layer_info.layerCount = 1;
+    sec_layer_info.layers = secondary_ptrs;
+    XrSecondaryViewConfigurationFrameEndInfoMSFT sec_end_info{XR_TYPE_SECONDARY_VIEW_CONFIGURATION_FRAME_END_INFO_MSFT};
+    sec_end_info.viewConfigurationCount = 1;
+    sec_end_info.viewConfigurationLayersInfo = &sec_layer_info;
+
+    XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
+    end_info.next = &sec_end_info;
+    end_info.displayTime = frame_state.predictedDisplayTime;
+    end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end_info.layerCount = 1;
+    end_info.layers = primary_ptrs;
+    const XrResult end_res = app.api.end_frame(app.session, &end_info);
+    Check(end_res == XR_SUCCESS,
+          "E2-2: xrEndFrame with secondary-view private depth failed: result=" + std::to_string(end_res) +
+              " refusal=" + g_runtime.refusal);
+    Check(runtime_saw_primary_projection && runtime_saw_secondary_projection,
+          "E2-2: runtime did not receive both primary and secondary projection layers");
+    Check(!runtime_saw_secondary_depth, "E2-2: runtime still received private depth inside secondary projection layer");
+
+    // Audit F3 (case 2): non-head secondary view preceded by a known OpenXR frame-end
+    // extension (XrLocalDimmingFrameEndInfoMETA) and followed by a trailing extension
+    // (XrFrameEndInfoML). Both outputs AND both surrounding extensions must survive.
+    auto submit_secondary_chain = [&](const void* chain_head, const char* label) {
+        runtime_saw_primary_projection = false;
+        runtime_saw_secondary_projection = false;
+        runtime_saw_secondary_depth = false;
+        runtime_saw_local_dimming = false;
+        runtime_local_dimming_mode = XR_LOCAL_DIMMING_MODE_OFF_META;
+        runtime_saw_ml_end_info = false;
+        runtime_ml_focus_distance = 0.0f;
+
+        XrFrameState fs{XR_TYPE_FRAME_STATE};
+        Check(app.api.wait_frame(app.session, &wait_info, &fs) == XR_SUCCESS, std::string(label) + " wait frame");
+        Check(app.api.begin_frame(app.session, &begin_info) == XR_SUCCESS, std::string(label) + " begin frame");
+        draw_target(left, FrameColor(73, 0));
+        draw_target(right, FrameColor(73, 1));
+        draw_target(sec_color, FrameColor(74, 0));
+        {
+            std::uint32_t idx = 0;
+            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            Check(app.api.acquire(depth.swapchain, &ai, &idx) == XR_SUCCESS, std::string(label) + " acquire depth");
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = XR_INFINITE_DURATION;
+            Check(app.api.wait(depth.swapchain, &wi) == XR_SUCCESS, std::string(label) + " wait depth");
+            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            Check(app.api.release(depth.swapchain, &ri) == XR_SUCCESS, std::string(label) + " release depth");
+        }
+        XrFrameEndInfo fei = end_info;
+        fei.displayTime = fs.predictedDisplayTime;
+        fei.next = chain_head;
+        const XrResult r = app.api.end_frame(app.session, &fei);
+        Check(r == XR_SUCCESS,
+              std::string(label) + ": xrEndFrame failed: result=" + std::to_string(r) +
+                  " refusal=" + g_runtime.refusal);
+    };
+
+    {
+        XrFrameEndInfoML trailing_ml{XR_TYPE_FRAME_END_INFO_ML};
+        trailing_ml.focusDistance = 2.5f;
+        trailing_ml.flags = XR_FRAME_END_INFO_VIGNETTE_BIT_ML;
+        sec_end_info.next = &trailing_ml;
+
+        XrLocalDimmingFrameEndInfoMETA local_dimming{XR_TYPE_LOCAL_DIMMING_FRAME_END_INFO_META};
+        local_dimming.next = &sec_end_info;
+        local_dimming.localDimmingMode = XR_LOCAL_DIMMING_MODE_ON_META;
+
+        submit_secondary_chain(&local_dimming, "F3 non-head known predecessor");
+        Check(runtime_saw_primary_projection && runtime_saw_secondary_projection,
+              "F3 known predecessor: both primary and secondary projections must survive");
+        Check(!runtime_saw_secondary_depth,
+              "F3 known predecessor: private depth inside secondary projection must still be stripped");
+        Check(runtime_saw_local_dimming && runtime_local_dimming_mode == XR_LOCAL_DIMMING_MODE_ON_META,
+              "F3 known predecessor: XrLocalDimmingFrameEndInfoMETA must survive ahead of secondary views");
+        Check(runtime_saw_ml_end_info && runtime_ml_focus_distance == 2.5f,
+              "F3 known predecessor: trailing XrFrameEndInfoML after secondary views must survive");
+    }
+
+    // Audit F3 (case 3): non-head secondary view preceded by an unrecognized vendor
+    // structure. Even when the unknown struct cannot be cloned, the depth-stripped
+    // secondary submission and trailing extensions must still survive (not be discarded).
+    {
+        XrFrameEndInfoML trailing_ml{XR_TYPE_FRAME_END_INFO_ML};
+        trailing_ml.focusDistance = 3.5f;
+        sec_end_info.next = &trailing_ml;
+
+        XrBaseInStructure unknown_prefix{};
+        unknown_prefix.type = static_cast<XrStructureType>(0x7FFFFFF0);
+        unknown_prefix.next = reinterpret_cast<const XrBaseInStructure*>(&sec_end_info);
+
+        submit_secondary_chain(&unknown_prefix, "F3 non-head unknown predecessor");
+        Check(runtime_saw_primary_projection && runtime_saw_secondary_projection,
+              "F3 unknown predecessor: secondary projection must survive instead of being discarded");
+        Check(!runtime_saw_secondary_depth,
+              "F3 unknown predecessor: private depth inside secondary projection must still be stripped");
+        Check(runtime_saw_ml_end_info && runtime_ml_focus_distance == 3.5f,
+              "F3 unknown predecessor: trailing XrFrameEndInfoML after secondary views must survive");
+    }
+
+    CheckValidation(game, "E2-2 / F3 secondary view private depth");
+    StopApp(app);
+    EndCase(game);
+}
+
 // 1d. Depth sub-images a runtime refuses: mirrored depth reaches the runtime,
 // and PimaxXR and Virtual Desktop fail the whole xrEndFrame for a depth rect
 // outside its image (as the stand-in does, SubImageRefusal). UEVR places its
@@ -4514,6 +4883,41 @@ void TestInstanceExtensions(Game& game) {
               attempts[0] == Names{kD3D11Extension, kD3D12Extension},
           "the runtime's extensions are asked through a layer not made from the template: " + Text(attempts));
     EndCase(game);
+
+    // Audit 1.10b: XR_APILAYER_NOVENDOR_OBSMirror is also built from mbucchia's
+    // template and crashes on pre-instance queries: never probed before the
+    // instance, while native XR_VARJO_* and bridge extensions still pass through.
+    BeginCase("instance-obs-mirror-below", game);
+    depthxr::XrApiLayerNextInfo obs_mirror = toolkit;
+    std::strncpy(obs_mirror.layerName, "XR_APILAYER_NOVENDOR_OBSMirror", XR_MAX_API_LAYER_NAME_SIZE - 1);
+    obs_mirror.next = nullptr;
+    g_layer_below = &obs_mirror;
+    g_runtime.extensions.push_back("XR_VARJO_quad_views");
+    result = InstanceAttempts({kD3D11Extension, "XR_VARJO_quad_views"}, attempts, log);
+    g_layer_below = nullptr;
+    Check(result == XR_SUCCESS && g_runtime.pre_instance_queries == 0 && attempts.size() == 1 &&
+              attempts[0] == Names{kD3D11Extension, "XR_VARJO_quad_views", kD3D12Extension},
+          "OBS Mirror below is not pre-instance probed and native XR_VARJO_quad_views passes through: " +
+              Text(attempts));
+    EndCase(game);
+
+    // Audit 2.31d/e: OFXR-Bridge layers below VectorXR must not receive
+    // pre-instance xrGetInstanceProcAddr(XR_NULL_HANDLE, ...) probes either.
+    for (const char* ofxr_name :
+         {"XR_APILAYER_XRFrameBridge_diagnostic", "XR_APILAYER_OFXRBridge", "XR_APILAYER_OFXR_foveated"}) {
+        BeginCase(std::string("instance-ofxr-below-") + ofxr_name, game);
+        depthxr::XrApiLayerNextInfo ofxr = toolkit;
+        std::memset(ofxr.layerName, 0, sizeof(ofxr.layerName));
+        std::strncpy(ofxr.layerName, ofxr_name, XR_MAX_API_LAYER_NAME_SIZE - 1);
+        ofxr.next = nullptr;
+        g_layer_below = &ofxr;
+        result = InstanceAttempts({kD3D11Extension}, attempts, log);
+        g_layer_below = nullptr;
+        Check(result == XR_SUCCESS && g_runtime.pre_instance_queries == 0 && attempts.size() == 1 &&
+                  attempts[0] == Names{kD3D11Extension, kD3D12Extension},
+              std::string(ofxr_name) + " below is not pre-instance probed: " + Text(attempts));
+        EndCase(game);
+    }
 
     BeginCase("instance-bridge-off", game);
     SetEnv("VECTORXR_D3D11_BRIDGE", "off");
@@ -5462,11 +5866,13 @@ struct QuadFrameGenSession {
     QuadTargets targets;
 };
 
-QuadFrameGenSession StartQuadFrameGen(Game& game, const std::string& name, const std::string& mode) {
+QuadFrameGenSession StartQuadFrameGen(Game& game, const std::string& name, const std::string& mode,
+                                      const std::string& crop = "") {
     CaseSettings settings;
     settings.quadviews = true;
     settings.frame_multiplier = "2x";
     settings.synthesis_mode = mode;
+    settings.crop = crop;
     BeginCase(name, game, settings);
     g_runtime.recommended_width = g_runtime.recommended_height = kQuadStereoSize;
     g_runtime.paced = true;
@@ -5534,9 +5940,56 @@ std::array<XrFovf, 2> GeometryFovs(int frame) {
 // frame with that frame's own composition of that eye. A frame's content
 // (its colours, and its fields of view) repeats every 8 frames: Direct3D 11
 // composes one such period for reference.
-void TestBridgedQuadFrameGenGeometry(Game& game) {
-    QuadFrameGenSession session = StartQuadFrameGen(game, "quad-views-framegen-geometry", "extrapolate");
+//
+// `crop`: the same with Performance Crop on (10% off the top and bottom, 15%
+// off the outer edges, 5% off the inner). The quad views are made from the
+// cropped eyes: the peripheral views are smaller, the canvas each eye is
+// composed on is the cropped eye's (by Direct3D 11 and by Frame Generation
+// alike, whose images follow it), every frame the runtime is shown has the
+// cropped eye's field of view, and the focus view still lands where
+// Direct3D 11 puts it. The crop's fill is on, its corners rounded: it goes
+// around the composed eyes as around a stereo game's, in the frames
+// Direct3D 11 composes and in Frame Generation's.
+void TestBridgedQuadFrameGenGeometry(Game& game, bool crop = false) {
+    QuadFrameGenSession session = StartQuadFrameGen(
+        game, crop ? "quad-views-framegen-geometry-crop" : "quad-views-framegen-geometry", "extrapolate",
+        crop ? R"({"enabled": true, "defaults": {"top": 10, "bottom": 10, "outer": 15, "inner": 5, )"
+               R"("fill": {"enabled": true, "style": "visor", "softness": 10, "rounding": 60}}})"
+             : "");
     App& app = session.app;
+    // With the crop: the eye's size the canvas is made from (256 less a
+    // fifth each way, a multiple of four), the canvas, and a frame's eyes.
+    depthxr::CropSettings crop_settings;
+    crop_settings.top = crop_settings.bottom = 10.0;
+    crop_settings.outer = 15.0;
+    crop_settings.inner = 5.0;
+    const std::uint32_t cropped_size = depthxr::CropRecommendedDimension(kQuadStereoSize, 0.8, 4096);
+    const depthxr::QuadViewsCanvasDimensions cropped_canvas =
+        depthxr::ComputeQuadViewsCanvasDimensions(cropped_size, cropped_size, 4096, 4096, kQuadFocusScale);
+    const depthxr::QuadViewsCanvasDimensions whole_canvas =
+        depthxr::ComputeQuadViewsCanvasDimensions(kQuadStereoSize, kQuadStereoSize, 4096, 4096, kQuadFocusScale);
+    const auto cropped_fov = [&](int shown_frame, int eye) {
+        const XrFovf whole = GeometryFovs(shown_frame)[eye];
+        return depthxr::CropViewFov({whole.angleLeft, whole.angleRight, whole.angleUp, whole.angleDown},
+                                    depthxr::CropFractionsForEye(crop_settings, static_cast<std::uint32_t>(eye)));
+    };
+    if (crop) {
+        D3D11_TEXTURE2D_DESC peripheral{}, focus{};
+        session.targets[0].images[0]->GetDesc(&peripheral);
+        session.targets[2].images[0]->GetDesc(&focus);
+        Check(cropped_size == 204 && cropped_canvas.width < whole_canvas.width,
+              "geometry: the cropped eye is 204 texels a side, its canvas smaller than the whole eye's");
+        Check(peripheral.Width == static_cast<UINT>(std::lround(cropped_size * 0.35)) &&
+                  peripheral.Height == peripheral.Width,
+              "geometry: a peripheral view is recommended the cropped eye's size at the peripheral scale, not " +
+                  std::to_string(peripheral.Width) + "x" + std::to_string(peripheral.Height));
+        Check(focus.Width == static_cast<UINT>(std::lround(kQuadStereoSize * kQuadFocusScale * 0.4)),
+              "geometry: a focus view keeps the size it has without the crop, not " + std::to_string(focus.Width));
+    }
+    int frames_checked = 0;
+    // Frames shown with the fill's layer right after the composed eyes: by
+    // Frame Generation ([0]) and by Direct3D 11 ([1]).
+    std::array<int, 2> with_fill{};
     // A corner, the centre row, and three columns.
     constexpr int kRowProbes = 96;
     constexpr int kColumnProbes = 48;
@@ -5582,12 +6035,39 @@ void TestBridgedQuadFrameGenGeometry(Game& game) {
                 const bool composed =
                     candidate.views[0].swapchain == compositor[0] && candidate.views[1].swapchain == compositor[1];
                 if (composed == own) continue;
+                // The fill: a second projection, both its eyes side by side
+                // in one image of the layer's own.
+                if (candidate.views.size() == 4 && candidate.views[2].swapchain == candidate.views[3].swapchain &&
+                    candidate.views[2].swapchain != candidate.views[0].swapchain &&
+                    candidate.views[3].rect.offset.x == candidate.views[2].rect.extent.width) {
+                    ++with_fill[own ? 0 : 1];
+                }
                 EyeTexels eyes;
                 for (int eye = 0; eye < 2; ++eye) {
                     const ShownView& view = candidate.views[eye];
+                    // The eye as the runtime was shown it: on the canvas of
+                    // the cropped eye (or the whole one), with its field of
+                    // view, from Direct3D 11 and from Frame Generation alike.
+                    const depthxr::QuadViewsCanvasDimensions& canvas = crop ? cropped_canvas : whole_canvas;
+                    const std::string who = std::string("geometry: ") + (own ? "Frame Generation" : "Direct3D 11");
+                    Check(view.rect.extent.width == static_cast<std::int32_t>(canvas.width) &&
+                              view.rect.extent.height == static_cast<std::int32_t>(canvas.height),
+                          who + " shows each eye on its canvas (" + std::to_string(canvas.width) + "x" +
+                              std::to_string(canvas.height) + "), not " + std::to_string(view.rect.extent.width) + "x" +
+                              std::to_string(view.rect.extent.height));
                     Check(view.texel && view.probed.size() == g_runtime.probes.size(),
                           "geometry: the runtime read the frame back");
                     if (!Near(view.probed[0], PeripheryColor(shown_frame, eye))) break;
+                    if (crop) {
+                        const depthxr::ViewFov expected = cropped_fov(shown_frame, eye);
+                        constexpr double kTolerance = 2e-6;
+                        Check(std::abs(std::tan(view.fov.angleLeft) - std::tan(expected.angle_left)) < kTolerance &&
+                                  std::abs(std::tan(view.fov.angleRight) - std::tan(expected.angle_right)) < kTolerance &&
+                                  std::abs(std::tan(view.fov.angleUp) - std::tan(expected.angle_up)) < kTolerance &&
+                                  std::abs(std::tan(view.fov.angleDown) - std::tan(expected.angle_down)) < kTolerance,
+                              who + " shows each eye with the cropped eye's field of view");
+                    }
+                    ++frames_checked;
                     eyes[eye].push_back(*view.texel);
                     eyes[eye].insert(eyes[eye].end(), view.probed.begin(), view.probed.end());
                 }
@@ -5674,6 +6154,17 @@ void TestBridgedQuadFrameGenGeometry(Game& game) {
     }
     std::cout << g_case << ": " << composed.size() << " real frames compared at their own refreshes, largest "
               << "difference " << most << "\n";
+    Check(frames_checked > 0, "geometry: the shown eyes' canvases were checked");
+    if (crop) {
+        const std::string log = Peer::Log();
+        Check(Contains(log, "Performance Crop with VectorXR Quadviews: the peripheral views are the cropped eyes") &&
+                  Contains(log, "it follows the smaller recommendation") &&
+                  !Contains(log, "D3D11 quadviews composition failed") && !Contains(log, "Frame Generation paused"),
+              "geometry: the crop is applied to the quad views, the game follows it, and nothing failed or paused");
+        Check(with_fill[0] > 0 && with_fill[1] > 0 && !Contains(log, "Performance Crop's fill is off for this session"),
+              "geometry: the fill goes around the composed eyes, in Frame Generation's frames (" +
+                  std::to_string(with_fill[0]) + ") and in Direct3D 11's (" + std::to_string(with_fill[1]) + ")");
+    }
     StopQuadFrameGen(game, session);
 }
 
@@ -6626,6 +7117,769 @@ void TestSideBySideFrameGen(Game& game, const std::string& mode, bool shown_lazy
     EndCase(game);
 }
 
+// --- Sharpening & Color before Frame Generation ------------------------------
+
+// The module's settings for the cases below: sharpening (which leaves the
+// tests' flat images as they are) and a color change no frame's colour
+// survives unchanged.
+depthxr::ImageSettings ImageCaseSettings() {
+    depthxr::ImageSettings settings;
+    settings.sharpness = 60.0;
+    settings.brightness = 56.0;
+    settings.contrast = 42.0;
+    settings.saturation = 15.0;
+    settings.gain_red = 68.0;
+    settings.gain_blue = 40.0;
+    return settings;
+}
+
+std::string ImageCaseJson() {
+    const depthxr::ImageSettings s = ImageCaseSettings();
+    std::ostringstream json;
+    json << R"({"enabled": true, "defaults": {"sharpness": )" << s.sharpness << R"(, "brightness": )" << s.brightness
+         << R"(, "contrast": )" << s.contrast << R"(, "saturation": )" << s.saturation << R"(, "gainRed": )"
+         << s.gain_red << R"(, "gainGreen": )" << s.gain_green << R"(, "gainBlue": )" << s.gain_blue << "}}";
+    return json.str();
+}
+
+// A flat image's colour as the layer's pass leaves it (the module's CPU
+// reference, on the display-encoded values an 8-bit sRGB image holds).
+Color Processed(const Color& color) {
+    const depthxr::PostFxConstants constants = depthxr::MakePostFxConstants(ImageCaseSettings());
+    float rgb[3] = {color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f};
+    depthxr::PostFxApplyColor(constants, rgb);
+    Color out = color;
+    for (int i = 0; i < 3; ++i) {
+        out[i] = static_cast<std::uint8_t>(std::lround(std::clamp(rgb[i], 0.0f, 1.0f) * 255.0f));
+    }
+    return out;
+}
+
+int ColorDistance(const Color& a, const Color& b) {
+    int distance = 0;
+    for (int i = 0; i < 3; ++i) {
+        distance = std::max(distance, std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i])));
+    }
+    return distance;
+}
+
+// Which of `frames` colours of an eye (through `color`) the texel shows once
+// processed (within `tolerance`), and that it is neither such a colour
+// unprocessed nor one processed twice.
+enum class Seen { kProcessed, kUnprocessed, kTwice, kOther };
+Seen SeenAs(const Color& texel, const std::function<Color(int)>& color, int frames, int tolerance) {
+    for (int frame = 0; frame < frames; ++frame) {
+        if (ColorDistance(texel, Processed(color(frame))) <= tolerance) return Seen::kProcessed;
+    }
+    for (int frame = 0; frame < frames; ++frame) {
+        if (ColorDistance(texel, color(frame)) <= tolerance) return Seen::kUnprocessed;
+        if (ColorDistance(texel, Processed(Processed(color(frame)))) <= tolerance) return Seen::kTwice;
+    }
+    return Seen::kOther;
+}
+
+const char* SeenText(Seen seen) {
+    switch (seen) {
+    case Seen::kProcessed: return "processed";
+    case Seen::kUnprocessed: return "as the game rendered it (unprocessed)";
+    case Seen::kTwice: return "processed twice";
+    default: return "something else";
+    }
+}
+
+// The colours of an eye, raw, processed and processed twice, are told apart
+// by more than twice the tolerance: a check that passes means what it says.
+void CheckImageCaseColors(const std::string& name, const std::function<Color(int)>& color, int frames, int tolerance) {
+    for (int a = 0; a < frames; ++a) {
+        const Color once = Processed(color(a));
+        for (int b = 0; b < frames; ++b) {
+            Check(ColorDistance(once, color(b)) > 2 * tolerance &&
+                      ColorDistance(once, Processed(Processed(color(b)))) > 2 * tolerance,
+                  name + ": frame " + std::to_string(a) + "'s processed colour " + Text(once) +
+                      " differs from frame " + std::to_string(b) + "'s raw " + Text(color(b)) + " and twice-processed " +
+                      Text(Processed(Processed(color(b)))));
+        }
+    }
+}
+
+// The frames of a side-by-side game (SideBySideColor's halves, `frame` one of
+// them) with Sharpening & Color on (ImageCaseSettings) and Frame Generation
+// extrapolating at 2x on the real Direct3D 12 backend, just in time: every
+// frame the runtime shows carries the settings exactly once, whatever Frame
+// Generation does: passing the first frames through, writing every refresh
+// (real frames' copies and generated frames), toggled off by its binding
+// (the game's frames shown as they are) and on again. The runtime is never
+// shown the game's own image (`game_swapchain`), and no frame shows the color
+// twice.
+void CheckImageFramesBeforeFrameGen(const std::string& name, XrSwapchain game_swapchain, bool bridged,
+                                    const std::function<void()>& frame,
+                                    const std::function<void(const std::string&)>& validate) {
+    constexpr int kTolerance = 3;
+    std::vector<std::array<XrRect2Di, 2>> rects;
+    // Whether each frame's views carried depth as the runtime got them.
+    std::vector<bool> with_depth;
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        g_runtime.on_end_frame = [&](const XrFrameEndInfo& info, ShownFrame&) {
+            std::array<XrRect2Di, 2> frame{};
+            bool depth = false;
+            const XrCompositionLayerBaseHeader* first = info.layerCount ? info.layers[0] : nullptr;
+            if (first && first->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                const auto& projection = *reinterpret_cast<const XrCompositionLayerProjection*>(first);
+                for (std::uint32_t v = 0; v < 2 && v < projection.viewCount; ++v) {
+                    frame[v] = projection.views[v].subImage.imageRect;
+                    for (auto* next = static_cast<const XrBaseInStructure*>(projection.views[v].next); next;
+                         next = next->next) {
+                        depth = depth || next->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR;
+                    }
+                }
+            }
+            rects.push_back(frame);
+            with_depth.push_back(depth);
+        };
+    }
+    const auto run = [&](int frames) {
+        for (int i = 0; i < frames; ++i) frame();
+    };
+    static const auto kEyeWidth = static_cast<std::int32_t>(g_side_by_side_eye_width);
+    static const auto kEyeHeight = static_cast<std::int32_t>(g_side_by_side_eye_height);
+    // The layer's processed swapchains, as the first frames show them.
+    std::array<XrSwapchain, 2> processed{XR_NULL_HANDLE, XR_NULL_HANDLE};
+    struct Counts {
+        std::size_t layers{0}; // frames showing the layer's processed images
+        std::size_t own{0};    // frames showing Frame Generation's outputs
+    };
+    // Every frame the runtime showed from `from` on: each eye's picture
+    // showing a frame of the game's processed once. Frame Generation's
+    // outputs are an image for each eye; the layer's processed images too,
+    // but for views that carry depth, which share one as they shared the
+    // game's, each at the game's own offset.
+    const auto check_shown = [&](std::size_t from, const std::string& at) {
+        std::scoped_lock lock(g_runtime_mutex);
+        Counts counts;
+        for (std::size_t i = from; i < g_runtime.frames.size(); ++i) {
+            const ShownFrame& shown = g_runtime.frames[i];
+            const std::string where = name + ": " + at + ", runtime frame " + std::to_string(i);
+            Check(shown.views.size() == 2 && i < rects.size(), where + ": two views");
+            const bool layers = shown.views[0].swapchain == processed[0];
+            for (int eye = 0; eye < 2; ++eye) {
+                const ShownView& view = shown.views[eye];
+                const std::string seen = where + " eye " + std::to_string(eye);
+                Check(view.swapchain != game_swapchain,
+                      seen + ": the runtime is never shown the game's own image");
+                Check((view.swapchain == shown.views[1 - eye].swapchain) == (layers && with_depth[i]),
+                      seen + ": each eye shows an image of its own, or its part of the one the layer processed "
+                             "both into");
+                Check(layers ? view.swapchain == processed[eye] : view.swapchain != processed[0] && view.swapchain != processed[1],
+                      seen + ": a frame shows the layer's processed images or Frame Generation's outputs, not a mix");
+                const XrRect2Di& rect = rects[i][eye];
+                // The layer's processed image of a view that carries depth
+                // is where the game had the eye (its depth stays the game's,
+                // at the game's rectangle); without depth, and in Frame
+                // Generation's outputs, the eye is at its image's corner.
+                const std::int32_t expected_x = layers && with_depth[i] ? eye * kEyeWidth : 0;
+                Check(rect.offset.x == expected_x && rect.offset.y == 0 && rect.extent.width == kEyeWidth &&
+                          rect.extent.height == kEyeHeight,
+                      seen + ": the view is the eye's image at the game's own offset, " + std::to_string(rect.extent.width) + "x" +
+                          std::to_string(rect.extent.height) + " at " + std::to_string(rect.offset.x));
+                Check(view.probed.size() == 2, seen + ": the runtime read the frame back");
+                for (const Color& texel : view.probed) {
+                    const Seen as = SeenAs(texel, [eye](int frame) { return SideBySideColor(frame, eye); }, 8, kTolerance);
+                    Check(as == Seen::kProcessed,
+                          seen + " (" + (layers ? "the layer's image" : "Frame Generation's output") + "): shows " +
+                              Text(texel) + ", " + SeenText(as) + "; a frame of this eye processed once is e.g. " +
+                              Text(Processed(SideBySideColor(0, eye))));
+                }
+            }
+            ++(layers ? counts.layers : counts.own);
+        }
+        return counts;
+    };
+
+    // The first frames pass straight through: the processed images.
+    run(1);
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        Check(g_runtime.frames.size() == 1 && g_runtime.frames[0].views.size() == 2,
+              name + ": the first frame is shown, of two views");
+        processed = {g_runtime.frames[0].views[0].swapchain, g_runtime.frames[0].views[1].swapchain};
+    }
+    Check(processed[0] != game_swapchain && processed[1] != game_swapchain &&
+              (processed[0] == processed[1]) == with_depth.at(0) &&
+              Peer::Bridge().Bridged(processed[0]) == bridged && Peer::Bridge().Bridged(processed[1]) == bridged,
+          name + ": the first frame shows swapchains of the layer's own (one for both eyes with depth, else one "
+                 "each)" +
+              (bridged ? ", shared by the bridge" : ""));
+    run(1);
+    const Counts passed = check_shown(0, "passing through");
+    Check(passed.layers == 2 && passed.own == 0, name + ": frames passing through show the layer's processed images");
+    // Engaged after two steady frames, until frames are generated.
+    run(6);
+    const std::size_t engaged_from = ShownCount();
+    Check(Peer::FrameGen().threaded, name + ": Frame Generation presents from its own thread");
+    int steady_frames = 0;
+    do {
+        run(24);
+        steady_frames += 24;
+    } while (Peer::FrameGen().generated == 0 && steady_frames < 96);
+    const Counts steady = check_shown(engaged_from, "engaged");
+    depthxr::FrameGenStatus status = Peer::FrameGen();
+    Check(status.generated > 0 && steady.own >= static_cast<std::size_t>(steady_frames),
+          name + ": engaged, refreshes show Frame Generation's outputs, written from the processed images (" +
+              std::to_string(steady.own) + " of them, " + std::to_string(steady.layers) + " of the layer's; " +
+              std::to_string(status.generated) + " generated)");
+    Check(!status.applies_color, name + ": Frame Generation itself applies no color to stereo frames");
+    validate("engaged");
+
+    // Toggled off by its binding: the game's frames are shown as they are,
+    // processed as before.
+    Check(!Peer::ToggleFrameGen(), name + ": Frame Generation is toggled off");
+    run(4);
+    const std::size_t off_from = ShownCount();
+    run(12);
+    const Counts off = check_shown(off_from, "toggled off");
+    Check(off.own == 0 && off.layers >= 12,
+          name + ": toggled off, every frame shows the layer's processed images (" + std::to_string(off.layers) +
+              ", " + std::to_string(off.own) + " of Frame Generation's)");
+    // ...and the frames around the switch showed nothing else either.
+    check_shown(engaged_from, "across the switch off");
+    // On again.
+    Check(Peer::ToggleFrameGen(), name + ": Frame Generation is toggled on again");
+    const std::uint64_t generated = Peer::FrameGen().generated;
+    const std::size_t on_from = ShownCount();
+    int again = 0;
+    do {
+        run(24);
+        again += 24;
+    } while (Peer::FrameGen().generated == generated && again < 96);
+    const Counts on = check_shown(on_from, "on again");
+    Check(Peer::FrameGen().generated > generated && on.own > 0,
+          name + ": on again, frames are generated from the processed images (" + std::to_string(on.own) + ")");
+    validate("toggled");
+
+    const std::string log = Peer::Log();
+    Check(Count(log, "Sharpening & Color: on for ") >= 1 && Contains(log, "before Frame Generation gets them"),
+          name + ": the log tells the pass runs before Frame Generation");
+    Check(!Contains(log, "Sharpening & Color: this frame goes on unprocessed") &&
+              !Contains(log, "Sharpening & Color: stopped after"),
+          name + ": no frame went on unprocessed");
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        g_runtime.on_end_frame = nullptr;
+    }
+}
+
+// Sharpening & Color with Frame Generation through the Direct3D 11 bridge
+// (CheckImageFramesBeforeFrameGen): the layer's pass runs on the game's
+// Direct3D 11 device before Frame Generation gets the frame, into swapchains
+// of its own the bridge shares.
+void TestImageBeforeFrameGen(Game& game) {
+    const std::string name = "image-before-framegen";
+    constexpr int kTolerance = 3;
+    CaseSettings settings;
+    settings.frame_multiplier = "2x";
+    settings.synthesis_mode = "extrapolate";
+    settings.image = ImageCaseJson();
+    BeginCase(name, game, settings);
+    for (int eye = 0; eye < 2; ++eye) {
+        CheckImageCaseColors(name, [eye](int frame) { return SideBySideColor(frame, eye); }, 8, kTolerance);
+    }
+    g_runtime.recommended_width = g_side_by_side_eye_width;
+    g_runtime.recommended_height = g_side_by_side_eye_height;
+    g_runtime.paced = true;
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        // Both in an eye's own picture, whichever image holds it: Frame
+        // Generation's output is the eye's size; the layer's processed
+        // image is the game's double-wide size with each eye in its half
+        // (where the game had it, as its depth is), so the probes are
+        // fractions of the view's rectangle.
+        g_runtime.probes = {{0.25f, 0.5f}, {0.75f, 0.5f}};
+        g_runtime.probes_in_view = true;
+    }
+    Peer::SetFrameGenEngagement(2, std::chrono::milliseconds(0));
+    Peer::UseFrameGenGpu(depthxr::CreateFrameGenGpu);
+    SideBySideSession session;
+    App& app = session.app;
+    app = StartApp();
+    session.create = std::make_unique<SessionCreate>(game.device.Get(), app.system);
+    Check(app.api.create_session(app.api.instance, &session.create->info, &app.session) == XR_SUCCESS &&
+              Peer::Bridge().Active() && Peer::QueueSubstituted(),
+          name + ": the session is bridged");
+    BeginSession(app);
+    session.eyes = MakeTarget(app, XPlaneInfo(2 * g_side_by_side_eye_width, g_side_by_side_eye_height), "both eyes side by side");
+    session.ui = MakeTarget(app, XPlaneInfo(kQuadLayerSize, kQuadLayerSize), "the quad layer's");
+    XrSwapchainCreateInfo depth_info = DepthInfo(1);
+    depth_info.width = 2 * g_side_by_side_eye_width;
+    depth_info.height = g_side_by_side_eye_height;
+    session.depth = MakeTarget(app, depth_info, "both eyes' depth side by side");
+    SideBySideFrameOptions options;
+    options.quad_layer = false;
+    // With the game's depth: captured as the game's own (the processed
+    // views keep naming it), beside the processed color.
+    options.depth = true;
+    CheckImageFramesBeforeFrameGen(
+        name, session.eyes.swapchain, true, [&] { SideBySideFrame(session, game, options); },
+        [&](const std::string& when) { CheckValidation(game, name + ", " + when); });
+    for (const Target* target : {&session.eyes, &session.ui, &session.depth}) {
+        Check(app.api.destroy_swapchain(target->swapchain) == XR_SUCCESS, "a swapchain is destroyed");
+    }
+    StopApp(app);
+    Check(!Contains(Peer::Log(), "is kept until its session ends"),
+          name + ": the pass's swapchains went with the session");
+    Peer::UseFrameGenGpu(MakeStandInGpu);
+    Peer::SetFrameGenEngagement(45, std::chrono::milliseconds(3000)); // the presenter's own
+    Check(GameRuns(game), "the game's device works");
+    EndCase(game);
+}
+
+// Performance Crop's fill with Frame Generation, in a bridged Direct3D 11
+// game's session (the runtime's is Direct3D 12): the fill's picture is copied
+// into a swapchain of the layer's own on the runtime session's device, and
+// every frame Frame Generation's presenter ends, real or generated, carries
+// Frame Generation's own projection first and the fill's layer right after
+// it, in that projection's space and at its eye poses (so the runtime moves
+// both alike, in generated frames too). The fill's corners are rounded: the
+// rounding is in the picture, so the frames carry it as they carry a square one. The
+// Direct3D 12 debug layer checks the states the fill's images are left in.
+void TestCropFillWithFrameGen(Game& game) {
+    const std::string name = "crop-fill-framegen";
+    CaseSettings settings;
+    settings.frame_multiplier = "2x";
+    settings.synthesis_mode = "extrapolate";
+    settings.crop = R"({"enabled": true, "defaults": {"top": 10, "bottom": 10, "outer": 10, )"
+                    R"("fill": {"enabled": true, "style": "visor", "softness": 10, "rounding": 60}}})";
+    BeginCase(name, game, settings);
+    g_runtime.recommended_width = g_side_by_side_eye_width;
+    g_runtime.recommended_height = g_side_by_side_eye_height;
+    g_runtime.paced = true;
+    Peer::SetFrameGenEngagement(2, std::chrono::milliseconds(0));
+    Peer::UseFrameGenGpu(depthxr::CreateFrameGenGpu);
+    SideBySideSession session;
+    App& app = session.app;
+    app = StartApp();
+    // The game asks for its view sizes: the crop is decided, and with it the fill.
+    std::array<XrViewConfigurationView, 2> sizes{};
+    sizes[0].type = sizes[1].type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
+    std::uint32_t size_count = 0;
+    Check(app.api.enumerate_views(app.api.instance, app.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2,
+                                  &size_count, sizes.data()) == XR_SUCCESS &&
+              size_count == 2 && sizes[0].recommendedImageRectWidth < g_side_by_side_eye_width &&
+              sizes[0].recommendedImageRectHeight < g_side_by_side_eye_height,
+          name + ": Performance Crop lowers the recommended view size");
+    session.create = std::make_unique<SessionCreate>(game.device.Get(), app.system);
+    Check(app.api.create_session(app.api.instance, &session.create->info, &app.session) == XR_SUCCESS &&
+              Peer::Bridge().Active() && Peer::QueueSubstituted(),
+          name + ": the session is bridged");
+    BeginSession(app);
+    session.eyes = MakeTarget(app, XPlaneInfo(2 * g_side_by_side_eye_width, g_side_by_side_eye_height), "both eyes side by side");
+    session.ui = MakeTarget(app, XPlaneInfo(kQuadLayerSize, kQuadLayerSize), "the quad layer's");
+    XrSwapchainCreateInfo depth_info = DepthInfo(1);
+    depth_info.width = 2 * g_side_by_side_eye_width;
+    depth_info.height = g_side_by_side_eye_height;
+    session.depth = MakeTarget(app, depth_info, "both eyes' depth side by side");
+
+    // What the stand-in runtime got in each frame.
+    struct Seen {
+        std::uint32_t layers{0};
+        bool projection_first{false};    // the frame's own stereo image, the frame's layer 0
+        bool fill_second{false};         // then the layer's own picture, blended by its alpha
+        bool framegen_image{false};      // layer 0 is from a swapchain that is not the game's (Frame Generation's output)
+        bool native_fov{false};          // the fill covers the runtime's whole field of view
+        bool same_poses{false};          // the fill is in layer 0's space, at its eye poses
+    };
+    std::vector<Seen> seen;
+    constexpr std::uint32_t kFillWidth = 2560, kFillHeight = 1280;
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        g_runtime.on_end_frame = [&](const XrFrameEndInfo& info, ShownFrame&) {
+            Seen frame;
+            frame.layers = info.layerCount;
+            const XrCompositionLayerProjection* image = nullptr;
+            const XrCompositionLayerBaseHeader* first = info.layerCount ? info.layers[0] : nullptr;
+            if (first && first->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                image = reinterpret_cast<const XrCompositionLayerProjection*>(first);
+                const StandInSwapchain* chain =
+                    image->viewCount == 2 ? FindSwapchain(image->views[0].subImage.swapchain) : nullptr;
+                frame.projection_first = image->viewCount == 2 && chain &&
+                                         !(chain->info.width == kFillWidth && chain->info.height == kFillHeight);
+                frame.framegen_image =
+                    frame.projection_first && image->views[0].subImage.swapchain != session.eyes.swapchain;
+            }
+            const XrCompositionLayerBaseHeader* second = info.layerCount >= 2 ? info.layers[1] : nullptr;
+            if (image && second && second->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                const auto& projection = *reinterpret_cast<const XrCompositionLayerProjection*>(second);
+                const StandInSwapchain* chain =
+                    projection.viewCount == 2 ? FindSwapchain(projection.views[0].subImage.swapchain) : nullptr;
+                frame.fill_second = chain && chain->info.width == kFillWidth && chain->info.height == kFillHeight &&
+                                    projection.layerFlags == XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT &&
+                                    projection.views[0].next == nullptr &&
+                                    projection.views[1].subImage.swapchain == projection.views[0].subImage.swapchain &&
+                                    projection.views[1].subImage.imageRect.offset.x == static_cast<int>(kFillWidth / 2);
+                if (frame.fill_second) {
+                    frame.native_fov =
+                        std::memcmp(&projection.views[0].fov, &g_runtime.fovs[0], sizeof(XrFovf)) == 0 &&
+                        std::memcmp(&projection.views[1].fov, &g_runtime.fovs[1], sizeof(XrFovf)) == 0;
+                    frame.same_poses =
+                        image->viewCount == 2 && projection.space == image->space &&
+                        std::memcmp(&projection.views[0].pose, &image->views[0].pose, sizeof(XrPosef)) == 0 &&
+                        std::memcmp(&projection.views[1].pose, &image->views[1].pose, sizeof(XrPosef)) == 0;
+                }
+            }
+            seen.push_back(frame);
+        };
+    }
+    SideBySideFrameOptions options;
+    options.quad_layer = false;
+    // Until Frame Generation's own frames have carried the fill for a while
+    // (its picture is drawn on a worker thread first).
+    const auto carried = [&] {
+        std::scoped_lock lock(g_runtime_mutex);
+        return std::count_if(seen.begin(), seen.end(),
+                             [](const Seen& frame) { return frame.fill_second && frame.framegen_image; });
+    };
+    int frames = 0;
+    do {
+        SideBySideFrame(session, game, options);
+        CheckValidation(game, name + ", frame " + std::to_string(frames));
+    } while (carried() < 40 && ++frames < 900);
+    Check(Peer::FrameGen().generated > 0, name + ": Frame Generation generates frames");
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        g_runtime.on_end_frame = nullptr;
+        const auto first = std::find_if(seen.begin(), seen.end(), [](const Seen& frame) { return frame.fill_second; });
+        Check(first != seen.end(), name + ": the fill's layer reached the runtime");
+        std::size_t with_framegen = 0;
+        for (auto frame = first; frame != seen.end(); ++frame) {
+            Check(frame->projection_first,
+                  name + ": the frame's own stereo image stays the first layer of every frame the runtime gets");
+            Check(frame->fill_second && frame->layers == 2,
+                  name + ": once shown, the fill follows it in every frame, and nothing else is added");
+            Check(frame->native_fov, name + ": the fill has the runtime's uncropped fields of view");
+            Check(frame->same_poses,
+                  name + ": the fill is in the image's space at its eye poses, in generated frames too");
+            with_framegen += frame->framegen_image ? 1 : 0;
+        }
+        Check(with_framegen >= 40,
+              name + ": the frames Frame Generation's presenter ends (real and generated) carry the fill (" +
+                  std::to_string(with_framegen) + ")");
+        std::size_t fills = 0;
+        for (const XrSwapchainCreateInfo& request : g_runtime.swapchain_requests) {
+            fills += request.width == kFillWidth && request.height == kFillHeight ? 1 : 0;
+        }
+        Check(fills == 1, name + ": the fill has one swapchain, created through the runtime");
+        std::cout << name << ": the fill followed the image in " << (seen.end() - first) << " runtime frames, "
+                  << with_framegen << " of them Frame Generation's" << std::endl;
+    }
+    const std::string log = Peer::Log();
+    Check(Contains(log, "Performance Crop's fill: on (visor)") && Contains(log, "is in its swapchain") &&
+              Contains(log, "D3D12") && !Contains(log, "fill is off for this session"),
+          name + ": the log tells the fill is on, drawn on the runtime session's Direct3D 12, and was not refused");
+    for (const Target* target : {&session.eyes, &session.ui, &session.depth}) {
+        Check(app.api.destroy_swapchain(target->swapchain) == XR_SUCCESS, "a swapchain is destroyed");
+    }
+    StopApp(app);
+    Peer::UseFrameGenGpu(MakeStandInGpu);
+    Peer::SetFrameGenEngagement(45, std::chrono::milliseconds(3000)); // the presenter's own
+    Check(GameRuns(game), "the game's device works");
+    EndCase(game);
+}
+
+// A Direct3D 12 game for the case below: a device on the test's adapter, a
+// queue of its own, and one frame's commands at a time.
+struct Game12 {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12DescriptorHeap> views;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value{0};
+};
+
+bool MakeGame12(const Game& game, Game12& out) {
+    out.device = g_device12 ? g_device12 : MakeDevice12(game);
+    if (!out.device) return false;
+    D3D12_COMMAND_QUEUE_DESC queue{};
+    queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    D3D12_DESCRIPTOR_HEAP_DESC heap{};
+    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heap.NumDescriptors = 1;
+    if (FAILED(out.device->CreateCommandQueue(&queue, IID_PPV_ARGS(&out.queue))) ||
+        FAILED(out.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&out.allocator))) ||
+        FAILED(out.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, out.allocator.Get(), nullptr,
+                                             IID_PPV_ARGS(&out.list))) ||
+        FAILED(out.list->Close()) || FAILED(out.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&out.views))) ||
+        FAILED(out.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&out.fence)))) {
+        return false;
+    }
+    out.queue->SetName(L"VectorXR test game's Direct3D 12 queue");
+    return true;
+}
+
+// Each half of `image` (an sRGB render target, as the runtime handed it out)
+// cleared to its eye's colour, on the game's queue; nothing waits for it.
+void ClearHalves12(Game12& game, ID3D12Resource* image, const std::array<Color, 2>& colors) {
+    // The frame before must be done before its allocator is used again.
+    Check(WaitFence(game.fence.Get(), game.value, 10000), "the Direct3D 12 game's last frame ran");
+    Check(SUCCEEDED(game.allocator->Reset()) && SUCCEEDED(game.list->Reset(game.allocator.Get(), nullptr)),
+          "the Direct3D 12 game's command list");
+    const D3D12_RESOURCE_DESC desc = image->GetDesc();
+    const D3D12_CPU_DESCRIPTOR_HANDLE view = game.views->GetCPUDescriptorHandleForHeapStart();
+    game.device->CreateRenderTargetView(image, nullptr, view);
+    const auto linear = [](std::uint8_t value) {
+        const float c = value / 255.0f;
+        return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    for (std::uint32_t eye = 0; eye < 2; ++eye) {
+        const D3D12_RECT half{static_cast<LONG>(eye * desc.Width / 2), 0, static_cast<LONG>((eye + 1) * desc.Width / 2),
+                              static_cast<LONG>(desc.Height)};
+        const Color& color = colors[eye];
+        const float rgba[4] = {linear(color[0]), linear(color[1]), linear(color[2]), color[3] / 255.0f};
+        game.list->ClearRenderTargetView(view, rgba, 1, &half);
+    }
+    Check(SUCCEEDED(game.list->Close()), "the Direct3D 12 game's commands");
+    ID3D12CommandList* lists[] = {game.list.Get()};
+    game.queue->ExecuteCommandLists(1, lists);
+    Check(SUCCEEDED(game.queue->Signal(game.fence.Get(), ++game.value)), "the Direct3D 12 game's fence");
+}
+
+// Sharpening & Color with Frame Generation in a Direct3D 12 game's own
+// session (no bridge; the runtime given Frame Generation's queue): the
+// layer's pass draws on the game's queue into swapchains of its own, whose
+// calls keep the two queues' order as the game's swapchains' do, and Frame
+// Generation captures them at their release (CheckImageFramesBeforeFrameGen).
+// The Direct3D 12 debug layer checks the states the images are left in.
+void TestImageBeforeD3D12FrameGen(Game& game) {
+    const std::string name = "image-before-d3d12-framegen";
+    constexpr int kTolerance = 3;
+    CaseSettings settings;
+    settings.frame_multiplier = "2x";
+    settings.synthesis_mode = "extrapolate";
+    settings.image = ImageCaseJson();
+    BeginCase(name, game, settings);
+    Game12 game12;
+    if (!MakeGame12(game, game12)) {
+        std::cout << "skipped: " << name << " (no Direct3D 12 device for the game)\n";
+        EndCase(game);
+        return;
+    }
+    for (int eye = 0; eye < 2; ++eye) {
+        CheckImageCaseColors(name, [eye](int frame) { return SideBySideColor(frame, eye); }, 8, kTolerance);
+    }
+    g_runtime.recommended_width = g_side_by_side_eye_width;
+    g_runtime.recommended_height = g_side_by_side_eye_height;
+    g_runtime.paced = true;
+    {
+        std::scoped_lock lock(g_runtime_mutex);
+        g_runtime.probes = {{0.25f, 0.5f}, {0.75f, 0.5f}};
+    }
+    Peer::SetFrameGenEngagement(2, std::chrono::milliseconds(0));
+    Peer::UseFrameGenGpu(depthxr::CreateFrameGenGpu);
+    App app = StartApp({kD3D11Extension, kD3D12Extension});
+    XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+    binding.device = game12.device.Get();
+    binding.queue = game12.queue.Get();
+    XrSessionCreateInfo create{XR_TYPE_SESSION_CREATE_INFO};
+    create.next = &binding;
+    create.systemId = app.system;
+    Check(app.api.create_session(app.api.instance, &create, &app.session) == XR_SUCCESS, name + ": xrCreateSession");
+    Check(!Peer::Bridge().Active() && g_runtime.binding == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR &&
+              Peer::QueueSubstituted() && g_runtime.queue.Get() != game12.queue.Get() && Peer::FrameGenOwnsPacing(),
+          name + ": the game's own Direct3D 12 session, the runtime given Frame Generation's queue");
+    BeginSession(app);
+    const XrSwapchainCreateInfo info = ColorInfo(1, 2 * g_side_by_side_eye_width, g_side_by_side_eye_height);
+    XrSwapchain eyes = XR_NULL_HANDLE;
+    Check(app.api.create_swapchain(app.session, &info, &eyes) == XR_SUCCESS && eyes != XR_NULL_HANDLE,
+          name + ": xrCreateSwapchain");
+    std::uint32_t count = 0;
+    Check(app.api.enumerate_images(eyes, 0, &count, nullptr) == XR_SUCCESS && count == kImages,
+          name + ": xrEnumerateSwapchainImages counts the images");
+    std::vector<XrSwapchainImageD3D12KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    Check(app.api.enumerate_images(eyes, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())) ==
+              XR_SUCCESS,
+          name + ": xrEnumerateSwapchainImages");
+    int frames = 0;
+    const auto frame = [&] {
+        const int number = frames++;
+        const std::string at = name + ": frame " + std::to_string(number);
+        XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
+        XrFrameState state{XR_TYPE_FRAME_STATE};
+        Check(app.api.wait_frame(app.session, &wait_info, &state) == XR_SUCCESS, at + ": xrWaitFrame");
+        XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
+        Check(app.api.begin_frame(app.session, &begin_info) == XR_SUCCESS, at + ": xrBeginFrame");
+        XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+        locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        locate.displayTime = state.predictedDisplayTime;
+        locate.space = app.space;
+        XrViewState view_state{XR_TYPE_VIEW_STATE};
+        std::array<XrView, 2> located{};
+        for (XrView& view : located) view.type = XR_TYPE_VIEW;
+        std::uint32_t located_count = 0;
+        Check(app.api.locate_views(app.session, &locate, &view_state, 2, &located_count, located.data()) == XR_SUCCESS &&
+                  located_count == 2,
+              at + ": xrLocateViews");
+        std::uint32_t index = 0;
+        XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        Check(app.api.acquire(eyes, &acquire, &index) == XR_SUCCESS && index < images.size(),
+              at + ": xrAcquireSwapchainImage");
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        Check(app.api.wait(eyes, &wait) == XR_SUCCESS, at + ": xrWaitSwapchainImage");
+        ClearHalves12(game12, images[index].texture, {SideBySideColor(number, 0), SideBySideColor(number, 1)});
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        Check(app.api.release(eyes, &release) == XR_SUCCESS, at + ": xrReleaseSwapchainImage");
+        std::array<XrCompositionLayerProjectionView, 2> views{};
+        for (std::uint32_t eye = 0; eye < 2; ++eye) {
+            views[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            views[eye].pose = located[eye].pose;
+            views[eye].fov = located[eye].fov;
+            views[eye].subImage.swapchain = eyes;
+            views[eye].subImage.imageRect = {{static_cast<std::int32_t>(eye * g_side_by_side_eye_width), 0},
+                                             {static_cast<std::int32_t>(g_side_by_side_eye_width),
+                                              static_cast<std::int32_t>(g_side_by_side_eye_height)}};
+        }
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        projection.space = app.space;
+        projection.viewCount = 2;
+        projection.views = views.data();
+        const XrCompositionLayerBaseHeader* layers[] = {
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection)};
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+        end.displayTime = state.predictedDisplayTime;
+        end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        end.layerCount = 1;
+        end.layers = layers;
+        const XrResult result = app.api.end_frame(app.session, &end);
+        Check(result == XR_SUCCESS, at + ": xrEndFrame " + std::to_string(result));
+    };
+    CheckImageFramesBeforeFrameGen(name, eyes, false, frame,
+                                   [&](const std::string& when) { CheckValidation(game, name + ", " + when); });
+    Check(Contains(Peer::Log(), "(D3D12)"), name + ": the pass ran on Direct3D 12");
+    Check(WaitFence(game12.fence.Get(), game12.value, 10000), name + ": the game's last frame ran");
+    Check(app.api.destroy_swapchain(eyes) == XR_SUCCESS, name + ": the swapchain is destroyed");
+    StopApp(app);
+    Check(!Contains(Peer::Log(), "is kept until its session ends"),
+          name + ": the pass's swapchains went with the session");
+    Peer::UseFrameGenGpu(MakeStandInGpu);
+    Peer::SetFrameGenEngagement(45, std::chrono::milliseconds(3000)); // the presenter's own
+    Check(GameRuns(game), "the game's device works");
+    EndCase(game);
+}
+
+// The same in the game's own Direct3D 11 session (no bridge), Frame
+// Generation on the stand-in backend, inline: frames passing through and the
+// real frames shown beside generated ones name the layer's processed images,
+// processed once; Frame Generation captures and generates from those images
+// only, never from the game's own, and is given no color to apply itself.
+void TestImageBeforeNativeFrameGen(Game& game) {
+    const std::string name = "image-before-native-framegen";
+    constexpr int kTolerance = 3;
+    CaseSettings settings;
+    settings.frame_multiplier = "2x";
+    settings.image = ImageCaseJson();
+    BeginCase(name, game, settings);
+    for (int eye = 0; eye < 2; ++eye) {
+        CheckImageCaseColors(name, [eye](int frame) { return FrameColor(frame % 6, eye); }, 6, kTolerance);
+    }
+    SetEnv("VECTORXR_D3D11_BRIDGE", "off");
+    g_runtime.paced = true;
+    g_standin_sources.Clear();
+    Peer::SetFrameGenEngagement(2, std::chrono::milliseconds(0));
+    App app = StartApp();
+    SessionCreate create(game.device.Get(), app.system);
+    Check(app.api.create_session(app.api.instance, &create.info, &app.session) == XR_SUCCESS &&
+              !Peer::Bridge().Active() && g_runtime.binding == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR &&
+              Peer::FrameGenOwnsPacing(),
+          name + ": the game's own Direct3D 11 session, paced by Frame Generation");
+    BeginSession(app);
+    Target left = MakeTarget(app, ColorInfo(), "the left eye");
+    Target right = MakeTarget(app, ColorInfo(), "the right eye");
+    const std::array<Eye, 2> eyes{{{&left, 0}, {&right, 0}}};
+    std::array<XrSwapchain, 2> processed{XR_NULL_HANDLE, XR_NULL_HANDLE};
+    int frame = 0;
+    const auto run = [&](const std::string& at) {
+        const std::size_t before = ShownCount();
+        const std::vector<Color> colors{FrameColor(frame % 6, 0), FrameColor(frame % 6, 1)};
+        Check(Frame(app, game, {&left, &right}, colors, eyes) == XR_SUCCESS, name + ": " + at + ": a frame");
+        // Every frame the runtime showed for it that names the layer's
+        // images (generated ones name the stand-in backend's outputs, which
+        // it never writes): this frame's colours, processed once.
+        std::size_t real = 0;
+        for (const ShownFrame& shown : Shown(before)) {
+            if (shown.views.size() != 2) continue;
+            for (int eye = 0; eye < 2; ++eye) {
+                Check(shown.views[eye].swapchain != left.swapchain && shown.views[eye].swapchain != right.swapchain,
+                      name + ": " + at + ": the runtime is never shown the game's own image");
+            }
+            if (processed[0] == XR_NULL_HANDLE) {
+                processed = {shown.views[0].swapchain, shown.views[1].swapchain};
+            }
+            if (shown.views[0].swapchain != processed[0]) continue;
+            ++real;
+            for (int eye = 0; eye < 2; ++eye) {
+                Check(shown.views[eye].swapchain == processed[eye], name + ": " + at + ": each eye its processed image");
+                const Color expected = Processed(colors[eye]);
+                Check(shown.views[eye].texel && ColorDistance(*shown.views[eye].texel, expected) <= kTolerance,
+                      name + ": " + at + ", frame " + std::to_string(frame) + " eye " + std::to_string(eye) +
+                          ": the runtime shows " + (shown.views[eye].texel ? Text(*shown.views[eye].texel) : "nothing") +
+                          ", the game's " + Text(colors[eye]) + " processed once is " + Text(expected));
+            }
+        }
+        Check(real >= 1, name + ": " + at + ", frame " + std::to_string(frame) + ": the game's frame is shown, processed");
+        ++frame;
+    };
+    run("passing through");
+    run("passing through");
+    Check(Peer::FrameGen().generated == 0, name + ": nothing was generated yet");
+    do {
+        run("engaging");
+    } while (Peer::FrameGen().generated == 0 && frame < 96);
+    Check(Peer::FrameGen().generated > 0, name + ": Frame Generation generates frames");
+    for (int i = 0; i < 12; ++i) run("engaged");
+    {
+        std::scoped_lock lock(g_standin_sources.mutex);
+        const auto games = [&](const std::vector<XrSwapchain>& sources) {
+            return std::count_if(sources.begin(), sources.end(), [&](XrSwapchain swapchain) {
+                return swapchain == left.swapchain || swapchain == right.swapchain;
+            });
+        };
+        const auto layers = [&](const std::vector<XrSwapchain>& sources) {
+            return std::count_if(sources.begin(), sources.end(), [&](XrSwapchain swapchain) {
+                return swapchain == processed[0] || swapchain == processed[1];
+            });
+        };
+        Check(layers(g_standin_sources.captured) >= 20 && games(g_standin_sources.captured) == 0,
+              name + ": Frame Generation captures the processed images, never the game's own (" +
+                  std::to_string(layers(g_standin_sources.captured)) + " and " +
+                  std::to_string(games(g_standin_sources.captured)) + ")");
+        Check(layers(g_standin_sources.executed) >= 20 && games(g_standin_sources.executed) == 0,
+              name + ": Frame Generation generates from the processed images, never the game's own (" +
+                  std::to_string(layers(g_standin_sources.executed)) + " and " +
+                  std::to_string(games(g_standin_sources.executed)) + ")");
+        Check(g_standin_sources.colored == 0, name + ": Frame Generation is given no color to apply itself (" +
+                                                  std::to_string(g_standin_sources.colored) + ")");
+    }
+    Check(Peer::FrameGenReleases(processed[0]) >= static_cast<std::uint64_t>(frame) &&
+              Peer::FrameGenReleases(processed[1]) >= static_cast<std::uint64_t>(frame),
+          name + ": Frame Generation is told of every release of the processed images");
+    // Toggled off and on: processed all the same.
+    Check(!Peer::ToggleFrameGen(), name + ": Frame Generation is toggled off");
+    for (int i = 0; i < 6; ++i) run("toggled off");
+    Check(Peer::ToggleFrameGen(), name + ": Frame Generation is toggled on again");
+    for (int i = 0; i < 12; ++i) run("on again");
+    const std::string log = Peer::Log();
+    Check(Contains(log, "before Frame Generation gets them") &&
+              !Contains(log, "Sharpening & Color: this frame goes on unprocessed"),
+          name + ": the log tells the pass runs before Frame Generation, and no frame went on unprocessed");
+    CheckValidation(game, name);
+    StopApp(app);
+    Peer::SetFrameGenEngagement(45, std::chrono::milliseconds(3000)); // the presenter's own
+    SetEnv("VECTORXR_D3D11_BRIDGE", "");
+    Check(GameRuns(game), "the game's device works");
+    EndCase(game);
+}
+
 // A GPU-bound game's Direct3D 11 frames on a timeline of their own: each
 // frame's work is held back until `gpu` after the one before it finished
 // (or after it was submitted, if later), as a GPU running one frame at a
@@ -7562,7 +8816,7 @@ int main(int argc, char** argv) {
     }
     // Before any Direct3D 12 device exists.
     ComPtr<ID3D12Debug> debug;
-    const HRESULT debug_result = D3D12GetDebugInterface(IID_PPV_ARGS(&debug));
+    const HRESULT debug_result = NoDebugLayers() ? E_NOTIMPL : D3D12GetDebugInterface(IID_PPV_ARGS(&debug));
     if (SUCCEEDED(debug_result)) {
         debug->EnableDebugLayer();
     } else {
@@ -7628,10 +8882,24 @@ int main(int argc, char** argv) {
         TestDepthRects(game, false, false);
     } else if (bridged && only && std::string(only) == "runtime-stall-outside-layer-lock") {
         TestRuntimeStallOutsideLayerLock(game);
+    } else if (bridged && only && std::string(only) == "image-before-framegen") {
+        TestImageBeforeFrameGen(game);
+        TestImageBeforeD3D12FrameGen(game);
+        TestImageBeforeNativeFrameGen(game);
+    } else if (bridged && only && std::string(only) == "crop-fill-framegen") {
+        TestCropFillWithFrameGen(game);
+    } else if (bridged && only && std::string(only) == "quad-views-framegen-geometry") {
+        TestBridgedQuadFrameGenGeometry(game);
+    } else if (bridged && only && std::string(only) == "quad-views-framegen-geometry-crop") {
+        TestBridgedQuadFrameGenGeometry(game, true);
     } else if (bridged && only && std::string(only) == "quad-views-overlay-stereo") {
         TestQuadViewsOverlayInStereoSession(game);
     } else if (bridged && only && std::string(only) == "toolkit-below-framegen-off") {
         TestToolkitBelowKeepsFrameGenOff(game);
+    } else if (bridged && only && std::string(only) == "exp2-e22") {
+        TestSecondaryViewPrivateDepthStripped(game);
+    } else if (bridged && only && std::string(only) == "exp2-p1") {
+        TestPrivateDepth1x1RefusalRetriesFullExtent(game);
     } else if (bridged && only && std::string(only).rfind("gpu-bound-dynamic", 0) == 0) {
         const std::string which = only;
         if (which == "gpu-bound-dynamic" || which == "gpu-bound-dynamic-plain") TestBridgedGpuBoundDynamic(game, false);
@@ -7656,6 +8924,8 @@ int main(int argc, char** argv) {
         TestNativeGenerateUnderHeldContext(game);
         TestPrivateDepthSession(game, false);
         TestPrivateDepthSession(game, true);
+        TestPrivateDepth1x1RefusalRetriesFullExtent(game);
+        TestSecondaryViewPrivateDepthStripped(game);
         TestDepthRects(game, false);
         TestDepthRects(game, true);
         TestDepthRects(game, false, false);
@@ -7667,10 +8937,15 @@ int main(int argc, char** argv) {
         TestBridgedQuadFrameGen(game, "extrapolate");
         TestBridgedQuadFrameGen(game, "interpolate");
         TestBridgedQuadFrameGenGeometry(game);
+        TestBridgedQuadFrameGenGeometry(game, true);
         TestSideBySideFrameGen(game, "extrapolate");
         TestSideBySideFrameGen(game, "interpolate");
         TestSideBySideFrameGen(game, "extrapolate", true);
         TestSideBySideFrameGen(game, "interpolate", true);
+        TestImageBeforeFrameGen(game);
+        TestImageBeforeD3D12FrameGen(game);
+        TestImageBeforeNativeFrameGen(game);
+        TestCropFillWithFrameGen(game);
         TestBridgedGpuBoundDynamic(game, false);
         TestBridgedGpuBoundDynamic(game, false, true);
         TestBridgedGpuBoundDynamic(game, true);

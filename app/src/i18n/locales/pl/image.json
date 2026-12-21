@@ -1,0 +1,113 @@
+{
+  "title": "Ostrość i kolor",
+  "intro": "Wyostrza obraz gry oraz dopasowuje jego jasność, kontrast, nasycenie i balans kolorów, zanim trafi do gogli. Ustaw to dla wszystkich gier lub dla poszczególnych gier.",
+  "liveNote": "Zmiany działają w uruchomionej grze od razu po zapisaniu; ponowne uruchomienie nie jest potrzebne.",
+  "notes": {
+    "title": "Warto wiedzieć",
+    "summary": "Obsługiwane gry, koszt i Frame Generation",
+    "support": {
+      "label": "Obsługiwane gry.",
+      "body": "{label} Działa w grach korzystających z D3D11 i D3D12. Gry korzystające z Vulkan nie są jeszcze obsługiwane."
+    },
+    "cost": {
+      "label": "Niewielki koszt.",
+      "body": "{label} Zużywa trochę czasu GPU i pamięci wideo na każde oko, dopóki któreś ustawienie nie jest neutralne. Gdy wszystkie ustawienia są neutralne, nic się nie wykonuje."
+    },
+    "framegen": {
+      "label": "Z Frame Generation.",
+      "body": "{label} Obraz jest wyostrzany i korygowany kolorystycznie, zanim trafi do Frame Generation, dzięki czemu klatki rzeczywiste i wygenerowane do siebie pasują, a obraz pozostaje taki sam, gdy Frame Generation wstrzymuje pracę lub czeka w gotowości. Tam, gdzie Frame Generation samo składa widoki Quadviews, stosuje to samo wyostrzanie i te same ustawienia kolorów do składanych obrazów."
+    },
+    "osd": {
+      "label": "Wyświetlacz ekranowy.",
+      "body": "{label} Wyświetlacz ekranowy pozostaje bez zmian."
+    },
+    "screenshots": {
+      "label": "Zrzuty ekranu.",
+      "body": "{label} Zrzuty ekranu zapisują przetworzony obraz."
+    }
+  },
+  "status": {
+    "heading": "Uruchomione gry",
+    "unavailable": "Stan środowiska jest chwilowo niedostępny.",
+    "noSession": "Brak uruchomionej aplikacji VR"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Aktywne",
+    "pending": "Czekam na pierwszą klatkę",
+    "framegen": "Stosowane przez Frame Generation",
+    "framegenNoSharpening": "Kolor stosowany przez Frame Generation · bez wyostrzania",
+    "unsupported": "Nieobsługiwane z interfejsem graficznym tej gry",
+    "failed": "Niepowodzenie · wyświetlany jest oryginalny obraz gry",
+    "off": "Wyłączone",
+    "needsLayer": "Wymaga zaktualizowanej warstwy VectorXR",
+    "unknown": "Stan niedostępny"
+  },
+  "defaultProfile": {
+    "heading": "Profil domyślny",
+    "appliesTo": "Dotyczy gier bez włączonego profilu niestandardowego",
+    "toggleOn": "Profil domyślny włączony",
+    "toggleOff": "Profil domyślny wyłączony",
+    "offNote": "Wyłączone dla gier bez profilu niestandardowego. Profile niestandardowe poniżej nadal włączają je dla swoich gier."
+  },
+  "customProfiles": {
+    "heading": "Profile niestandardowe",
+    "description": "Ustawiaj ostrość i kolor dla poszczególnych gier. Wygrywa pierwszy włączony pasujący profil.",
+    "add": "Dodaj profil",
+    "empty": "Brak profili niestandardowych. Dodaj profil, aby ustawić ostrość i kolor dla gry.",
+    "duplicateApplication": "{application} jest już przypisana do profilu {profile}. Wygrywa pierwszy aktywny profil."
+  },
+  "summary": {
+    "none": "Bez efektu",
+    "sharpening": "Ostrość {value}",
+    "color": "Kolor zmieniony",
+    "both": "Ostrość {value} · kolor zmieniony"
+  },
+  "fields": {
+    "neutralNote": "Wszystko jest neutralne: obraz pozostaje nietknięty i nic się nie wykonuje.",
+    "scaleNote": "Każde ustawienie ma zakres od 0 do 100.",
+    "resetAll": "Resetuj wszystko",
+    "resetAllTitle": "Przywraca wszystkie ustawienia do wartości neutralnych",
+    "resetSetting": "Resetuj: {setting}",
+    "valueLabel": "{setting}, od 0 do 100",
+    "sharpening": {
+      "heading": "Wyostrzanie"
+    },
+    "sharpness": {
+      "label": "Ostrość",
+      "help": "Wyostrzanie adaptujące się do kontrastu. 0 to wyłączone, 100 to najmocniejsze.",
+      "off": "Wyłączone"
+    },
+    "frameGenNote": "Działa także z Frame Generation, również tam, gdzie samo składa widoki Quadviews.",
+    "sharpeningUnavailable": "Wyostrzanie nie jest teraz stosowane w {application}: {reason}",
+    "sharpeningUnavailableNoReason": "Wyostrzanie nie jest teraz stosowane w {application}.",
+    "color": {
+      "heading": "Kolor"
+    },
+    "brightness": {
+      "label": "Jasność",
+      "help": "50 to bez zmian. Niższa wartość przyciemnia obraz, wyższa go rozjaśnia."
+    },
+    "contrast": {
+      "label": "Kontrast",
+      "help": "50 to bez zmian. 0 zmniejsza kontrast o połowę, 100 go podwaja."
+    },
+    "saturation": {
+      "label": "Nasycenie",
+      "help": "50 to bez zmian. 0 to skala szarości, 100 podwaja kolor."
+    },
+    "balance": {
+      "heading": "Balans kolorów",
+      "help": "Siła każdego kanału koloru. 50 to bez zmian; 0 to połowa, 100 to półtora raza."
+    },
+    "gainRed": {
+      "label": "Czerwony"
+    },
+    "gainGreen": {
+      "label": "Zielony"
+    },
+    "gainBlue": {
+      "label": "Niebieski"
+    }
+  }
+}

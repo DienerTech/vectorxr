@@ -23,7 +23,15 @@
     "quadviewsOffLabel": "Quadviews desligado:",
     "toolkitQuad": "O OpenXR Toolkit está acima do VectorXR ({slices}). Ele não oferece suporte a quad views, então o VectorXR mantém o Quadviews desligado em todos os jogos em que o OpenXR Toolkit é executado. Desative o OpenXR Toolkit, ou desligue-o para esses jogos, para usar o Quadviews.",
     "frameGenOffLabel": "Frame Generation desligado:",
-    "toolkitFrameGen": "O OpenXR Toolkit está abaixo do VectorXR ({slices}). Nessa posição ele não consegue lidar com os quadros extras do Frame Generation, então o VectorXR mantém o Frame Generation desligado em todos os jogos em que o OpenXR Toolkit é executado. Mova o OpenXR Toolkit para cima do VectorXR, ou desative-o nesses jogos, para usar o Frame Generation."
+    "toolkitFrameGen": "O OpenXR Toolkit está abaixo do VectorXR ({slices}). Nessa posição ele não consegue lidar com os quadros extras do Frame Generation, então o VectorXR mantém o Frame Generation desligado em todos os jogos em que o OpenXR Toolkit é executado. Mova o OpenXR Toolkit para cima do VectorXR, ou desative-o nesses jogos, para usar o Frame Generation.",
+    "ofxrLabel": "Conflito de camadas:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) está ativado junto com o VectorXR. Executar duas camadas OpenXR concorrentes pode causar travamentos (XR_ERROR_CALL_ORDER_INVALID). Desative uma antes de iniciar o VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS está ativado enquanto o Frame Generation ou Quadviews do VectorXR está em uso. Use apenas um provedor por vez.",
+    "quadviewsDuplicateLabel": "Conflito de Quadviews:",
+    "quadviewsDuplicate": "Quad-Views-Foveated está ativado enquanto o Quadviews do VectorXR está em uso. Use apenas um provedor por vez.",
+    "fovCropLabel": "Performance Crop desligado:",
+    "fovCrop": "OpenXR-Layer-crop-fov está ativado enquanto o Performance Crop do VectorXR está em uso. O VectorXR mantém o Performance Crop desligado quando ela está carregada."
   },
   "status": {
     "unlocked": "As gravações de camadas OpenXR de toda a máquina estão desbloqueadas nesta sessão do aplicativo.",
@@ -72,7 +80,9 @@
     "manifestMissing": "O caminho registrado do manifesto não existe.",
     "libraryMissing": "A DLL da camada não pôde ser resolvida ou não existe.",
     "needsReview": "Esta camada tem uma condição que pode precisar de revisão.",
-    "details": "Detalhes"
+    "details": "Detalhes",
+    "conflict": "Conflito",
+    "conflictTooltip": "Esta camada pode entrar em conflito com o VectorXR ou seus recursos ativos. Veja os avisos acima."
   },
   "signature": {
     "signed": "Assinada",

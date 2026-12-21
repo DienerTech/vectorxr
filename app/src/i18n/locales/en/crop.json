@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "Cuts away the edges of each eye's view that you rarely look at, so the game renders smaller images with fewer pixels. Set it per game and compare the frame rate.",
+  "restartNote": "Takes effect the next time the game starts.",
+  "restartToApply": {
+    "label": "Restart the game to apply:",
+    "body": "{label} the game sets the size of its images when it starts, so turning Performance Crop on or off and every change on this page take effect at its next launch."
+  },
+  "notes": {
+    "title": "Before you use it",
+    "summary": "Black borders, clipped HUDs, and when it helps",
+    "borders": {
+      "label": "Black borders.",
+      "body": "{label} The cropped edges show black in the headset and you see less at the sides, top and bottom. Take a break if it feels uncomfortable."
+    },
+    "hud": {
+      "label": "HUD clipping.",
+      "body": "{label} HUD elements and instruments near the edges of the view may be cut off."
+    },
+    "fps": {
+      "label": "No guaranteed FPS gain.",
+      "body": "{label} It helps only when the game renders at the smaller size VectorXR asks for and the GPU is what holds the frame rate back."
+    },
+    "quadviews": {
+      "label": "With Quadviews.",
+      "body": "{label} In Direct3D 11 or 12 games, where VectorXR makes the quad views itself, the crop trims the peripheral views and the focus views stay inside the cropped area. It stays off with a headset's own quad views (Varjo) and in other games with Quadviews on."
+    },
+    "runtime": {
+      "label": "Runtime support.",
+      "body": "{label} Needs an OpenXR runtime that allows a changed field of view."
+    },
+    "conflicts": {
+      "label": "Other field-of-view layers.",
+      "body": "{label} Performance Crop stays off while OpenXR-Layer-crop-fov is loaded. Beside Quad-Views-Foveated it stays off in Direct3D 11 games, when that layer is above VectorXR in the layer order or its settings change the field of view. With OpenXR Toolkit, keep its field-of-view override off: two field-of-view changes add up. If OpenXR Toolkit is below VectorXR in the layer order, its foveated rendering and upscaling work on the uncropped image and the render size is reduced twice: put it above VectorXR, or turn those features off."
+    }
+  },
+  "status": {
+    "heading": "Running games",
+    "unavailable": "Runtime status is temporarily unavailable.",
+    "noSession": "No VR application running"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Active · smaller images",
+    "fullSize": "On, but the game kept full-size images",
+    "pending": "Waiting for the game's images",
+    "immutable": "Unavailable: the runtime keeps the field of view fixed",
+    "noQuery": "Not applied: the game never asked for view sizes",
+    "quadviews": "Off: not available with this game's quad views",
+    "layerConflict": "Off: another field-of-view layer is loaded",
+    "restart": "Restart the game to apply",
+    "notStereo": "Off: the game does not render a stereo view",
+    "off": "Off",
+    "needsLayer": "Needs the updated VectorXR layer",
+    "unknown": "Status unavailable"
+  },
+  "defaultProfile": {
+    "heading": "Default Profile",
+    "appliesTo": "Applies to games without an enabled custom profile",
+    "toggleOn": "Default Profile On",
+    "toggleOff": "Default Profile Off",
+    "offNote": "Off for games without a custom profile. Custom profiles below still turn it on for their games.",
+    "onWarning": {
+      "label": "On for every game without a custom profile,",
+      "body": "{label} including ones whose HUD may sit near the edges. The safer setup is to leave this off and add a profile for each game you've checked."
+    }
+  },
+  "customProfiles": {
+    "heading": "Custom Profiles",
+    "description": "Turn Performance Crop on per game. The first enabled matching profile wins.",
+    "add": "Add Profile",
+    "empty": "No custom profiles yet. Add a profile to turn Performance Crop on for a game.",
+    "duplicateApplication": "{application} is already targeted by Profile {profile}. The first active profile wins."
+  },
+  "summary": {
+    "kept": "{width}% × {height}%",
+    "none": "No crop"
+  },
+  "fields": {
+    "presets": {
+      "heading": "Presets",
+      "intro": "A starting point; adjust the edges below.",
+      "buttonTitle": "Sets the top, bottom and outer edges",
+      "mild": "Mild",
+      "cockpit": "Cockpit",
+      "simRacing": "Sim Racing"
+    },
+    "edges": "Cropped edges",
+    "percentOfImage": "% of the eye image cut away",
+    "valueLabel": "{edge}, percent",
+    "top": {
+      "label": "Top",
+      "help": "Cut from the top of both eyes' images."
+    },
+    "bottom": {
+      "label": "Bottom",
+      "help": "Cut from the bottom of both eyes' images."
+    },
+    "vertical": {
+      "label": "Top and bottom",
+      "help": "Cut the same amount from the top and the bottom of both eyes' images."
+    },
+    "linked": {
+      "label": "Link top and bottom",
+      "help": "One control sets the top and the bottom together. Turning it on sets the bottom to the top's value."
+    },
+    "outer": {
+      "label": "Outer edges",
+      "help": "Cut from the left eye's left edge and the right eye's right edge."
+    },
+    "advanced": "Advanced",
+    "inner": {
+      "label": "Nose side",
+      "help": "Cut from the inner edge of each eye, next to the nose. Both eyes see this area, so cut it with care."
+    },
+    "result": {
+      "heading": "Result",
+      "kept": "Image kept: {width}% wide × {height}% high",
+      "pixels": "Estimated pixels rendered: {percent}%",
+      "note": "Of the full eye image, when the game renders at the size VectorXR asks for.",
+      "diagram": "The kept area of each eye image",
+      "leftEye": "Left eye",
+      "rightEye": "Right eye"
+    }
+  },
+  "fill": {
+    "heading": "Fill the cropped area",
+    "intro": "Shows a picture in the area the crop cut away, instead of black: a helmet, a visor frame, a racing halo, a plain color or a picture of your own.",
+    "live": "Applies while the game runs",
+    "toggleOn": "Fill On",
+    "toggleOff": "Fill Off",
+    "offNote": "Off: the cropped area shows black.",
+    "style": {
+      "legend": "Picture",
+      "helmet": {
+        "label": "Helmet",
+        "description": "A helmet's opening: a lit rim around the view, then a darker shell."
+      },
+      "visor": {
+        "label": "Visor",
+        "description": "A dark visor frame with one bright line around the view and ribs below it."
+      },
+      "halo": {
+        "label": "Racing halo",
+        "description": "A dark cockpit with the halo bar arching over the top of the view."
+      },
+      "color": {
+        "label": "Plain color",
+        "description": "The tint color alone."
+      },
+      "image": {
+        "label": "Your own picture",
+        "description": "A PNG file of yours, laid over the whole view of both eyes."
+      }
+    },
+    "tint": {
+      "label": "Tint",
+      "help": "Multiplies the picture's colors. White leaves them unchanged.",
+      "colorAria": "Tint color",
+      "hexAria": "Tint as a hex color, such as #FFFFFF"
+    },
+    "opacity": {
+      "label": "Opacity",
+      "help": "How much of the picture shows over the black of the cropped area."
+    },
+    "brightness": {
+      "label": "Brightness",
+      "help": "100 leaves the picture unchanged; 200 doubles it."
+    },
+    "softness": {
+      "label": "Edge softness",
+      "help": "How far from the game's image the picture fades in from black. At 0 it starts right at the edge."
+    },
+    "rounding": {
+      "label": "Corner rounding",
+      "help": "How round the corners of the opening are. 0 is the cropped rectangle, 100 an oval. The game still renders the rectangle; the fill covers its corners.",
+      "needsFill": "Corner rounding needs the fill: with black borders there is nothing to round."
+    },
+    "valueLabel": "{name}, percent",
+    "image": {
+      "title": "Picture file",
+      "none": "No picture chosen",
+      "choose": "Choose PNG…",
+      "clear": "Clear",
+      "pickerFailed": "The file picker could not be opened.",
+      "notPng": "The picture must be a PNG file."
+    },
+    "fit": {
+      "legend": "Fit",
+      "stretch": {
+        "label": "Stretch",
+        "description": "The picture's edges meet the edges of the view; its proportions may change."
+      },
+      "cover": {
+        "label": "Cover",
+        "description": "Keeps the picture's proportions and covers the whole view; parts of it are cut off."
+      },
+      "contain": {
+        "label": "Contain",
+        "description": "Keeps the picture's proportions and shows all of it, with black beside it."
+      }
+    },
+    "preview": {
+      "heading": "Preview",
+      "diagram": "The fill around the kept area of each eye image",
+      "note": "A generic headset. In VR the picture follows your headset's own view.",
+      "placeholder": "{file} shows in the headset; the preview shows a placeholder pattern.",
+      "noPicture": "No picture chosen: the cropped area stays black."
+    },
+    "notes": {
+      "live": "Changes apply while the game runs; no restart needed.",
+      "cropOnly": "Shown only while Performance Crop is applied to the game.",
+      "layer": "It is a layer of VectorXR's own around the game's image, blended over it with an opening where the game's picture is, and it moves with the game's image under reprojection, so it is not in screenshots or the mirror window, and Sharpening & Color does not change it."
+    }
+  }
+}

@@ -1,7 +1,7 @@
 // The stabilized mirror window through the layer, against a stand-in runtime
 // and a stand-in GPU, with the real window on its own thread (never put on
 // the desktop): the frame that goes on to the runtime is the same, byte for
-// byte, with the mirror on and off;
+// byte, with the mirror on and off (alone and behind Sharpening & Color);
 // off, nothing exists; on, the chosen eye's view of the frame as it is handed
 // on is drawn into the window at most as often as set, aimed by the
 // smoothing; the binding and the window's close button hide it; settings
@@ -55,7 +55,7 @@ void Expect(bool condition, const std::string& message) {
     }
 }
 
-// The stand-in runtime's swapchain calls.
+// The runtime's side of the layer's own swapchains (Sharpening & Color's).
 struct FakeRuntime {
     struct Swapchain {
         XrSwapchainCreateInfo info{};
@@ -116,6 +116,7 @@ class FakeGpu final : public depthxr::SubmittedImageGpu {
     };
     std::map<XrSwapchain, std::uint32_t> tracked;
     std::vector<Shown> mirror_draws;
+    int process_draws{0};
     int closes{0};
     // Whether the window still stood each time its swap chain was let go of.
     std::vector<bool> window_alive_at_close;
@@ -161,6 +162,14 @@ class FakeGpu final : public depthxr::SubmittedImageGpu {
         return reads ? depthxr::ReadbackState::kPending : depthxr::ReadbackState::kNone;
     }
     void Finish(std::uint64_t) override {}
+    bool SupportsProcess() const override { return true; }
+    bool BeginProcess(std::string&) override { return true; }
+    bool Process(const depthxr::SubmittedView&, const depthxr::LayerSwapchainTarget&, const depthxr::PostFxConstants&,
+                 std::string&) override {
+        ++process_draws;
+        return true;
+    }
+    bool EndProcess(std::string&) override { return true; }
     bool SupportsMirror() const override { return supports_mirror; }
     // As a Vulkan session's reader: the mirror only, with the copy usage.
     bool vulkan_like{false};
@@ -355,6 +364,8 @@ class MirrorTestPeer {
         std::scoped_lock lock(layer.mutex_);
         layer.framegen_owns_pacing_.store(false);
         layer.pending_framegen_quad_.reset();
+        layer.SetPostProcessSourcesLocked({});
+        layer.postfx_ = {};
         layer.layer_released_images_.clear();
         layer.submitted_images_.reset();
         layer.submitted_binding_ = {};
@@ -391,26 +402,39 @@ class MirrorTestPeer {
     }
 
     // New settings, as a config reload resolves them. mutex_ held.
-    static void Configure(const MirrorSettings& mirror, bool enabled = true, bool suite = true) {
+    static void Configure(const MirrorSettings& mirror, bool enabled = true, bool suite = true,
+                          const ImageSettings* image = nullptr) {
         auto& layer = Layer();
         const ResolvedRuntimeConfig previous = layer.resolved_settings_;
         layer.resolved_settings_.core.enabled = suite;
         static_cast<MirrorSettings&>(layer.resolved_settings_.mirror) = mirror;
         layer.resolved_settings_.mirror.enabled = enabled;
+        if (image) {
+            static_cast<ImageSettings&>(layer.resolved_settings_.image) = *image;
+            layer.resolved_settings_.image.enabled = true;
+        }
+        layer.UpdatePostProcessSettingsLocked(previous);
         layer.UpdateMirrorSettingsLocked(previous);
     }
-    static void Reconfigure(const MirrorSettings& mirror, bool enabled = true, bool suite = true) {
+    static void Reconfigure(const MirrorSettings& mirror, bool enabled = true, bool suite = true,
+                            const ImageSettings* image = nullptr) {
         std::scoped_lock lock(Layer().mutex_);
-        Configure(mirror, enabled, suite);
+        Configure(mirror, enabled, suite, image);
     }
 
-    // Follow the screenshot and mirror taps of a frame's end, its releases
-    // held (CaptureAndReleaseEndFrameLocked).
+    // The frame handed on as a frame's end does (CaptureAndReleaseEndFrameLocked):
+    // Sharpening & Color, the screenshot tap, the mirror, with the frame's
+    // releases held, then the held releases. Returns the bytes of the frame
+    // that goes on.
     static std::string HandOn(const XrFrameEndInfo& frame, bool held = true) {
+        OpenXrLayer::PostProcessFrame storage;
         std::scoped_lock lock(Layer().mutex_);
-        Layer().UpdateScreenshotsLocked(frame, held);
-        Layer().UpdateMirrorLocked(frame, held);
-        return FrameBytes(frame);
+        Layer().capture_holds_releases_ = held;
+        const XrFrameEndInfo* out = Layer().ApplyPostProcessLocked(&frame, storage);
+        Layer().UpdateScreenshotsLocked(*out, held);
+        Layer().UpdateMirrorLocked(*out, held);
+        Layer().FlushHeldPostProcessReleasesLocked();
+        return FrameBytes(*out);
     }
     // Only the mirror's part.
     static void Show(const XrFrameEndInfo& frame, bool held = true) {
@@ -476,7 +500,7 @@ class MirrorTestPeer {
         Layer().StartScreenshotsLocked(binding_chain);
     }
     // As xrDestroySession and xrDestroyInstance stop it.
-    static void DestroySession() { Layer().StopSessionImaging(); }
+    static void DestroySession() { Layer().StopSessionImaging(true); }
     // xrDestroyInstance with the session never destroyed (the layer's own
     // path; the runtime below is not called).
     static XrResult EndInstance() { return Layer().EndInstance(XR_NULL_HANDLE, false); }
@@ -898,13 +922,18 @@ void TestReadsOnlyHeldImages() {
 void TestFrameIsTheSameOnAndOff() {
     // The same 120 frames of a shaking, turning, rolling head, mirror off and
     // on (smoothing and level horizon at their strongest).
-    const auto run = [](bool mirror_on, std::string& game_bytes_changed) {
+    const auto run = [](bool mirror_on, bool sharpen, std::string& game_bytes_changed) {
         GameFrame game;
         depthxr::MirrorSettings settings;
         settings.smoothing = 100.0;
         settings.level_horizon = true;
         settings.margin = 30.0;
         FakeGpu* gpu = Peer::Start(settings, mirror_on);
+        if (sharpen) {
+            depthxr::ImageSettings image;
+            image.sharpness = 60.0;
+            Peer::Reconfigure(settings, mirror_on, true, &image);
+        }
         if (mirror_on) {
             Frames(game, 0);
         } else {
@@ -927,21 +956,26 @@ void TestFrameIsTheSameOnAndOff() {
                 aimed += shown.draw.homography != PlainCrop(game.views[0].fov, settings);
             }
             Expect(aimed > 10, "The mirror re-aims its own picture");
+            if (sharpen) {
+                Expect(gpu->mirror_draws.back().view.swapchain != kColor && gpu->process_draws > 0,
+                       "Behind Sharpening & Color the mirror shows the processed image");
+            }
         }
         return sent;
     };
-    std::string changed_off, changed_on;
-    const std::vector<std::string> off = run(false, changed_off);
-    const std::vector<std::string> on = run(true, changed_on);
-    Expect(changed_off.empty() && changed_on.empty(), "The game's own frame is never written: " + changed_on);
-    Expect(off.size() == on.size(), "Both runs hand on every frame");
-    for (std::size_t i = 0; i < off.size(); ++i) {
-        std::size_t at = 0;
-        while (at < off[i].size() && at < on[i].size() && off[i][at] == on[i][at]) ++at;
-        Expect(off[i] == on[i], "The runtime receives the same frame with the mirror on and off, frame " +
-                                   std::to_string(i) + " (first difference at byte " + std::to_string(at) + " of " +
-                                   std::to_string(off[i].size()) + "/" + std::to_string(on[i].size()) + ")");
+    for (const bool sharpen : {false, true}) {
+        std::string changed_off, changed_on;
+        const std::vector<std::string> off = run(false, sharpen, changed_off);
+        const std::vector<std::string> on = run(true, sharpen, changed_on);
+        Expect(changed_off.empty() && changed_on.empty(), "The game's own frame is never written: " + changed_on);
+        Expect(off.size() == on.size(), "Both runs hand on every frame");
+        for (std::size_t i = 0; i < off.size(); ++i) {
+            Expect(off[i] == on[i], std::string("The frame that goes on to the runtime is byte for byte the same with "
+                                                "the mirror on and off") +
+                                        (sharpen ? " (behind Sharpening & Color)" : "") + ", frame " + std::to_string(i));
+        }
     }
+    // Without Sharpening & Color the frame that goes on is the game's own.
     GameFrame game;
     Peer::Start(depthxr::MirrorSettings{});
     Frames(game, 2);

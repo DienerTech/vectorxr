@@ -28,6 +28,12 @@
     "aspect": "{field} は {values} である必要があります",
     "monitor": "{field} は {max} 文字以内のテキストである必要があります"
   },
+  "cropFill": {
+    "style": "{field} は helmet、visor、halo、color、image のいずれかである必要があります",
+    "fit": "{field} は stretch、cover、contain のいずれかである必要があります",
+    "tint": "{field} は #RRGGBB のような色である必要があります",
+    "imagePath": "{field} は PNG ファイルの完全なパス (例: D:\\Pictures\\visor.png) である必要があります"
+  },
   "binding": {
     "chordEmpty": "{field} には少なくとも 1 つのキーを含める必要があります",
     "chordUnsupportedKey": "{field} にサポートされていないキーが含まれています: {key}",
@@ -71,10 +77,13 @@
   "version": "version は {version} である必要があります",
   "warnings": {
     "turboFrameGenOverlap": "{targets} で Turbo と Frame Generation の両方がオンになっています。Frame Generation がフレーム ペーシングを引き継ぐため、Frame Generation が動作するセッションでは Turbo はオフのままです。",
+    "cropQuadviewsOverlap": "{targets} で Performance Crop と Quadviews の両方がオンになっています。Direct3D 11 または 12 のゲームでは Performance Crop は周辺ビューを切り取ります。ヘッドセット独自のクアッドビュー（Varjo）や、Quadviews がオンのその他のゲームではオフのままです。",
     "mirrorFillNoMonitorDefault": "手ぶれ補正ミラー ウィンドウ: 既定のプロファイルで「モニター全体に表示」がオンですが、モニターが選択されていません。選択するまで、ミラーは通常のウィンドウとして開きます。",
     "mirrorFillNoMonitorProfile": "手ぶれ補正ミラー ウィンドウ: プロファイル {profile} で「モニター全体に表示」がオンですが、モニターが選択されていません。選択するまで、ミラーは通常のウィンドウとして開きます。",
     "moreApplications_other": "ほか {count} 件",
-    "applicationsWithoutProfile": "カスタム プロファイルのないアプリケーション"
+    "applicationsWithoutProfile": "カスタム プロファイルのないアプリケーション",
+    "cropDefaultProfile": "デフォルト プロファイル",
+    "cropFillImageMissing": "{targets} で Performance Crop の塗りつぶしが自分の画像に設定されていますが、PNG が選択されていません。選択するまで、切り取った領域は黒のままです。"
   },
   "store": {
     "loadBlocked": "設定を読み込めなかったため、ディスク上のファイルを保護するために保存はオフになっています: {error}。ファイルを修正して VectorXR を開き直すか、構成をインポートするか、既定値にリセットしてください。",

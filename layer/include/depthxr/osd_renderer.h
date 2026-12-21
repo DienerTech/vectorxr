@@ -80,6 +80,9 @@ struct OsdSnapshot {
     // view), named in a tag after the brand; empty for none. While there is
     // one, the header row stays even with every header item hidden.
     std::string diagnostics;
+    // Enabled conflicting OpenXR layers detected at instance creation (empty
+    // for none); drawn as an amber warning row in the expanded OSD.
+    std::string layer_conflict;
     // The PERFORMANCE row's text (DescribePerformance), filled while a layout
     // shows the row.
     PerformanceOsdText performance;
@@ -105,7 +108,7 @@ struct OsdTelemetry {
 
 struct OsdBitmap {
     static constexpr int width = 960;
-    static constexpr int texture_height = 768;
+    static constexpr int texture_height = 832;
     int content_width{width};
     int height{};
     std::vector<std::uint32_t> pixels;
@@ -169,6 +172,10 @@ class OsdRenderer {
     ~OsdRenderer();
     void Initialize(XrSession, ID3D11Device*, std::uint32_t max_layers, OsdDispatch);
     void InitializeGraphics(XrSession, const void* binding_chain, std::uint32_t max_layers, OsdDispatch, Logger*, std::string identity);
+    // With the upload path given (tests stand one in); none, with why, for a
+    // graphics API the OSD cannot draw on.
+    void InitializeGraphics(XrSession, std::unique_ptr<OsdGraphics> graphics, std::string unsupported, std::uint32_t max_layers,
+                            OsdDispatch, Logger*, std::string identity);
     std::string GraphicsApi() const;
     void RecordPrepare(double ms);
     void RecordSubmit(double ms);

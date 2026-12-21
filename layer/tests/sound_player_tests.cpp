@@ -52,6 +52,10 @@ int main() {
     Expect(played == second_data && playing.data() == second_data && playing.size() == 8192,
            "the next clip plays from the held buffer");
 
+    // Missing localized warning clips skip silently without crashing or blocking.
+    depthxr::SoundPlayer::Instance().PlayLocalizedWarning(
+        L"layer-conflict", "de", std::filesystem::path(L"Z:\\nonexistent-vectorxr-dir"), 50);
+
     std::cout << "sound player tests passed\n";
     return 0;
 }

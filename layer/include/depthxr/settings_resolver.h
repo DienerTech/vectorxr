@@ -15,6 +15,10 @@ QuadViewsResolvedSettings ResolveQuadViewsSettings(const ConfigDocument& config,
 TurboResolvedSettings ResolveTurboSettings(const ConfigDocument& config, std::string_view exe_name);
 const FrameGenProfile* FindMatchingFrameGenProfile(const ConfigDocument& config, std::string_view exe_name);
 FrameGenResolvedSettings ResolveFrameGenSettings(const ConfigDocument& config, std::string_view exe_name);
+const CropProfile* FindMatchingCropProfile(const ConfigDocument& config, std::string_view exe_name);
+CropResolvedSettings ResolveCropSettings(const ConfigDocument& config, std::string_view exe_name);
+const ImageProfile* FindMatchingImageProfile(const ConfigDocument& config, std::string_view exe_name);
+ImageResolvedSettings ResolveImageSettings(const ConfigDocument& config, std::string_view exe_name);
 const MirrorProfile* FindMatchingMirrorProfile(const ConfigDocument& config, std::string_view exe_name);
 MirrorResolvedSettings ResolveMirrorSettings(const ConfigDocument& config, std::string_view exe_name);
 ResolvedRuntimeConfig ResolveRuntimeConfig(const ConfigDocument& config, std::string_view exe_name);

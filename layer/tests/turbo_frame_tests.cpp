@@ -87,7 +87,7 @@ class TurboFrameTestPeer {
             layer.turbo_runtime_error_streak_.store(0);
             layer.turbo_effective_active_.store(false);
             layer.turbo_recovery_blocked_.store(false);
-            layer.turbo_recovery_.Configure({}, {});
+            layer.ConfigureTurboRecoveryLocked({}, {});
             layer.turbo_binding_last_poll_time_ = std::chrono::steady_clock::now();
             layer.turbo_binding_down_cached_ = false;
             layer.turbo_pacing_mode_ = mode;
@@ -318,6 +318,10 @@ class TurboFrameTestPeer {
     static void FreshSession() {
         auto& layer = Layer();
         std::scoped_lock lock(layer.turbo_mutex_);
+        ++layer.turbo_session_instance_id_;
+        layer.turbo_abandoned_synthetic_unbegun_ = 0;
+        layer.turbo_abandoned_synthetic_unended_ = 0;
+        layer.turbo_has_adopted_abandoned_wait_ = false;
         layer.turbo_frame_begun_ = false;
         layer.turbo_begin_owed_ = false;
     }
@@ -334,6 +338,8 @@ class TurboFrameTestPeer {
     }
     // The settings file is read again now (as the layer's watcher does).
     static void PollConfigFile() { Layer().PollConfigFile(); }
+    static void StartWatcher() { Layer().StartConfigWatcher(); }
+    static void StopWatcher() { Layer().StopConfigWatcher(); }
     // Logs to `log` from now on, as a new instance does.
     static void StartLog(const std::filesystem::path& log) {
         auto& layer = Layer();
@@ -596,18 +602,42 @@ class TurboFrameTestPeer {
         return Layer().turbo_auto_suspended_.load(std::memory_order_relaxed);
     }
 
-    static std::string FailureReason() { return Layer().turbo_recovery_.Reason(); }
+    static std::string FailureReason() {
+        Layer().DrainTurboIo();
+        return Layer().TurboRecoveryReasonCached();
+    }
     static double StabilityMs() { return Layer().turbo_stable_accumulated_ms_; }
     static void ConfigureRecovery(const std::filesystem::path& path) {
         auto& layer = Layer();
+        layer.DrainTurboIo();
         TurboRecoveryRecord identity;
         identity.fingerprint = "turbo-frame-failure-simulation";
         identity.application = layer.current_exe_name_;
         identity.runtime = layer.runtime_name_;
         identity.process_id = GetCurrentProcessId();
         identity.process_created = TurboProcessCreationTime();
-        layer.turbo_recovery_.Configure(path, std::move(identity));
+        layer.ConfigureTurboRecoveryLocked(path, std::move(identity));
         layer.resolved_settings_.turbo.interrupted_session_recovery = true;
+    }
+    static void ClearRecoveryConfig() {
+        auto& layer = Layer();
+        layer.ConfigureTurboRecoveryLocked({}, {});
+        layer.turbo_recovery_blocked_.store(false);
+    }
+    static void EnqueueIo(std::function<void()> task) { Layer().EnqueueTurboIo(std::move(task)); }
+    static bool DrainIo(std::chrono::milliseconds timeout) { return Layer().DrainTurboIo(timeout); }
+    static bool CompleteRecoveryBounded(std::chrono::milliseconds timeout) {
+        return Layer().CompleteTurboRecoveryBounded(timeout);
+    }
+    static void StopIoWorkerBounded(std::chrono::milliseconds timeout) { Layer().StopTurboIoWorker(timeout); }
+    static bool TryAutoFallback(const std::string& reason, bool retired_async_wait = false) {
+        auto& layer = Layer();
+        std::scoped_lock lock(layer.mutex_);
+        return layer.TryTurboAutoFallbackLocked(reason, std::chrono::steady_clock::now(), retired_async_wait);
+    }
+    static bool RecoveryBlocked() { return Layer().turbo_recovery_blocked_.load(); }
+    static bool PrepareRecovery(bool enabled, bool retry, const std::string& mode) {
+        return Layer().PrepareTurboRecoveryOffThread(enabled, retry, mode, nullptr);
     }
     static XrResult XRAPI_CALL EndSessionStub(XrSession) { return XR_SUCCESS; }
     static XrResult EndFaultedSession() {
@@ -622,6 +652,14 @@ class TurboFrameTestPeer {
         auto& layer = Layer();
         std::scoped_lock lock(layer.turbo_mutex_);
         return layer.turbo_begin_probe_required_;
+    }
+    static XrTime ClampLocateTime(XrTime time) { return Layer().ClampTurboLocateTime(time); }
+    static void ArmAsyncHandoffForTest(XrTime runtime_prediction) {
+        auto& layer = Layer();
+        std::scoped_lock lock(layer.turbo_mutex_);
+        layer.turbo_async_handoff_active_ = true;
+        layer.turbo_last_predicted_display_time_ = runtime_prediction;
+        layer.runtime_latest_wait_prediction_.store(runtime_prediction, std::memory_order_release);
     }
     static bool WaitsBeforeBegin() { return Layer().turbo_async_waits_before_begin_; }
     static bool DrainBounded(std::chrono::milliseconds timeout) { return Layer().DrainTurboAsyncWait(timeout); }
@@ -668,6 +706,30 @@ class TurboFrameTestPeer {
         layer.next_end_session_ = runtime;
         const XrResult result = layer.EndSession(session);
         layer.next_end_session_ = previous;
+        return result;
+    }
+    static XrResult BeginSession(XrSession session, PFN_xrBeginSession runtime) {
+        auto& layer = Layer();
+        bool loaded = false;
+        PFN_xrBeginSession previous = nullptr;
+        {
+            std::scoped_lock lock(layer.mutex_);
+            loaded = layer.has_loaded_config_;
+            previous = layer.next_begin_session_;
+            layer.has_loaded_config_ = true;
+            layer.resolved_settings_generation_ = layer.config_generation_;
+            layer.resolved_settings_session_ = layer.active_session_;
+            layer.next_begin_session_ = runtime;
+        }
+        XrSessionBeginInfo info{XR_TYPE_SESSION_BEGIN_INFO};
+        info.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        const XrResult result = layer.BeginSession(session, &info);
+        {
+            std::scoped_lock lock(layer.mutex_);
+            layer.has_loaded_config_ = loaded;
+            layer.next_begin_session_ = previous;
+            layer.ConfigureTurboRecoveryLocked({}, {});
+        }
         return result;
     }
     // While held, Frame Generation's presenter looks like a thread a runtime
@@ -868,8 +930,8 @@ class TurboFrameTestPeer {
     // could not give them: VectorXR's own quad locate.
     static bool EyeOffsets(XrTime time) {
         auto& layer = Layer();
-        std::scoped_lock lock(layer.mutex_);
-        return layer.EnsureEyeOffsets(layer.active_session_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET,
+        std::unique_lock<std::mutex> lock(layer.mutex_);
+        return layer.EnsureEyeOffsets(lock, layer.active_session_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET,
                                       time, 4);
     }
     static void EndPimaxDcs() {
@@ -1771,37 +1833,104 @@ void TestAsyncSecondPollWaitsForPublishedRuntimeWait() {
 }
 
 void TestAsyncSubmitFailureCancelsHandoff() {
-    FakeRuntime runtime;
-    runtime.BlockEnd();
-    runtime.SetEndResult(XR_ERROR_RUNTIME_FAILURE);
-    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
-    const XrFrameEndInfo end_info = FrameEndInfo();
+    // 1) Transient xrEndFrame failure with zero fabricated waits cancels the
+    //    unpublished handoff cleanly.
+    {
+        FakeRuntime runtime;
+        runtime.BlockEnd();
+        runtime.SetEndResult(XR_ERROR_RUNTIME_FAILURE);
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const XrFrameEndInfo end_info = FrameEndInfo();
 
-    auto end_result = std::async(std::launch::async, [&] {
-        return depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info);
-    });
-    Expect(runtime.WaitForEndEntered(1), "Failure test never entered runtime xrEndFrame");
-    XrFrameState first_state{XR_TYPE_FRAME_STATE};
-    Expect(AppWait(&first_state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()),
-           "Failure test did not intercept the first app frame calls");
+        auto end_result = std::async(std::launch::async, [&] {
+            return depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info);
+        });
+        Expect(runtime.WaitForEndEntered(1), "Zero-fabricated failure test never entered runtime xrEndFrame");
+        Expect(depthxr::TurboFrameTestPeer::Handoff().active,
+               "Zero-fabricated failure test did not arm async handoff");
+        runtime.ReleaseEnd();
 
-    auto second_wait = std::async(std::launch::async, [] {
-        XrFrameState state{XR_TYPE_FRAME_STATE};
-        return AppWait(&state);
-    });
-    Expect(WaitForSecondPollBlock(), "Failure test's second poll never waited for publication");
-    runtime.ReleaseEnd();
+        Expect(end_result.wait_for(2s) == std::future_status::ready &&
+                   end_result.get() == XR_ERROR_RUNTIME_FAILURE,
+               "Zero-fabricated runtime xrEndFrame failure was not returned");
+        const auto handoff = depthxr::TurboFrameTestPeer::Handoff();
+        Expect(!handoff.active && !handoff.wait_valid && handoff.cancellations == 1,
+               "Failed submit with zero fabricated waits did not cancel handoff exactly once");
+        Expect(runtime.WaitCalls() == 0, "Cancelled zero-fabricated handoff unexpectedly launched a worker wait");
+    }
 
-    Expect(end_result.wait_for(2s) == std::future_status::ready &&
-               end_result.get() == XR_ERROR_RUNTIME_FAILURE,
-           "Runtime xrEndFrame failure was not returned to the application");
-    Expect(second_wait.wait_for(2s) == std::future_status::ready && second_wait.get() == XR_SUCCESS,
-           "Cancelled handoff did not return the second app poll to runtime pacing");
-    const auto handoff = depthxr::TurboFrameTestPeer::Handoff();
-    Expect(!handoff.active && !handoff.wait_valid && handoff.cancellations == 1,
-           "Failed submit did not cancel the unpublished async handoff exactly once");
-    Expect(runtime.WaitCalls() == 1 && runtime.MaxConcurrentWaits() == 1,
-           "Cancelled handoff launched a worker wait or duplicated the app's runtime wait");
+    // 2) Session-stopping error (XR_ERROR_SESSION_NOT_RUNNING) wakes blocked
+    //    callers cleanly even after a fabricated wait was served.
+    {
+        FakeRuntime runtime;
+        runtime.BlockEnd();
+        runtime.SetEndResult(XR_ERROR_SESSION_NOT_RUNNING);
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const XrFrameEndInfo end_info = FrameEndInfo();
+
+        auto end_result = std::async(std::launch::async, [&] {
+            return depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info);
+        });
+        Expect(runtime.WaitForEndEntered(1), "Session-not-running test never entered runtime xrEndFrame");
+        XrFrameState first_state{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&first_state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()),
+               "Session-not-running test did not intercept the first app frame calls");
+
+        auto second_wait = std::async(std::launch::async, [] {
+            XrFrameState state{XR_TYPE_FRAME_STATE};
+            return AppWait(&state);
+        });
+        Expect(WaitForSecondPollBlock(), "Session-not-running test's second poll never waited for publication");
+        runtime.ReleaseEnd();
+
+        Expect(end_result.wait_for(2s) == std::future_status::ready &&
+                   end_result.get() == XR_ERROR_SESSION_NOT_RUNNING,
+               "XR_ERROR_SESSION_NOT_RUNNING was not returned to the application");
+        Expect(second_wait.wait_for(2s) == std::future_status::ready && second_wait.get() == XR_SUCCESS,
+               "Session-not-running cancellation did not wake the second app poll");
+        const auto handoff = depthxr::TurboFrameTestPeer::Handoff();
+        Expect(!handoff.active && !handoff.wait_valid && handoff.cancellations == 1,
+               "Session-not-running submit did not cancel handoff cleanly");
+        Expect(runtime.WaitCalls() == 1 && runtime.MaxConcurrentWaits() == 1,
+               "Session-not-running cancellation duplicated or leaked a runtime wait");
+    }
+
+    // 3) Transient xrEndFrame failure AFTER a fabricated wait was served
+    //    preserves fabricated-wait accounting (publishes the worker wait
+    //    instead of cancelling the shield and stranding the fabricated frame).
+    {
+        FakeRuntime runtime;
+        runtime.BlockEnd();
+        runtime.SetEndResult(XR_ERROR_RUNTIME_FAILURE);
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const XrFrameEndInfo end_info = FrameEndInfo();
+
+        auto end_result = std::async(std::launch::async, [&] {
+            return depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info);
+        });
+        Expect(runtime.WaitForEndEntered(1), "Fabricated failure test never entered runtime xrEndFrame");
+        XrFrameState first_state{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&first_state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()),
+               "Fabricated failure test did not intercept the first app frame calls");
+
+        auto second_wait = std::async(std::launch::async, [] {
+            XrFrameState state{XR_TYPE_FRAME_STATE};
+            return AppWait(&state);
+        });
+        Expect(WaitForSecondPollBlock(), "Fabricated failure test's second poll never waited for publication");
+        runtime.ReleaseEnd();
+
+        Expect(end_result.wait_for(2s) == std::future_status::ready &&
+                   end_result.get() == XR_ERROR_RUNTIME_FAILURE,
+               "Runtime xrEndFrame failure was not returned to the application");
+        Expect(second_wait.wait_for(2s) == std::future_status::ready && second_wait.get() == XR_SUCCESS,
+               "Preserved handoff did not resume the second app poll after worker wait completed");
+        const auto handoff = depthxr::TurboFrameTestPeer::Handoff();
+        Expect(!handoff.active && handoff.wait_valid && handoff.cancellations == 0,
+               "Failed submit after a fabricated wait must preserve shield accounting rather than cancelling");
+        Expect(runtime.WaitCalls() == 1 && runtime.MaxConcurrentWaits() == 1,
+               "Preserved handoff duplicated runtime waits");
+    }
 }
 
 void TestSequencedHandshakeAndSteadyStateOrdering() {
@@ -2849,14 +2978,16 @@ void TestHeldWaitStillReachesSessionEnd() {
     }
     const double loop_ms = ElapsedMs(start);
     Expect(loop_ms < 4500.0, "Three frames on a held runtime wait took " + std::to_string(loop_ms) + "ms");
+    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
     const auto end_start = std::chrono::steady_clock::now();
     Expect(depthxr::TurboFrameTestPeer::EndFaultedSession() == XR_SUCCESS,
            "xrEndSession failed while the runtime held Turbo's wait");
     const double end_ms = ElapsedMs(end_start);
     Expect(end_ms < 6000.0, "xrEndSession waited " + std::to_string(end_ms) + "ms on the held wait");
+    Expect(!depthxr::TurboFrameTestPeer::WorkerJoinable(),
+           "xrEndSession left a stuck async worker attached across session end");
     Expect(runtime.StackedWaits() == 0 && runtime.EndRejections() == 0 && runtime.MaxConcurrentWaits() == 1,
            "Ending the session around a held wait violated runtime frame order");
-    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
     runtime.ReleaseWait();
     Expect(worker.valid() && worker.wait_for(2s) == std::future_status::ready,
            "The held wait never finished publishing its result after release");
@@ -3197,11 +3328,13 @@ void TestSessionEndWithStuckWaitIsBounded() {
     Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
                runtime.WaitForWaitEntered(1), "Stuck session-end test could not establish async pacing");
     Expect(!depthxr::TurboFrameTestPeer::DrainBounded(250ms), "A blocked wait reported completion");
+    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
     const auto start = std::chrono::steady_clock::now();
     Expect(depthxr::TurboFrameTestPeer::EndFaultedSession() == XR_SUCCESS, "xrEndSession failed");
     const double elapsed = ElapsedMs(start);
     Expect(elapsed < 6000.0, "Session teardown was not bounded by a stuck runtime wait");
-    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
+    Expect(!depthxr::TurboFrameTestPeer::WorkerJoinable(),
+           "Session teardown left the stuck async worker attached across session end");
     runtime.ReleaseWait();
     Expect(worker.valid() && worker.wait_for(2s) == std::future_status::ready,
            "Stuck wait never finished publishing its result after release");
@@ -3219,11 +3352,11 @@ void TestWorkerStopAfterStuckSessionEndIsBounded() {
     const auto end_info = FrameEndInfo();
     Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
                runtime.WaitForWaitEntered(1), "Stuck worker-stop test could not establish async pacing");
+    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
     Expect(depthxr::TurboFrameTestPeer::EndFaultedSession() == XR_SUCCESS, "xrEndSession failed");
     depthxr::TurboFrameTestPeer::ResetFrameState();
     Expect(depthxr::TurboFrameTestPeer::DrainBounded(0ms),
            "Session teardown should have dropped the stuck wait's frame future");
-    const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
     const auto start = std::chrono::steady_clock::now();
     depthxr::TurboFrameTestPeer::StopWorker();
     const double elapsed = ElapsedMs(start);
@@ -3289,6 +3422,158 @@ void TestDestroySessionWithStuckWaitKeepsTheRuntimeSession() {
     Expect(depthxr::TurboFrameTestPeer::DestroySession(TestSession(), &CountingDestroySession) == XR_SUCCESS &&
                g_destroy_session_calls == 1,
            "A session with no wait left in the runtime was not destroyed in the runtime");
+}
+
+// P2: Restarting the SAME runtime session (xrEndSession -> xrBeginSession) while
+// a detached Turbo async worker is still parked inside xrWaitFrame must NEVER
+// issue a concurrent xrWaitFrame on that session. Once the old worker returns
+// either an error (-16) or XR_SUCCESS, normal frame submission resumes cleanly.
+XrResult XRAPI_CALL OkEndSessionStub(XrSession) { return XR_SUCCESS; }
+XrResult XRAPI_CALL OkBeginSessionStub(XrSession, const XrSessionBeginInfo*) { return XR_SUCCESS; }
+
+void TestSameSessionRestartDoesNotOverlapAbandonedTurboWait() {
+    for (const bool late_succeeds : {false, true}) {
+        const std::string tag = late_succeeds ? "P2 (late XR_SUCCESS)" : "P2 (late -16)";
+        FakeRuntime runtime;
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        runtime.HoldFirstWaits(1);
+        const auto end_info = FrameEndInfo();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.WaitForWaitEntered(1),
+               tag + ": could not establish async wait before EndSession");
+        const auto worker = depthxr::TurboFrameTestPeer::WorkerCompletion();
+
+        // EndSession detaches the blocked worker without joining; BeginSession
+        // restarts the SAME session instance (no FreshSession/CreateSession).
+        Expect(depthxr::TurboFrameTestPeer::EndSession(TestSession(), &OkEndSessionStub) == XR_SUCCESS,
+               tag + ": EndSession failed");
+        Expect(depthxr::TurboFrameTestPeer::AbandonedWaitPending(),
+               tag + ": EndSession must retain abandoned wait ownership");
+        Expect(depthxr::TurboFrameTestPeer::BeginSession(TestSession(), &OkBeginSessionStub) == XR_SUCCESS,
+               tag + ": BeginSession failed");
+
+        // While the old worker is still inside the runtime on this same session,
+        // app waits must stay bounded with shouldRender=FALSE and ZERO overlap.
+        for (int i = 0; i < 3; ++i) {
+            XrFrameState st{XR_TYPE_FRAME_STATE};
+            const auto t0 = std::chrono::steady_clock::now();
+            Expect(AppWait(&st) == XR_SUCCESS, tag + ": synthetic WaitFrame failed");
+            Expect(ElapsedMs(t0) < 500.0 && st.shouldRender == XR_FALSE,
+                   tag + ": same-session wait while abandoned worker is parked must return bounded shouldRender=FALSE");
+            Expect(XR_SUCCEEDED(AppBegin()), tag + ": synthetic BeginFrame failed");
+            Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+                   tag + ": synthetic EndFrame failed");
+        }
+        Expect(runtime.MaxConcurrentWaits() == 1 && runtime.StackedWaits() == 0,
+               tag + ": concurrent runtime xrWaitFrame issued while same-session abandoned worker was still inside runtime");
+
+        // Release the parked worker with either XR_ERROR_SESSION_NOT_RUNNING or XR_SUCCESS.
+        if (!late_succeeds) {
+            runtime.SetWaitResult(XR_ERROR_SESSION_NOT_RUNNING, 1);
+        }
+        runtime.ReleaseWait();
+        Expect(worker.valid() && worker.wait_for(2s) == std::future_status::ready,
+               tag + ": abandoned worker never exited after release");
+
+        // Next frame must resume normal runtime submission cleanly without stacking!
+        const int ends_before = runtime.EndCalls();
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&st) == XR_SUCCESS && st.shouldRender == XR_TRUE,
+               tag + ": post-release WaitFrame did not resume");
+        Expect(XR_SUCCEEDED(AppBegin()) &&
+                   depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               tag + ": post-release frame failed");
+        Expect(runtime.EndCalls() == ends_before + 1 && runtime.MaxConcurrentWaits() == 1 && runtime.StackedWaits() == 0,
+               tag + ": post-release frame broke runtime ordering or wait exclusivity");
+    }
+}
+
+// P7: Separate targeted regression coverage for strict isolated early hitch,
+// submit-interlocked runtime recovery, persistent unresolved wait after Turbo
+// suspension, and late return after multiple dropped frames.
+void TestTurboP7StalledWaitScenarios() {
+    // 1. Strict runtime with an isolated early hitch: learns strict ordering on
+    //    the first probe, waits for the hitch, and stays on Async cleanly.
+    {
+        FakeRuntime runtime;
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const auto end_info = FrameEndInfo();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.WaitForWaitExited(1),
+               "P7-strict: establish async");
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&st) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "P7-strict: prep frame");
+        runtime.BlockWait();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "P7-strict: launch blocked wait");
+        Expect(AppWait(&st) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "P7-strict: app frame during hitch");
+        auto rel = std::async(std::launch::async, [&] {
+            std::this_thread::sleep_for(400ms);
+            runtime.ReleaseWait();
+        });
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "P7-strict: isolated hitch must succeed");
+        rel.get();
+        Expect(runtime.BeginRejections() == 1 && depthxr::TurboFrameTestPeer::WaitsBeforeBegin() &&
+                   !depthxr::TurboFrameTestPeer::AutoSuspended(),
+               "P7-strict: single probe learned strictness without suspending");
+    }
+    // 2. Submit-interlocked runtime: speculative begin succeeds and unblocks the
+    //    off-thread wait without dropping frames or rejecting begins.
+    {
+        FakeRuntime runtime;
+        runtime.InterlockOffThreadWaits();
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const auto end_info = FrameEndInfo();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.WaitForWaitEntered(1),
+               "P7-interlocked: establish");
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&st) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "P7-interlocked: frame 1");
+        const int ends_before = runtime.EndCalls();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.EndCalls() == ends_before + 1 && runtime.BeginRejections() == 0,
+               "P7-interlocked: interlocked submit must release wait without begin rejection");
+    }
+    // 3. Permanently unresolved wait after Turbo suspension + 4. Late return
+    //    after multiple dropped frames: frames stay bounded, display times
+    //    advance by >= period (never +1 ns stall), and forwarding resumes cleanly.
+    {
+        FakeRuntime runtime;
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        depthxr::TurboFrameTestPeer::SetPolicy(depthxr::TurboPacingMode::kAsync,
+                                               depthxr::TurboFrameTestPeer::Source::kProbing);
+        const auto end_info = FrameEndInfo();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.WaitForWaitExited(1),
+               "P7-drop: establish");
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&st) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "P7-drop: prep");
+        runtime.BlockWait();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.WaitForWaitEntered(2),
+               "P7-drop: hold wait");
+        Expect(AppWait(&st) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "P7-drop: fabricated");
+        XrFrameState prev{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&prev) == XR_SUCCESS && prev.shouldRender == XR_FALSE, "P7-drop: first held poll");
+        for (int i = 0; i < 6; ++i) {
+            Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+                   "P7-drop: dropped end");
+            Expect(XR_SUCCEEDED(AppBegin()), "P7-drop: dropped begin");
+            XrFrameState cur{XR_TYPE_FRAME_STATE};
+            Expect(AppWait(&cur) == XR_SUCCESS && cur.shouldRender == XR_FALSE, "P7-drop: held poll");
+            Expect(cur.predictedDisplayTime - prev.predictedDisplayTime >= prev.predictedDisplayPeriod,
+                   "P7-drop: held-wait synthetic frames must advance by full refresh period, not +1 ns");
+            prev = cur;
+        }
+        Expect(depthxr::TurboFrameTestPeer::AutoSuspended(), "P7-drop: sustained hold must suspend Turbo");
+        const int ends_before = runtime.EndCalls();
+        runtime.ReleaseWait();
+        Expect(runtime.WaitForWaitExited(2), "P7-drop: wait exited on late release");
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+                   runtime.EndCalls() == ends_before + 1,
+               "P7-drop: late return after multiple dropped frames must resume forwarding cleanly");
+    }
 }
 
 // A failed xrWaitFrame on the application's own wait thread is counted there,
@@ -3859,7 +4144,12 @@ void TestFrameGenOwnsFramePacing() {
     }
     Expect(runtime.WaitCalls() == 2 && runtime.EndCalls() == 2, "Pass-through frames make one runtime frame each");
     const XrFrameState engaged = frame();
-    Expect(engaged.predictedDisplayPeriod == 2 * kFrameGenPeriod, "Engaged app sees a doubled period");
+    if (engaged.predictedDisplayPeriod != 2 * kFrameGenPeriod) {
+        const auto st = framegen.Status();
+        Expect(false, "Engaged app sees a doubled period (got=" + std::to_string(engaged.predictedDisplayPeriod) +
+                          ", state=" + depthxr::ToString(st.state) + ", reason=" + st.reason +
+                          ", abandoned=" + std::to_string(framegen.PresenterAbandoned()) + ")");
+    }
     Expect(runtime.WaitCalls() == 4 && runtime.BeginCalls() == 4 && runtime.EndCalls() == 4 && executes == 1,
            "An engaged app frame makes two runtime frames and one generation");
     frame();
@@ -3888,7 +4178,7 @@ void TestFrameGenOwnsFramePacing() {
 // Turbo engage or disengage transition, no recovery record or fault, no
 // frame interception, and the runtime keeps getting Frame Generation's
 // frames in order.
-void TestConfigReloadWhileFrameGenOwnsPacing() {
+void TestConfigReloadWhileFrameGenOwnsPacing(bool test_first_save = false) {
     const auto recovery = std::filesystem::temp_directory_path() /
                           ("vectorxr-fg-reload-" + std::to_string(GetCurrentProcessId()));
     std::filesystem::remove_all(recovery);
@@ -3960,6 +4250,7 @@ void TestConfigReloadWhileFrameGenOwnsPacing() {
         }
         Expect(!depthxr::TurboFrameTestPeer::TurboEffective(), "A reload engaged Turbo under Frame Generation");
     }
+    if (test_first_save) { /* Core uses a single settings.json path. */ }
     Expect(depthxr::TurboFrameTestPeer::FailureReason().empty(),
            "A reload while Frame Generation owns pacing recorded a Turbo fault");
     Expect(!depthxr::TurboFrameTestPeer::Handoff().active && depthxr::TurboFrameTestPeer::SequencedState() == 0,
@@ -5231,8 +5522,9 @@ void TestFrameGenTraceRecordsQuadAndLocates() {
     // id=kind; a b c=position (um), d e f=orientation xyz (1e-6).
     Expect(FrameGenTraceRows(csv, "end.q0") == Rows{"1,0,-100000,-1500000,0,0,0"},
            "The trace did not record the game's quad pose");
-    // a=time asked, b=kind (2 LOCAL), c=views, d=view state flags.
-    Expect(FrameGenTraceRows(csv, "loc") == Rows{"0," + time + ",2,2,15,0,0"},
+    // a=time asked, b=kind (2 LOCAL), c=views, d=view state flags, e=the time
+    // located (the pose time: the time asked, without over-prediction dampening).
+    Expect(FrameGenTraceRows(csv, "loc") == Rows{"0," + time + ",2,2,15," + time + ",0"},
            "The trace did not record the game's stereo locate once (not its count query or quad views locate)");
     Expect(FrameGenTraceRows(csv, "loc.v0") == Rows{"0,-32000,1200000,100000,0,600000,0"} &&
                FrameGenTraceRows(csv, "loc.v1") == Rows{"0,32000,1200000,100000,0,600000,0"},
@@ -5559,7 +5851,260 @@ void TestSuiteSwitchLeavesTheLayerInert() {
     depthxr::TurboFrameTestPeer::ReloadConfig(previous);
 }
 
-int main() {
+// Audit 2.21: internal locate clamping must also cover active async Turbo
+// fabrication (pipelined wait in flight or handoff shield armed), not only
+// sequenced mode.
+void TestAsyncFabricationClampsLocateTime() {
+    FakeRuntime runtime;
+    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+    const auto end_info = FrameEndInfo();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+               runtime.WaitForWaitExited(1),
+           "Async locate-clamp test could not establish async pacing");
+    const XrTime runtime_horizon = runtime.NativePredictions().back();
+    const XrTime fabricated_future = runtime_horizon + 50'000'000;
+    Expect(depthxr::TurboFrameTestPeer::ClampLocateTime(fabricated_future) == runtime_horizon,
+           "ClampTurboLocateTime must clamp fabricated future time while async wait is active");
+    depthxr::TurboFrameTestPeer::ResetFrameState();
+    depthxr::TurboFrameTestPeer::ArmAsyncHandoffForTest(runtime_horizon);
+    Expect(depthxr::TurboFrameTestPeer::ClampLocateTime(fabricated_future) == runtime_horizon,
+           "ClampTurboLocateTime must clamp fabricated future time while async handoff shield is armed");
+    depthxr::TurboFrameTestPeer::ResetFrameState();
+}
+
+// After several clean off-thread async waits complete on their own, the runtime
+// has proved it is not submit-interlocked. A subsequent late wait must wait for
+// completion without probing an unwaited xrBeginFrame (OpenXR 1.0 §10.3).
+void TestCleanAsyncWaitsMarkNonInterlocked() {
+    FakeRuntime runtime;
+    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+    const auto end_info = FrameEndInfo();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+               runtime.WaitForWaitExited(1), "Clean-wait test could not establish async pacing");
+    XrFrameState state{XR_TYPE_FRAME_STATE};
+    for (int frame = 0; frame < 3; ++frame) {
+        Expect(runtime.WaitForWaitExited(1 + frame), "Previous clean worker wait did not finish");
+        Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Clean-wait app frame failed");
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "Clean-wait submit failed");
+    }
+    Expect(depthxr::TurboFrameTestPeer::WaitsBeforeBegin(),
+           "Three clean off-thread async waits did not mark the runtime non-interlocked");
+    Expect(runtime.WaitForWaitExited(4), "Fourth worker wait did not finish");
+    Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Pre-hitch app frame failed");
+    runtime.BlockWait();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+           "Pre-hitch submit failed");
+    Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Hitch app frame was not fabricated");
+    auto release = std::async(std::launch::async, [&runtime] {
+        std::this_thread::sleep_for(400ms);
+        runtime.ReleaseWait();
+    });
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+           "Late wait after clean async frames failed");
+    release.get();
+    Expect(runtime.BeginRejections() == 0,
+           "A proven non-interlocked runtime was still probed with an unwaited xrBeginFrame");
+}
+
+// A failed runtime xrEndFrame consumes the begun frame on OpenXR 1.0 §10.3 /
+// VDXR (failed_end_consumes_begun_frame). Session teardown must not issue a
+// duplicate empty xrEndFrame (which would return XR_ERROR_CALL_ORDER_INVALID).
+void TestFailedEndFrameConsumesBegunFrameForSessionEnd() {
+    FakeRuntime runtime;
+    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+    const auto end_info = FrameEndInfo();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+               runtime.WaitForWaitExited(1), "Failed-end test could not establish async pacing");
+    XrFrameState state{XR_TYPE_FRAME_STATE};
+    Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Failed-end app frame failed");
+    runtime.SetEndResult(XR_ERROR_RUNTIME_FAILURE, true, 1);
+    const int ends_before = runtime.EndCalls();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_ERROR_RUNTIME_FAILURE,
+           "Failed runtime xrEndFrame result was not propagated");
+    Expect(depthxr::TurboFrameTestPeer::EndFaultedSession() == XR_SUCCESS,
+           "xrEndSession failed after a failed runtime xrEndFrame");
+    Expect(runtime.EndCalls() == ends_before + 1 && runtime.EndRejections() == 0,
+           "xrEndSession issued a duplicate xrEndFrame after a failed submit consumed the frame");
+}
+
+// Audit 1.4: when Auto falls back to Sequenced on a late-succeeding async wait
+// that already retired on this submit (in split-thread apps like DCS, app_sim
+// already fabricated the next frame's wait while turbo_async_wait_ was valid),
+// ForwardEndFrame must promote directly to Sequenced kActive and pre-begin the
+// next runtime frame so app_render's upcoming xrBeginFrame is swallowed rather
+// than hitting the runtime without a wait (XR_ERROR_CALL_ORDER_INVALID).
+void TestAutoFallbackOnRetiredLateAsyncWaitSwallowsQueuedBegin() {
+    FakeRuntime runtime;
+    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+    depthxr::TurboFrameTestPeer::SetPolicy(depthxr::TurboPacingMode::kAsync,
+                                          depthxr::TurboFrameTestPeer::Source::kProbing);
+    const auto end_info = FrameEndInfo();
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS &&
+               runtime.WaitForWaitExited(1), "Fallback handoff test could not establish async pacing");
+    XrFrameState state{XR_TYPE_FRAME_STATE};
+    // Run 3 clean async frames so the runtime is proven non-interlocked.
+    for (int i = 0; i < 3; ++i) {
+        Expect(runtime.WaitForWaitExited(1 + i), "Clean async wait did not finish");
+        Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Clean async app frame failed");
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "Clean async submit failed");
+    }
+    // Two late-succeeding async waits trigger Probing Auto fallback (threshold=2)
+    // right after the second wait retires and arms the handoff shield.
+    for (int late = 0; late < 2; ++late) {
+        Expect(runtime.WaitForWaitExited(4 + late), "Pre-late worker wait did not finish");
+        Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Pre-late app frame failed");
+        runtime.BlockWait();
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "Pre-late submit failed");
+        // DCS split-thread: app_sim fabricates the NEXT frame's wait while the
+        // worker wait is still in flight, before app_render submits the current one.
+        Expect(AppWait(&state) == XR_SUCCESS, "Overlapped app_sim wait was not fabricated");
+        auto release = std::async(std::launch::async, [&runtime] {
+            std::this_thread::sleep_for(350ms);
+            runtime.ReleaseWait();
+        });
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "Late-wait submit failed");
+        release.get();
+        // app_render now pops the already-fabricated frame and calls xrBeginFrame.
+        Expect(AppBegin() == XR_SUCCESS, "Queued app_render xrBeginFrame failed after late async wait");
+    }
+    Expect(depthxr::TurboFrameTestPeer::PacingMode() == depthxr::TurboPacingMode::kSequenced &&
+               depthxr::TurboFrameTestPeer::SequencedState() == depthxr::TurboFrameTestPeer::ActiveState(),
+           "Auto fallback on retired late async wait did not promote directly to Sequenced kActive");
+    Expect(runtime.BeginRejections() == 0 && runtime.EndRejections() == 0,
+           "Auto fallback on retired late async wait forwarded an unwaited xrBeginFrame");
+    Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+           "First submit after fallback promotion failed");
+    ExpectHealthyFrames(runtime, 16, "Auto fallback on retired late async wait");
+}
+
+// 1.6: In split-thread Async Turbo, when app_sim fabricates WaitFrame(N+1)
+// while the worker wait for N is still valid and EndFrame(N) then fails with
+// XR_ERROR_RUNTIME_FAILURE (cancelling the handoff shield), app_render's
+// upcoming BeginFrame(N+1) must issue the owed runtime xrWaitFrame before
+// xrBeginFrame instead of triggering XR_ERROR_CALL_ORDER_INVALID.
+void TestFailedEndAfterOverlappedFabricatedWaitRecoversOnNextBegin() {
+    for (const bool consumes_frame : {false, true}) {
+        FakeRuntime runtime;
+        TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+        const XrFrameEndInfo end_info = FrameEndInfo();
+        // Establish Async Turbo and reach steady state with a pending worker wait.
+        ExpectHealthyFrames(runtime, 4, "1.6 warmup");
+        // DCS split-thread: frame N runs Wait(N)+Begin(N), then app_sim
+        // fabricates Wait(N+1) while worker wait N is still pending, BEFORE
+        // app_render ends frame N.
+        XrFrameState state_n{XR_TYPE_FRAME_STATE};
+        XrFrameState state_next{XR_TYPE_FRAME_STATE};
+        Expect(AppWait(&state_n) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "1.6: frame N wait+begin");
+        Expect(AppWait(&state_next) == XR_SUCCESS, "1.6: overlapped fabricated wait N+1");
+        // app_render submits frame N and the runtime rejects xrEndFrame.
+        runtime.SetEndResult(XR_ERROR_RUNTIME_FAILURE, consumes_frame);
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_ERROR_RUNTIME_FAILURE,
+               "1.6: injected EndFrame failure must propagate");
+        runtime.SetEndResult(XR_SUCCESS);
+        // app_render now begins frame N+1 (which had a fabricated wait and no
+        // pass-through runtime wait). BeginFrame must issue the owed runtime
+        // xrWaitFrame first so the runtime never returns XR_ERROR_CALL_ORDER_INVALID.
+        const XrResult begin_res = AppBegin();
+        Expect(consumes_frame ? (begin_res == XR_SUCCESS) : XR_SUCCEEDED(begin_res),
+               "1.6: BeginFrame after cancelled handoff must succeed (no CALL_ORDER_INVALID)");
+        Expect(runtime.BeginRejections() == 0, "1.6: runtime must see zero unwaited xrBeginFrame calls");
+        Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
+               "1.6: recovery frame EndFrame must succeed");
+        ExpectHealthyFrames(runtime, 6, "1.6 post-recovery frames");
+    }
+}
+
+// E1-3: CompleteTurboRecoveryBounded and StopTurboIoWorker must remain bounded
+// when host filesystem I/O blocks the Turbo I/O worker, detaching the worker
+// without racing on TurboRecoveryGuard.
+void TestCompleteTurboRecoveryAndStopBoundedOnStuckIo() {
+    using Peer = depthxr::TurboFrameTestPeer;
+    std::mutex m;
+    std::condition_variable cv;
+    bool task_entered = false;
+    bool allow_exit = false;
+    bool task_exited = false;
+    Peer::EnqueueIo([&] {
+        std::unique_lock<std::mutex> lk(m);
+        task_entered = true;
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return allow_exit; });
+        task_exited = true;
+        cv.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lk(m);
+        Expect(cv.wait_for(lk, std::chrono::seconds(2), [&] { return task_entered; }),
+               "E1-3: stuck I/O task never started");
+    }
+    const auto complete_start = std::chrono::steady_clock::now();
+    const bool drained = Peer::CompleteRecoveryBounded(std::chrono::milliseconds(80));
+    const auto complete_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - complete_start).count();
+    Expect(!drained && complete_ms < 500, "E1-3: CompleteTurboRecoveryBounded must return false boundedly on stuck I/O");
+
+    const auto stop_start = std::chrono::steady_clock::now();
+    Peer::StopIoWorkerBounded(std::chrono::milliseconds(80));
+    const auto stop_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_start).count();
+    Expect(stop_ms < 500, "E1-3: StopTurboIoWorker must detach boundedly when I/O worker is stuck");
+
+    // Verify the replacement TurboIoState accepts and runs new tasks cleanly.
+    std::atomic<bool> fresh_ran{false};
+    Peer::EnqueueIo([&] { fresh_ran.store(true, std::memory_order_release); });
+    Expect(Peer::DrainIo(std::chrono::milliseconds(1000)) && fresh_ran.load(std::memory_order_acquire),
+           "E1-3: fresh TurboIoState after detach must execute new work");
+
+    {
+        std::scoped_lock lk(m);
+        allow_exit = true;
+        cv.notify_all();
+    }
+    {
+        std::unique_lock<std::mutex> lk(m);
+        Expect(cv.wait_for(lk, std::chrono::seconds(2), [&] { return task_exited; }),
+               "E1-3: detached worker must finish cleanly once blocked I/O returns");
+    }
+}
+
+// E1-4: TryTurboAutoFallbackLocked must honor TurboRecoveryGuard::Prepare
+// failure when the recovery archive is unwritable and refuse to engage
+// Sequenced pacing.
+void TestAutoFallbackRefusesSequencedWhenRecoveryPrepareFails() {
+    using Peer = depthxr::TurboFrameTestPeer;
+    wchar_t exe_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    const std::filesystem::path root =
+        std::filesystem::path(exe_path).parent_path() / "turbo-e1-4-unwritable-test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    FakeRuntime runtime;
+    TurboHarness harness(runtime, depthxr::TurboPacingMode::kAsync);
+    Peer::SetPolicy(depthxr::TurboPacingMode::kAsync, Peer::Source::kProbing);
+    Peer::ConfigureRecovery(root);
+    Expect(Peer::PrepareRecovery(true, false, "async"), "E1-4: initial async recovery Prepare must arm marker");
+    // Block `faults` directory creation by placing a regular file at `root/faults`.
+    {
+        std::ofstream blocker(root / "faults", std::ios::binary | std::ios::trunc);
+        blocker << "block-directory";
+    }
+    const bool fallback_allowed = Peer::TryAutoFallback("E1-4 unwritable recovery test.", false);
+    Expect(!fallback_allowed, "E1-4: TryTurboAutoFallbackLocked must return false when Prepare fails");
+    Expect(Peer::RecoveryBlocked(), "E1-4: turbo_recovery_blocked_ must latch true on Prepare failure");
+    Expect(Peer::PacingMode() == depthxr::TurboPacingMode::kAsync &&
+               Peer::SequencedState() != Peer::ActiveState(),
+           "E1-4: Auto fallback must not engage Sequenced pacing when recovery Prepare fails");
+    Peer::ClearRecoveryConfig();
+    std::filesystem::remove_all(root, ec);
+}
+
+int main(int /*argc*/, char** /*argv*/) {
     TestHandoverKeepsBlockedPollShielded();
     TestPredictionDuringFrameThreadHandover();
     // Runtime-profile and fault-recovery simulations: none may stop frame
@@ -5587,6 +6132,8 @@ int main() {
     TestSessionEndWithStuckWaitIsBounded();
     TestWorkerStopAfterStuckSessionEndIsBounded();
     TestDestroySessionWithStuckWaitKeepsTheRuntimeSession();
+    TestSameSessionRestartDoesNotOverlapAbandonedTurboWait();
+    TestTurboP7StalledWaitScenarios();
     TestWaitThreadFailuresAreActedOnByTheFrameThread();
     TestHealthyPipelineRetainsStrictOrder(depthxr::TurboPacingMode::kAsync);
     TestHealthyPipelineRetainsStrictOrder(depthxr::TurboPacingMode::kSequenced);
@@ -5617,6 +6164,13 @@ int main() {
     TestAsyncHandoffCoversEndFrameWindow();
     TestAsyncSecondPollWaitsForPublishedRuntimeWait();
     TestAsyncSubmitFailureCancelsHandoff();
+    TestAsyncFabricationClampsLocateTime();
+    TestCleanAsyncWaitsMarkNonInterlocked();
+    TestFailedEndFrameConsumesBegunFrameForSessionEnd();
+    TestAutoFallbackOnRetiredLateAsyncWaitSwallowsQueuedBegin();
+    TestFailedEndAfterOverlappedFabricatedWaitRecoversOnNextBegin();
+    TestCompleteTurboRecoveryAndStopBoundedOnStuckIo();
+    TestAutoFallbackRefusesSequencedWhenRecoveryPrepareFails();
     TestSequencedHandshakeAndSteadyStateOrdering();
     TestPredictionHistoryIsBoundedAndSessionLocal();
     TestSequencedPredictionOverlapReplay(false);

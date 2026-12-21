@@ -38,6 +38,10 @@
       "trackSeenApps": {
         "title": "Track discovered XR apps",
         "description": "Notes the executable name and first/last seen time of OpenXR apps you launch, so you can easily register them from the Discovery page. All data is kept locally on this PC."
+      },
+      "launchWithWindows": {
+        "title": "Launch with Windows",
+        "description": "Start VectorXR automatically when you sign in to Windows, minimized to the system tray. Enables the System Tray icon while on. Stored on this PC only."
       }
     },
     "logging": {
@@ -82,6 +86,7 @@
   },
   "fileTypes": {
     "jsonConfig": "JSON config",
-    "wavAudio": "WAV audio"
+    "wavAudio": "WAV audio",
+    "pngImage": "PNG image"
   }
 }

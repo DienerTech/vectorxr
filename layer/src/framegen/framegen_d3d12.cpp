@@ -6,6 +6,7 @@
 #include <vulkan/vulkan_core.h>
 #include <openxr/openxr_platform.h>
 
+#include "depthxr/framegen_flow_capacity.h"
 #include "depthxr/framegen_gpu.h"
 #include "depthxr/framegen_hardware_watch.h"
 #include "depthxr/config_path.h"
@@ -35,6 +36,7 @@
 
 // Quad views: the flow merge (FG_PASS_FLOW_MERGE), a compute shader of its
 // own beside the FrameGenPass ones (kFrameGenFlowMergeDxbc).
+#include "framegen_compose_sharpen_cs.h"
 #include "framegen_flow_merge.h"
 
 namespace depthxr {
@@ -46,7 +48,9 @@ constexpr std::size_t kFramesInFlight = 3;
 // for quad views' four views about 22 measuring dispatches each (8
 // descriptors a dispatch), then per generated frame and view a map (26, see
 // kDescriptorsPerSynthesis), the shading-rate image (8) and the draw (8);
-// with three generated frames 4 * (22 * 8 + 3 * 42) = 1208.
+// with three generated frames 4 * (22 * 8 + 3 * 42) = 1208. The implicit near
+// mask (research) adds nine dispatches a view at most (its six passes, and
+// three downsamples where the optical flow hardware measures): 1496.
 constexpr UINT kDescriptorsPerFrame = 2048;
 // Captures in flight: four frames of quad views' four color images.
 constexpr UINT kCaptureSlots = 16;
@@ -68,7 +72,13 @@ constexpr UINT kShaderResources = 6;
 constexpr UINT kFirstUav = kShaderResources;
 // The root parameter holding the draws' edge fill (b1, FrameGenImage::content).
 constexpr UINT kFillParameter = 3;
+// b1 (FrameGenFillBuffer): the edge fill's four values and the output
+// color's eight.
+constexpr UINT kDrawConstants = 12;
 constexpr UINT kDescriptorsPerDispatch = kShaderResources + 2;
+// A frame at its most (see kDescriptorsPerFrame): four views, each measuring
+// with the implicit near mask's passes and writing three frames.
+static_assert(kDescriptorsPerFrame >= 4 * ((22 + 9) * kDescriptorsPerDispatch + 3 * 42));
 // Just-in-time synthesis at its most: four views, each with three maps, its
 // shading-rate image and its draw, then the two eyes' composes.
 static_assert(kDescriptorsPerSynthesis >=
@@ -182,6 +192,14 @@ bool EngineMapPass(FrameGenPass pass) {
            pass == FrameGenPass::kShiftFillEngine;
 }
 
+// The implicit near mask's own passes (research,
+// FrameGenViewRequest::implicit_near).
+bool ImplicitPass(FrameGenPass pass) {
+    return pass == FrameGenPass::kImplicitStereoCost || pass == FrameGenPass::kImplicitStereo ||
+           pass == FrameGenPass::kImplicitStereoCheck || pass == FrameGenPass::kImplicitParallaxCost ||
+           pass == FrameGenPass::kImplicitParallaxBox || pass == FrameGenPass::kImplicitFuse;
+}
+
 DXGI_FORMAT ViewFormat(DXGI_FORMAT native, std::int64_t requested) {
     switch (native) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
@@ -195,11 +213,18 @@ DXGI_FORMAT ViewFormat(DXGI_FORMAT native, std::int64_t requested) {
     }
 }
 
+// Tracks which placed resource currently owns an aliased heap slot so Require()
+// can emit an explicit D3D12_RESOURCE_BARRIER_TYPE_ALIASING on switch (P6).
+struct AliasedSlot {
+    ID3D12Resource* active{nullptr};
+};
+
 struct Texture {
     ComPtr<ID3D12Resource> resource;
     DXGI_FORMAT view_format{DXGI_FORMAT_UNKNOWN};
     D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_COMMON};
     bool uav{false};
+    std::shared_ptr<AliasedSlot> alias_slot;
 };
 
 // Identifies the image a view's history was captured from at release time.
@@ -241,12 +266,10 @@ struct ViewResources {
     // be made, and are not tried again until the view is set up again.
     std::array<Texture, kFrameGenHistoryRingMax> depth;
     bool depth_refused{false};
-    // Depth trust scores (in the ring) and the eye-shift map, at half
-    // resolution; created once depth is first used.
-    std::array<Texture, kFrameGenHistoryRingMax> trust;
-    // Quad views (SynthesizeComposed): the view's generated frame, drawn
-    // here at its own size for the eyes' compose to read.
-    Texture compose_target;
+    // Depth trust scores (double-buffered: newest and previous, never read by
+    // Synthesize) at half resolution; created once depth is first used.
+    std::array<Texture, 2> trust;
+    std::uint8_t trust_newest{0};
     // Just-in-time synthesis: per ring slot, how often a capture wrote it
     // (an analyzed frame whose slots changed is gone), and the work queue's
     // fence value of the last submission reading it (a capture into it waits
@@ -265,12 +288,35 @@ struct ViewResources {
     // newest and previous textures are in (-1: the history state's own).
     int bound_newest{-1};
     int bound_previous{-1};
-    Texture shift_keys;
-    Texture shift_map; // rebuilt for each generated frame
     Texture motion_map; // FrameGenTuning::depth_splat's, rebuilt for each generated frame
     Texture cross_keys; // kDepthCrossSplat's, for an eye given the other eye's depth (FrameGenDepthEyes)
-    Texture depth_stale; // kDepthStale's, for a frame moved by the previous frame's motion
     Texture depth_decided; // kTrustResolve's decisions, for kTrustSurface
+    // Per-view placed-resource aliasing heap for disjoint half-res analysis
+    // transients (`cross_keys` before `kTrustResolve`, `depth_decided` from
+    // `kTrustResolve` onward) when VECTORXR_FRAMEGEN_ALIAS_WORK != "off" (P6).
+    ComPtr<ID3D12Heap> work_alias_heap;
+    UINT64 work_alias_heap_bytes{0};
+    std::shared_ptr<AliasedSlot> work_alias_slot;
+    // Research (VECTORXR_FRAMEGEN_DEPTH_IMPLICIT): the implicit near mask of a
+    // view without usable depth, in the ring like the filtered flow (the
+    // frames written from a real frame read its mask; the next frame carries
+    // it over), with whether each slot holds the mask of the frame in it; the
+    // sweeps' working textures; and the view's stereo partner this frame (its
+    // index, -1 without one). Created the first time the view needs them
+    // (EnsureImplicit): other sessions never pay for them. implicit_refused:
+    // they could not be made, and are not tried again until the view is set
+    // up again.
+    std::array<Texture, kFrameGenHistoryRingMax> implicit_near;
+    std::array<bool, kFrameGenHistoryRingMax> implicit_valid{};
+    Texture implicit_stereo_costs;
+    Texture implicit_stereo;
+    Texture implicit_stereo_label;
+    Texture implicit_parallax_costs;
+    Texture implicit_parallax_sums;
+    bool implicit_refused{false};
+    int implicit_partner{-1};
+    FrameGenViewGeometry implicit_partner_pose;
+    FrameGenExtent implicit_partner_extent;
     Texture trust_tiles; // the trust vote's counts per tile, then summed around each
     Texture trust_votes;
     Texture depth_scales; // the stereo depth-scale probe per tile, then the vote on it (raw, accepted)
@@ -400,9 +446,17 @@ struct ViewResources {
     bool raw_in_use{false};            // this Execute unpacks raw_flow
     int hardware_mode{0};              // what the session matched last: 1 packed, 2 raw (hints)
     FrameGenExtent hardware_extent{};
+    FrameGenExtent hardware_active_extent{};
     bool hardware_fresh{false}; // no vectors of its own to hint the next match yet
     bool hardware_matched{false}; // its session has matched its packed images once (see StartHardwareWatchdog)
     bool raw_matched{false};      // ... and its raw images
+    // SetHardwareFlowForTest: vectors the next Execute unpacks in place of
+    // the hardware's (none: empty), and the buffer they are copied from.
+    std::vector<std::int16_t> supplied_flow;
+    FrameGenExtent supplied_cells{};
+    bool supplied_raw{false}; // measured between the frames as rendered
+    ComPtr<ID3D12Resource> supplied_upload;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT supplied_footprint{};
 };
 
 // Where RecordPlan stops: at the plan's end, right before kFlowUnpack (the
@@ -410,7 +464,10 @@ struct ViewResources {
 // dispatch reading the other view's verdict on the game's vectors (Lead's
 // predicate, stage 8's verdict for the seen test, kEngineConvert): every
 // view's evidence is recorded first.
-enum class RecordUntil { kEnd, kHardware, kVerdicts };
+// With the implicit near mask (research), before a dispatch reading the
+// stereo partner view's luma, then before one reading its stereo estimate:
+// every view's own is recorded first.
+enum class RecordUntil { kEnd, kHardware, kPartnerLuma, kPartnerStereo, kVerdicts };
 
 // One view's recording: a plan recorded up to `next`, resumable after the
 // optical flow hardware and after every view's verdict on the game's vectors.
@@ -556,8 +613,10 @@ struct HardwareAtlas {
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_value{0};
     NV_OF_PERF_LEVEL perf{NV_OF_PERF_LEVEL_UNDEFINED};
-    std::vector<FrameGenExtent> inputs;     // the views' packed images it is laid out for
-    std::vector<std::array<UINT, 2>> cells; // where each view's are in it
+    FrameGenExtent extent{};
+    std::vector<FrameGenExtent> inputs;        // bucketed cell capacities the atlas is laid out for
+    std::vector<FrameGenExtent> active_inputs; // active DRS inputs last matched in this atlas
+    std::vector<std::array<UINT, 2>> cells;    // where each view's are in it
     bool fresh{true};    // no vectors of its own to hint the next match yet
     bool matched{false}; // matched once (see StartHardwareWatchdog)
 };
@@ -596,10 +655,11 @@ class D3D12FrameGen final : public FrameGenGpu {
             parameters[1 + i].DescriptorTable = {1, &ranges[i]};
             parameters[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
-        // b1: the draws' edge fill (g_fill), set by every draw.
+        // b1: the draws' edge fill (g_fill) and Sharpening & Color constants,
+        // visible to both pixel shaders and FG_PASS_COMPOSE_SHARPEN_CS (P2).
         parameters[kFillParameter].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[kFillParameter].Constants = {1, 0, 4};
-        parameters[kFillParameter].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        parameters[kFillParameter].Constants = {1, 0, kDrawConstants};
+        parameters[kFillParameter].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -616,8 +676,10 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         for (std::size_t pass = 0; pass < kFrameGenPassCount; ++pass) {
             // The engine motion map's passes (stage 7, research) are made at
-            // their first use (EnsureEngineMapPasses), not for every session.
-            if (EngineMapPass(static_cast<FrameGenPass>(pass))) {
+            // their first use (EnsureEngineMapPasses), not for every session;
+            // the implicit near mask's (research) likewise
+            // (EnsureImplicitPasses).
+            if (EngineMapPass(static_cast<FrameGenPass>(pass)) || ImplicitPass(static_cast<FrameGenPass>(pass))) {
                 continue;
             }
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -756,6 +818,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         // a few CPU threads: its fence waits get far longer than a GPU's
         // watchdog-short ones.
         wait_scale_ = software ? 20 : 1;
+        // Placed-resource aliasing for disjoint transient work textures (P6).
+        // Kill-switch: VECTORXR_FRAMEGEN_ALIAS_WORK=off falls back to committed
+        // resources with zero aliasing barriers.
+        alias_work_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_ALIAS_WORK") != "off";
+        // 8x8 CS + 10x10 LDS tile for sharpened QuadViews compose (P2).
+        // Kill-switch: VECTORXR_FRAMEGEN_COMPOSE_CS=off forces COMPOSE_PS_SHARPEN.
+        compose_cs_enabled_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_COMPOSE_CS") != "off";
         // World motion for world content (VECTORXR_FRAMEGEN_WORLD=0: measured
         // flow as before).
         // These four may come from framegen-research.txt too (ReadResearchSwitch).
@@ -776,6 +845,22 @@ class D3D12FrameGen final : public FrameGenGpu {
         // (FrameGenTuning::depth_splat; VECTORXR_FRAMEGEN_DEPTH_SPLAT=1).
         if (const std::optional<std::string> splat = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_SPLAT")) {
             depth_splat_ = *splat == "1";
+        }
+        // Research: the implicit near mask for views without usable depth
+        // (FrameGenViewRequest::implicit_near;
+        // VECTORXR_FRAMEGEN_DEPTH_IMPLICIT=1, or the uses that read it:
+        // ParseFrameGenImplicitUses), its stereo sweep run every
+        // frame, or every VECTORXR_FRAMEGEN_DEPTH_IMPLICIT_STEREO-th (2 to 8:
+        // the mask carries its answers between them, for about a third less
+        // GPU time at 2). Both may come from the research file too.
+        if (const std::optional<std::string> implicit = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_IMPLICIT")) {
+            const std::optional<std::uint8_t> uses = ParseFrameGenImplicitUses(*implicit);
+            implicit_env_ = true;
+            implicit_near_ = uses.has_value();
+            implicit_uses_ = uses.value_or(0);
+        }
+        if (const std::optional<std::string> every = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_IMPLICIT_STEREO")) {
+            implicit_stereo_every_ = static_cast<std::uint32_t>(std::clamp(std::atoi(every->c_str()), 1, 8));
         }
         // Research (the head-motion shimmer design): the real frames read by
         // Catmull-Rom (FrameGenTuning::resample; VECTORXR_FRAMEGEN_SYNTH_RESAMPLE
@@ -810,6 +895,27 @@ class D3D12FrameGen final : public FrameGenGpu {
         // pixel>; "off" or "0" is off, the plan before the default.
         if (const std::optional<std::string> prior = ReadResearchSwitch("VECTORXR_FRAMEGEN_FLOW_PRIOR")) {
             flow_prior_ = ParseFrameGenFlowPrior(*prior);
+        }
+        // Research: head-fixed content and the world drawn as two layers where
+        // a view interpolates without depth (FrameGenTuning::layers;
+        // VECTORXR_FRAMEGEN_SYNTH_LAYERS: 1, or its thresholds as
+        // ParseFrameGenLayers reads them), from the research file too.
+        if (const std::optional<std::string> layers = ReadResearchSwitch("VECTORXR_FRAMEGEN_SYNTH_LAYERS")) {
+            layers_ = ParseFrameGenLayers(*layers);
+        }
+        // Research: per-pixel vector choice at motion boundaries where a view
+        // has no depth (FrameGenTuning::edges; VECTORXR_FRAMEGEN_SYNTH_EDGES:
+        // 1, or its biases and words as ParseFrameGenEdges reads them), from
+        // the research file too. Set, it decides, a profile's refineMotionEdges
+        // (the presenter's tuning) included: off is off (0 is a bias of 0).
+        if (const std::optional<std::string> edges = ReadResearchSwitch("VECTORXR_FRAMEGEN_SYNTH_EDGES")) {
+            edges_ = ParseFrameGenEdges(*edges);
+        }
+        // Research: the filter's median keeps still and moving cells apart
+        // (FrameGenTuning::filter_split; VECTORXR_FRAMEGEN_FILTER_SPLIT: 1, or
+        // the still motion in pixels), from the research file too.
+        if (const std::optional<std::string> split = ReadResearchSwitch("VECTORXR_FRAMEGEN_FILTER_SPLIT")) {
+            filter_split_ = ParseFrameGenFilterSplit(*split);
         }
         // The coarsest shader search takes the acceptable displacement nearest
         // its neighbours' within a tolerance of its best match
@@ -971,8 +1077,19 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (FAILED(device_->CreateComputePipelineState(&merge, IID_PPV_ARGS(&flow_merge_pipeline_)))) {
             flow_merge_pipeline_.Reset();
         }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compose_cs{};
+        compose_cs.pRootSignature = root_signature_.Get();
+        compose_cs.CS = {kFrameGenComposeSharpenCsDxbc, sizeof(kFrameGenComposeSharpenCsDxbc)};
+        if (FAILED(device_->CreateComputePipelineState(&compose_cs, IID_PPV_ARGS(&compose_sharpen_cs_pipeline_)))) {
+            compose_sharpen_cs_pipeline_.Reset();
+        }
         supports_composition_ = just_in_time_ && rtv_heap_ && flow_merge_pipeline_ &&
                                 ComposePipeline(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) != nullptr;
+        if (supports_composition_) {
+            // Made now, so that turning Sharpening & Color's sharpening on in
+            // a running game does not make a frame wait for the pipeline.
+            ComposePipeline(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, true);
+        }
         return true;
     }
 
@@ -1036,7 +1153,14 @@ class D3D12FrameGen final : public FrameGenGpu {
         return true;
     }
 
-    void Forget(XrSwapchain swapchain) override { images_.erase(swapchain); }
+    void Forget(XrSwapchain swapchain) override {
+        images_.erase(swapchain);
+#ifdef DEPTHXR_NVOF
+        if (!atlas_cache_.empty()) {
+            TrimAtlases();
+        }
+#endif
+    }
 
     bool Capture(std::size_t index, const FrameGenImage& source, const FrameGenViewRequest& request,
                  FrameGenFlowQuality quality, std::string& error) override {
@@ -1133,7 +1257,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (separate_ || !hardware_active_ || hardware_failed_ || !view.hardware || !view.raw_flow.resource) {
             return false;
         }
-        const FrameGenDispatch dispatch = BuildFrameGenRawPackDispatch(request.extent);
+        FrameGenDispatch dispatch = BuildFrameGenRawPackDispatch(request.extent);
+        if (view.hardware_extent.width > 0 && view.hardware_extent.height > 0) {
+            dispatch.constants.options[0] = dispatch.width;
+            dispatch.constants.options[1] = dispatch.height;
+            dispatch.width = dispatch.constants.size[0] = view.hardware_extent.width;
+            dispatch.height = dispatch.constants.size[1] = view.hardware_extent.height;
+        }
         const UINT base = kDescriptorsPerFrame * kFramesInFlight + static_cast<UINT>(slot_index) * kDescriptorsPerDispatch;
         Texture& color = view.history[view.history_state.Newest()];
         Texture& target = view.raw[view.raw_next];
@@ -1949,7 +2079,7 @@ class D3D12FrameGen final : public FrameGenGpu {
                           ViewResources& target, std::string& error) {
         const FrameGenExtent half = FrameGenPyramid(target_submission.request.extent)[1];
         if (!target.cross_keys.resource &&
-            !Create(target.cross_keys, half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error)) {
+            !CreateViewWorkTexture(target, target.cross_keys, half, DXGI_FORMAT_R32_UINT, error)) {
             return false;
         }
         // The empty eye's own depth may never have been captured.
@@ -2093,7 +2223,7 @@ class D3D12FrameGen final : public FrameGenGpu {
             ShaderResource(inputs[i], base, i);
             if (inputs[i]) Require(barriers, *inputs[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        Texture& evidence = view.trust[view.history_state.Newest()];
+        Texture& evidence = view.trust[view.trust_newest];
         UnorderedAccess(&evidence, base + kFirstUav);
         UnorderedAccess(nullptr, base + kFirstUav + 1);
         Require(barriers, evidence, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2160,17 +2290,21 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     // A view's depth trust and eye-shift textures, created the first time
-    // its depth is used.
+    // its depth is used. `shift_keys` / `shift_map` / lazy `depth_stale` are
+    // shared across views of the same half-resolution extent (P4, P5).
     bool EnsureTrust(ViewResources& view, FrameGenExtent extent, std::string& error) {
-        if (view.shift_map.resource) {
+        const FrameGenExtent half = FrameGenPyramid(extent)[1];
+        if (!EnsureSharedSynthesisHalf(half, false, error)) {
+            return false;
+        }
+        if (view.trust[0].resource) {
             return true;
         }
-        const FrameGenExtent half = FrameGenPyramid(extent)[1];
         // Scores in [-1, 1]: half floats hold them to a thousandth (32-bit
         // floats where the trust update cannot read half floats back, see
         // trust_format_).
-        for (std::uint8_t slot = 0; slot < view.history_state.Ring(); ++slot) {
-            if (!Create(view.trust[slot], half, trust_format_, trust_format_, true, error)) return false;
+        for (Texture& texture : view.trust) {
+            if (!Create(texture, half, trust_format_, trust_format_, true, error)) return false;
         }
         const FrameGenExtent tiles = FrameGenTrustTiles(half);
         return Create(view.depth_scales, {tiles.width * kFrameGenDepthScaleTexels, tiles.height},
@@ -2183,10 +2317,102 @@ class D3D12FrameGen final : public FrameGenGpu {
                       error) &&
                Create(view.trust_votes, tiles, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, true,
                       error) &&
-               Create(view.shift_keys, half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error) &&
-               Create(view.depth_stale, half, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, error) &&
-               Create(view.depth_decided, half, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, error) &&
-               Create(view.shift_map, half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error);
+               CreateViewWorkTexture(view, view.depth_decided, half, DXGI_FORMAT_R32_FLOAT, error);
+    }
+
+    // Research: a view's implicit near mask (one per ring slot, at
+    // kFrameGenImplicitLevel) and its sweeps' working textures, created the
+    // first time a frame of the view has no usable depth with the switch on.
+    // The stereo costs are 8-bit (cut off and scaled to 0..1), the parallax
+    // costs half floats (squared differences down to 1e-5 matter). All of
+    // them or none: a view whose textures cannot be made goes on without the
+    // mask until it is set up again.
+    bool EnsureImplicit(ViewResources& view, FrameGenExtent extent) {
+        if (view.implicit_parallax_sums.resource) {
+            return true;
+        }
+        if (view.implicit_refused) {
+            return false;
+        }
+        const auto levels = FrameGenPyramid(extent);
+        const FrameGenExtent cells = levels[kFrameGenImplicitLevel];
+        const FrameGenExtent coarse = levels[kFrameGenImplicitStereoLevel];
+        std::string ignored;
+        bool made = true;
+        for (std::uint8_t slot = 0; slot < view.history_state.Ring() && made; ++slot) {
+            made = Create(view.implicit_near[slot], cells, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, ignored);
+        }
+        made = made &&
+               Create(view.implicit_stereo_costs, FrameGenImplicitStereoAtlas(coarse), DXGI_FORMAT_R8G8B8A8_UNORM,
+                      DXGI_FORMAT_R8G8B8A8_UNORM, true, ignored) &&
+               Create(view.implicit_stereo, coarse, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+                      ignored) &&
+               Create(view.implicit_stereo_label, coarse, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                      true, ignored) &&
+               Create(view.implicit_parallax_costs, FrameGenImplicitParallaxAtlas(cells), DXGI_FORMAT_R16G16B16A16_FLOAT,
+                      DXGI_FORMAT_R16G16B16A16_FLOAT, true, ignored) &&
+               Create(view.implicit_parallax_sums, FrameGenImplicitParallaxAtlas(cells), DXGI_FORMAT_R16G16B16A16_FLOAT,
+                      DXGI_FORMAT_R16G16B16A16_FLOAT, true, ignored);
+        if (!made) {
+            ResetImplicit(view);
+            view.implicit_refused = true;
+        }
+        return made;
+    }
+
+    // Drops a view's implicit near mask and its working textures (the GPU
+    // done with them).
+    static void ResetImplicit(ViewResources& view) {
+        view.implicit_near = {};
+        view.implicit_valid = {};
+        view.implicit_stereo_costs = view.implicit_stereo = view.implicit_stereo_label = {};
+        view.implicit_parallax_costs = view.implicit_parallax_sums = {};
+        view.implicit_refused = false;
+        view.implicit_partner = -1;
+    }
+
+    // The implicit near mask's passes, made the first time a view needs them
+    // (research: other sessions never pay for them).
+    bool EnsureImplicitPasses() {
+        for (std::size_t pass = 0; pass < kFrameGenPassCount; ++pass) {
+            if (!ImplicitPass(static_cast<FrameGenPass>(pass)) || pipelines_[pass]) {
+                continue;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = root_signature_.Get();
+            desc.CS = {framegen_shaders::kDxbc[pass].data, framegen_shaders::kDxbc[pass].size};
+            if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelines_[pass])))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The view a view's stereo sweep runs against: the other of two views;
+    // of quad views' four, the other eye's view of the same kind (the two
+    // peripheral views, the two focus views, by the composition where the
+    // frame has one, else views 0 and 1, 2 and 3). None otherwise.
+    static int ImplicitPartner(std::size_t index, std::size_t count, const FrameGenComposition* composition) {
+        if (count == 2) {
+            return static_cast<int>(1 - index);
+        }
+        if (count != 4) {
+            return -1;
+        }
+        if (composition && composition->eyes.size() == 2) {
+            const FrameGenComposeEye& left = composition->eyes[0];
+            const FrameGenComposeEye& right = composition->eyes[1];
+            const std::uint32_t pairs[2][2] = {{left.peripheral, right.peripheral}, {left.focus, right.focus}};
+            for (const auto& pair : pairs) {
+                if (pair[0] == pair[1] || pair[0] >= count || pair[1] >= count) {
+                    continue;
+                }
+                if (pair[0] == index) return static_cast<int>(pair[1]);
+                if (pair[1] == index) return static_cast<int>(pair[0]);
+            }
+            return -1;
+        }
+        return static_cast<int>(index ^ 1u);
     }
 
     // A view's world-motion fit textures, created the first time it is used
@@ -2610,8 +2836,10 @@ class D3D12FrameGen final : public FrameGenGpu {
     // sharpening and with `prop` the prop hold built in (research); null if it
     // cannot be created.
     ID3D12PipelineState* DrawPipeline(const std::array<DXGI_FORMAT, kFrameGenMaxGenerated>& formats, std::size_t count,
-                                      bool sharpen = false, bool prop = false) {
-        std::uint64_t key = count * 4 + (sharpen ? 1 : 0) + (prop ? 2 : 0);
+                                      bool sharpen = false, bool prop = false, bool layers = false) {
+        // The two layers (research) never come with the sharpening or the
+        // prop hold (those need depth, the layers its absence).
+        std::uint64_t key = count * 8 + (layers ? 4 : (sharpen ? 1 : 0) + (prop ? 2 : 0));
         for (std::size_t i = 0; i < count; ++i) {
             key = key * 1000 + static_cast<std::uint64_t>(formats[i]);
         }
@@ -2619,7 +2847,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (found != draw_pipelines_.end()) {
             return found->second.Get();
         }
-        const std::size_t variant = (sharpen ? 1 : 0) + (prop ? 2 : 0);
+        const std::size_t variant = layers ? 4 : (sharpen ? 1 : 0) + (prop ? 2 : 0);
         const framegen_shaders::Blob& pixel =
             framegen_shaders::kDxbcDraw[variant ? framegen_shaders::kComposeDrawShader +
                                                       (variant - 1) * kFrameGenMaxGenerated + count
@@ -2665,9 +2893,21 @@ class D3D12FrameGen final : public FrameGenGpu {
                static_cast<std::int64_t>(image.content.y) + extent.height <= image.rect.extent.height;
     }
 
-    // The draws' edge fill constants (b1) for an output image.
-    static std::array<UINT, 4> FillConstants(const FrameGenImage& image) {
-        return {static_cast<UINT>(image.content.x), static_cast<UINT>(image.content.y), 0u, 0u};
+    // The draws' constants (b1) for an output image: its edge fill, and the
+    // output color for values that are linear (`linear`) or display-encoded.
+    // `sharpen`: the eye composed from quad views is sharpened too, by the
+    // compose shader made for it (no other draw's shader reads the weight).
+    static std::array<UINT, kDrawConstants> DrawConstants(const FrameGenImage& image, const FrameGenColor& color,
+                                                          bool linear, bool sharpen = false) {
+        std::array<UINT, kDrawConstants> constants{};
+        constants[0] = static_cast<UINT>(image.content.x);
+        constants[1] = static_cast<UINT>(image.content.y);
+        const float values[8] = {color.gain[0],    color.gain[1],    color.gain[2],
+                                 color.contrast,   color.brightness, color.saturation,
+                                 color.active ? (linear ? 2.0f : 1.0f) : 0.0f,
+                                 sharpen ? std::min(color.sharpen_peak, 0.0f) : 0.0f};
+        std::memcpy(&constants[4], values, sizeof(values));
+        return constants;
     }
 
     // Whether every generated frame of the view can be drawn straight into
@@ -2747,6 +2987,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         case FrameGenTextureKind::kDepth: kind.kind = FrameGenTextureKind::kDepthPrevious; break;
         case FrameGenTextureKind::kFilteredCover: view.bound_newest = view.history_state.Previous(); break;
         case FrameGenTextureKind::kEngineLabels: view.bound_newest = view.history_state.Previous(); break;
+        case FrameGenTextureKind::kImplicitNear: view.bound_newest = view.history_state.Previous(); break;
         case FrameGenTextureKind::kWorldParamsNewest: view.bound_newest = view.history_state.Previous(); break;
         case FrameGenTextureKind::kEngineTiles: kind.kind = FrameGenTextureKind::kEngineTilesPrevious; break;
         default: break;
@@ -2805,6 +3046,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         case DXGI_FORMAT_R32_FLOAT: channels = 1; break;
         case DXGI_FORMAT_R16_FLOAT: channels = 1; break;
         case DXGI_FORMAT_R16G16_FLOAT: channels = 2; break;
+        case DXGI_FORMAT_R16G16_SINT: channels = 2; break; // the optical flow hardware's vectors
         case DXGI_FORMAT_R32_UINT: channels = 2; break; // two packed halves
         case DXGI_FORMAT_R8_UNORM: channels = 1; break;
         default: channels = 0; break;
@@ -2843,6 +3085,13 @@ class D3D12FrameGen final : public FrameGenGpu {
                     out[x * 2 + 1] = half(texel[1]);
                     break;
                 }
+                case DXGI_FORMAT_R16G16_SINT: {
+                    std::int16_t texel[2]{};
+                    std::memcpy(texel, row + x * 4, sizeof(texel));
+                    out[x * 2] = static_cast<float>(texel[0]);
+                    out[x * 2 + 1] = static_cast<float>(texel[1]);
+                    break;
+                }
                 case DXGI_FORMAT_R32_UINT: {
                     std::uint32_t packed = 0;
                     std::memcpy(&packed, row + x * 4, sizeof(packed));
@@ -2858,6 +3107,11 @@ class D3D12FrameGen final : public FrameGenGpu {
                         // the depth of its surface (the high half, stage 7).
                         out[x * 2] = static_cast<float>(packed & 0xffffu);
                         out[x * 2 + 1] = half(static_cast<std::uint16_t>(packed >> 16));
+                    } else if (kind.kind == FrameGenTextureKind::kImplicitNear) {
+                        // The implicit near mask's word: its low and high
+                        // halves as they are.
+                        out[x * 2] = static_cast<float>(packed & 0xffffu);
+                        out[x * 2 + 1] = static_cast<float>(packed >> 16);
                     } else {
                         out[x * 2] = half(static_cast<std::uint16_t>(packed & 0xffffu));
                         out[x * 2 + 1] = half(static_cast<std::uint16_t>(packed >> 16));
@@ -2879,6 +3133,11 @@ class D3D12FrameGen final : public FrameGenGpu {
     // The margin is drawn with the frame (FG_PASS_SYNTHESIZE_DRAW, and the
     // quad views compose draw); a frame copied by compute fills none.
     bool SupportsEdgeFill() const override { return DrawsOutputs(); }
+    bool AppliesOutputColor() const override { return DrawsOutputs(); }
+    std::uint64_t ColoredDrawsForTest() const override { return colored_draws_; }
+    std::uint64_t SharpenedDrawsForTest() const override { return sharpened_draws_; }
+    std::uint64_t ComposeSharpenCsDispatches() const override { return compose_sharpen_cs_dispatches_; }
+    std::uint64_t ComposeSharpenPsDraws() const override { return compose_sharpen_ps_draws_; }
     bool EdgesFilled() const override { return edges_filled_; }
     // Edge fill: no output with a margin written by the copy fallback since
     // the frame function began (EdgesFilled).
@@ -3022,7 +3281,9 @@ class D3D12FrameGen final : public FrameGenGpu {
                           first.pass == FrameGenPass::kSynthesizeFloat16Prop ||
                           first.pass == FrameGenPass::kSynthesizeUnorm8PropSharpen ||
                           first.pass == FrameGenPass::kSynthesizeFloat16PropSharpen;
-        ID3D12PipelineState* pipeline = DrawPipeline(formats, frames.size(), sharpen, prop);
+        const bool layers = first.pass == FrameGenPass::kSynthesizeUnorm8Layers ||
+                            first.pass == FrameGenPass::kSynthesizeFloat16Layers;
+        ID3D12PipelineState* pipeline = DrawPipeline(formats, frames.size(), sharpen, prop, layers);
         if (!pipeline) {
             error = "D3D12 Frame Generation draw pipeline unavailable";
             return false;
@@ -3082,11 +3343,15 @@ class D3D12FrameGen final : public FrameGenGpu {
                                       static_cast<float>(image.rect.extent.height), 0.0f, 1.0f};
         const D3D12_RECT scissor{0, 0, static_cast<LONG>(image.rect.extent.width),
                                  static_cast<LONG>(image.rect.extent.height)};
-        const std::array<UINT, 4> fill = FillConstants(image);
+        // The values a draw writes are linear but for an 8-bit UNORM output's,
+        // which pass through as the game stored them.
+        const std::array<UINT, kDrawConstants> fill =
+            DrawConstants(image, draw_color_, submission.request.output != FrameGenOutputKind::kUnorm8);
+        colored_draws_ += draw_color_.active ? 1 : 0;
         commands_->SetGraphicsRootSignature(root_signature_.Get());
         commands_->SetPipelineState(pipeline);
         commands_->SetGraphicsRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &constants, 0);
-        commands_->SetGraphicsRoot32BitConstants(kFillParameter, 4, fill.data(), 0);
+        commands_->SetGraphicsRoot32BitConstants(kFillParameter, kDrawConstants, fill.data(), 0);
         commands_->SetGraphicsRootDescriptorTable(1, Gpu(base));
         commands_->SetGraphicsRootDescriptorTable(2, Gpu(base + kFirstUav));
         commands_->RSSetViewports(1, &viewport);
@@ -3150,6 +3415,9 @@ class D3D12FrameGen final : public FrameGenGpu {
     bool Execute(const std::vector<FrameGenViewSubmission>& views, const FrameGenTuning& tuning,
                  FrameGenExecuteResult& result, std::string& error) override {
         edges_filled_ = true;
+        // Frames generated here go out beside the real frame as the game
+        // submitted it: no color of the layer's on them alone.
+        draw_color_ = compose_color_ = {};
         result.synthesized.assign(views.size(), false);
         result.depth.assign(views.size(), false);
         result.merged.assign(views.size(), false);
@@ -3221,6 +3489,15 @@ class D3D12FrameGen final : public FrameGenGpu {
             effective_tuning.resample_near = resample_.near_only;
         }
         effective_tuning.shift_smooth = tuning.shift_smooth || shift_smooth_;
+        if (edges_) {
+            effective_tuning.edges = *edges_;
+        }
+        if (filter_split_ > 0.0f) {
+            effective_tuning.filter_split = filter_split_;
+        }
+        if (layers_.enabled) {
+            effective_tuning.layers = layers_;
+        }
         if (sharpen_ > 0.0f) {
             effective_tuning.sharpen = sharpen_;
         }
@@ -3338,24 +3615,62 @@ class D3D12FrameGen final : public FrameGenGpu {
         // otherwise (one view, matching at release on the game's queue, or
         // the atlas refused) a session per view, its hints following that
         // view's motion.
-        atlas_in_use_ = effective_tuning.hardware_flow && atlas_enabled_ && !atlas_failed_ && separate_ && views.size() >= 2;
-        for (std::size_t i = 0; i < views.size() && effective_tuning.hardware_flow; ++i) {
-            effective_tuning.hardware_flow = EnsureHardware(views_[i], i, views[i], tuning, !atlas_in_use_);
-        }
-        if (atlas_in_use_ && effective_tuning.hardware_flow && !EnsureAtlas(views, tuning)) {
-            atlas_in_use_ = false;
-            if (atlas_busy_) {
-                // The GPU did not finish before an atlas switch: no refusal.
-                // This frame measures on the shader cores; the next one
-                // tries the switch again.
-                atlas_busy_ = false;
-                effective_tuning.hardware_flow = false;
-            } else {
-                atlas_failed_ = !hardware_failed_;
-                effective_tuning.hardware_flow = !hardware_failed_;
-                for (std::size_t i = 0; i < views.size() && effective_tuning.hardware_flow; ++i) {
-                    effective_tuning.hardware_flow = EnsureHardware(views_[i], i, views[i], tuning, true);
+        // Vectors a test supplied (SetHardwareFlowForTest) go into a view's
+        // own vector image: no atlas for that frame.
+        const bool supplied = std::any_of(views_.begin(), views_.end(),
+                                          [](const ViewResources& view) { return !view.supplied_flow.empty(); });
+        atlas_in_use_ = effective_tuning.hardware_flow && atlas_enabled_ && !atlas_failed_ && separate_ &&
+                        views.size() >= 2 && !supplied;
+        if (atlas_in_use_) {
+            // Direct atlas pack/unpack (P8): ensure the atlas first and pack
+            // straight into its cells without allocating per-view NVOF buffers.
+            if (EnsureAtlas(views, tuning)) {
+#ifdef DEPTHXR_NVOF
+                for (std::size_t i = 0; i < views.size(); ++i) {
+                    ViewResources& view = views_[i];
+                    if (view.hardware || view.hardware_newest.resource) {
+                        if (!WaitIdle()) {
+                            effective_tuning.hardware_flow = false;
+                            atlas_in_use_ = false;
+                            break;
+                        }
+                        RetireHardware(view);
+                        view.hardware_newest = {};
+                        view.hardware_previous = {};
+                        view.hardware_flow = {};
+                    }
+                    const FrameGenExtent raw_input = FrameGenPyramid(views[i].request.extent)[1];
+                    const FrameGenExtent cell_input = i < atlas_.inputs.size() ? atlas_.inputs[i] : raw_input;
+                    if (view.hardware_extent.width != cell_input.width ||
+                        view.hardware_extent.height != cell_input.height ||
+                        view.hardware_active_extent.width != raw_input.width ||
+                        view.hardware_active_extent.height != raw_input.height) {
+                        view.hardware_fresh = true;
+                    }
+                    view.hardware_extent = cell_input;
+                    view.hardware_active_extent = raw_input;
+                    view.raw_previous = false;
+                    view.raw_value = 0;
+                    view.raw_captured = view.raw_executed = 0;
                 }
+#endif
+            } else {
+                atlas_in_use_ = false;
+                if (atlas_busy_) {
+                    // The GPU did not finish before an atlas switch: no refusal.
+                    // This frame measures on the shader cores; the next one
+                    // tries the switch again.
+                    atlas_busy_ = false;
+                    effective_tuning.hardware_flow = false;
+                } else {
+                    atlas_failed_ = !hardware_failed_;
+                    effective_tuning.hardware_flow = !hardware_failed_;
+                }
+            }
+        }
+        if (!atlas_in_use_) {
+            for (std::size_t i = 0; i < views.size() && effective_tuning.hardware_flow; ++i) {
+                effective_tuning.hardware_flow = EnsureHardware(views_[i], i, views[i], tuning, true);
             }
         }
         // Captures start matching on the hardware while it is in use.
@@ -3377,6 +3692,45 @@ class D3D12FrameGen final : public FrameGenGpu {
         // (kEngineConvert, and in Lead or with stage 8's seen test the
         // verdict for both eyes, read it), so the eyes take them or not
         // together.
+        // Research: the views that build the implicit near mask this frame,
+        // settled before any view is planned (each view's stereo sweep reads
+        // its partner's luma and estimate): those measured without usable
+        // depth, kept as they are. A view pairs with its partner where both
+        // build the mask, on the frames the stereo sweep runs. A session
+        // whose passes cannot be made goes on without the mask.
+        implicit_views_.assign(views.size(), 0);
+        implicit_stereo_frame_ = false;
+        if ((implicit_env_ ? implicit_near_ : tuning.implicit_near) && !implicit_failed_) {
+            bool any = false;
+            for (std::size_t i = 0; i < views.size(); ++i) {
+                ViewResources& view = views_[i];
+                view.implicit_partner = -1;
+                const FrameGenViewRequest& request = views[i].request;
+                if (!Prepared(views[i], view, FrameGenHistoryRing(tuning)) || request.extent.width < 64 ||
+                    request.extent.height < 64) {
+                    continue;
+                }
+                const FrameGenViewRequest effective = view.history_state.Effective(request);
+                const bool depth = effective.depth && view.depth_ready && view.depth[0].resource && validator_.Usable() &&
+                                   view.depth_generation == validator_.Generation();
+                implicit_views_[i] = !depth && effective.synthesize && EnsureImplicit(view, request.extent) ? 1 : 0;
+                any = any || implicit_views_[i] != 0;
+            }
+            if (any && !EnsureImplicitPasses()) {
+                implicit_failed_ = true;
+                implicit_views_.assign(views.size(), 0);
+            } else if (any) {
+                implicit_stereo_frame_ = implicit_frames_++ % implicit_stereo_every_ == 0;
+                for (std::size_t i = 0; i < views.size(); ++i) {
+                    const int partner = ImplicitPartner(i, views.size(), effective_tuning.composition);
+                    if (implicit_views_[i] != 0 && partner >= 0 && implicit_views_[static_cast<std::size_t>(partner)] != 0) {
+                        views_[i].implicit_partner = partner;
+                        views_[i].implicit_partner_pose = views[static_cast<std::size_t>(partner)].request.newest;
+                        views_[i].implicit_partner_extent = views[static_cast<std::size_t>(partner)].request.extent;
+                    }
+                }
+            }
+        }
         std::vector<ViewRecording> recordings(views.size());
         bool hardware = false;
         for (std::size_t i = 0; i < views.size() && ok; ++i) {
@@ -3391,16 +3745,35 @@ class D3D12FrameGen final : public FrameGenGpu {
         if (ok && !dump_directory_.empty()) {
             ok = RecordDump(views, recordings, dump, error);
         }
+        // With the implicit near mask (research), every view up to its
+        // stereo sweep (the partner's luma), then up to the sweep's check
+        // (the partner's estimate), then on: without it those stages record
+        // nothing more.
         for (std::size_t i = 0; i < views.size() && ok; ++i) {
-            ok = RecordPlan(recordings[i], effective_tuning.hardware_flow ? RecordUntil::kHardware : RecordUntil::kVerdicts,
-                            error);
+            ok = RecordPlan(recordings[i],
+                            effective_tuning.hardware_flow ? RecordUntil::kHardware : RecordUntil::kPartnerLuma, error);
             hardware = hardware || recordings[i].waits_for_hardware;
+        }
+        for (std::size_t i = 0; i < views.size() && ok && supplied; ++i) {
+            if (!views_[i].supplied_flow.empty() && !recordings[i].waits_for_hardware) {
+                error = "Frame Generation was given optical flow vectors for a view this frame does not measure on the hardware";
+                ok = false;
+            }
         }
         if (ok && hardware) {
             ok = RunHardwareFlow(recordings, slot, slot_index, error);
             for (std::size_t i = 0; i < views.size() && ok; ++i) {
-                ok = RecordPlan(recordings[i], RecordUntil::kVerdicts, error);
+                ok = RecordPlan(recordings[i], RecordUntil::kPartnerLuma, error);
             }
+        }
+        for (const RecordUntil until : {RecordUntil::kPartnerStereo, RecordUntil::kVerdicts}) {
+            for (std::size_t i = 0; i < views.size() && ok; ++i) {
+                ok = RecordPlan(recordings[i], until, error);
+            }
+        }
+        // Supplied vectors are for this frame alone.
+        for (std::size_t i = 0; supplied && i < views_.size(); ++i) {
+            views_[i].supplied_flow.clear();
         }
         for (std::size_t i = 0; i < views.size() && ok; ++i) {
             ok = RecordPlan(recordings[i], RecordUntil::kEnd, error);
@@ -3492,6 +3865,11 @@ class D3D12FrameGen final : public FrameGenGpu {
                 if (recordings[i].request.engine_world) {
                     Require(barriers, view.engine_world[newest], D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
                 }
+                // The implicit near mask (research), read by the frames
+                // written from this one and by the next frame's fuse.
+                if (recordings[i].request.implicit_near && recordings[i].plan.synthesize) {
+                    Require(barriers, view.implicit_near[newest], D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+                }
             }
             Flush(barriers);
         }
@@ -3540,6 +3918,10 @@ class D3D12FrameGen final : public FrameGenGpu {
                 } else {
                     views_[i].history_state = {};
                 }
+            }
+            if (idle) {
+                ResetSharedSynthesisHalf();
+                compose_targets_.clear();
             }
             analyzed_.clear();
             return false;
@@ -3603,6 +3985,10 @@ class D3D12FrameGen final : public FrameGenGpu {
                 view.engine_tiles_next = static_cast<std::uint8_t>(1u - view.engine_tiles_next);
             }
             view.engine_tiles_valid = recordings[i].assist;
+            // Research: the ring slot holds this frame's implicit near mask,
+            // or none (the next frame carries over only its own view's).
+            view.implicit_valid[view.history_state.Newest()] =
+                recordings[i].request.implicit_near && recordings[i].plan.synthesize;
             result.merged[i] = recordings[i].assist;
             NoteMotionMap(view, recordings[i].plan, 0, false);
         }
@@ -3648,6 +4034,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         dump_directory_.clear();
         for (std::size_t i = 0; i < views.size(); ++i) {
             views_[i].history_state.Commit(result.synthesized[i], result.depth[i]);
+            views_[i].trust_newest = static_cast<std::uint8_t>(1u - views_[i].trust_newest);
             views_[i].capture.valid = false;
         }
         return true;
@@ -3669,6 +4056,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     bool Synthesize(std::uint64_t frame_id, FrameGenSynthesisMode mode, float fraction,
                     const std::vector<FrameGenImage>& outputs, std::string& error) override {
         edges_filled_ = true;
+        draw_color_ = compose_color_ = {};
         HRESULT hr = DeviceRemovedReason();
         if (FAILED(hr)) {
             error = Failure("D3D12 device", hr);
@@ -3685,6 +4073,7 @@ class D3D12FrameGen final : public FrameGenGpu {
             error = "the real frame is no longer kept";
             return false;
         }
+        draw_color_ = frame.tuning.color;
         // Set up before anything is recorded: a refusal leaves the views and
         // their analyzed frames as they are.
         std::vector<FrameGenViewSubmission> submissions(frame.views.size());
@@ -3742,6 +4131,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     bool SynthesizeStale(std::uint64_t frame_id, std::uint64_t motion_id, float fraction,
                          const std::vector<FrameGenImage>& outputs, std::string& error) override {
         edges_filled_ = true;
+        draw_color_ = compose_color_ = {};
         HRESULT hr = DeviceRemovedReason();
         if (FAILED(hr)) {
             error = Failure("D3D12 Frame Generation device", hr);
@@ -3760,6 +4150,7 @@ class D3D12FrameGen final : public FrameGenGpu {
             error = "the previous real frame's motion is not kept or not measured";
             return false;
         }
+        draw_color_ = frame.tuning.color;
         std::vector<FrameGenViewSubmission> submissions(frame.views.size());
         std::vector<ViewRecording> recordings(frame.views.size());
         for (std::size_t i = 0; i < frame.views.size(); ++i) {
@@ -3852,6 +4243,10 @@ class D3D12FrameGen final : public FrameGenGpu {
             return false;
         }
         const AnalyzedFrame& frame = *kept;
+        // The views are written into images of the backend's own without the
+        // color or the sharpening; the eyes composed from them get both.
+        draw_color_ = {};
+        compose_color_ = frame.tuning.color;
         const std::size_t count = frame.views.size();
         const AnalyzedFrame* motion = stale ? FindAnalyzed(motion_id) : nullptr;
         if (stale && (!motion || motion->views.size() != count || !ImagesKept(*motion, true) ||
@@ -3918,32 +4313,40 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         // Everything that can be refused is set up before anything is
         // recorded, so a refusal (an image that cannot be created or drawn
-        // into) leaves the views and their analyzed frames as they are: each
-        // moved view's compose target and frame, then each eye's output.
+        // into) leaves the views and their analyzed frames as they are:
+        // eyes share 2 compose targets (1 peripheral + 1 focus) by
+        // interleaving synthesis and compose per eye (P5).
         std::vector<FrameGenViewSubmission> submissions(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            if (!warped[i]) {
+        std::vector<Texture*> view_compose_targets(count, nullptr);
+        for (std::size_t e = 0; e < composition.eyes.size(); ++e) {
+            if (!eye_moved[e]) {
                 continue;
             }
-            const AnalyzedView& analyzed = frame.views[i];
-            ViewResources& view = views_[i];
-            if (!EnsureComposeTarget(view, analyzed.request, error)) {
-                return false;
-            }
-            FrameGenViewSubmission& submission = submissions[i];
-            const XrRect2Di whole{{0, 0},
-                                  {static_cast<std::int32_t>(analyzed.request.extent.width),
-                                   static_cast<std::int32_t>(analyzed.request.extent.height)}};
-            submission.outputs = {
-                FrameGenImage{XR_NULL_HANDLE, 0, 0, whole, static_cast<std::int64_t>(view.compose_target.view_format)}};
-            submission.request = analyzed.request;
-            ViewRecording& recording = recordings[i];
-            recording.submission = &submission;
-            recording.view = &view;
-            recording.request = analyzed.request;
-            recording.outputs = {view.compose_target.resource.Get()};
-            if (!PrepareFrame(recording, error)) {
-                return false;
+            const FrameGenComposeEye& eye = composition.eyes[e];
+            const std::pair<std::uint32_t, std::uint32_t> roles[2] = {{eye.peripheral, 0u}, {eye.focus, 1u}};
+            for (const auto& [i, role] : roles) {
+                const AnalyzedView& analyzed = frame.views[i];
+                ViewResources& view = views_[i];
+                Texture* target = EnsureComposeTarget(role, analyzed.request, error);
+                if (!target) {
+                    return false;
+                }
+                view_compose_targets[i] = target;
+                FrameGenViewSubmission& submission = submissions[i];
+                const XrRect2Di whole{{0, 0},
+                                      {static_cast<std::int32_t>(analyzed.request.extent.width),
+                                       static_cast<std::int32_t>(analyzed.request.extent.height)}};
+                submission.outputs = {
+                    FrameGenImage{XR_NULL_HANDLE, 0, 0, whole, static_cast<std::int64_t>(target->view_format)}};
+                submission.request = analyzed.request;
+                ViewRecording& recording = recordings[i];
+                recording.submission = &submission;
+                recording.view = &view;
+                recording.request = analyzed.request;
+                recording.outputs = {target->resource.Get()};
+                if (!PrepareFrame(recording, error)) {
+                    return false;
+                }
             }
         }
         std::vector<ID3D12Resource*> eye_outputs(composition.eyes.size(), nullptr);
@@ -3962,27 +4365,26 @@ class D3D12FrameGen final : public FrameGenGpu {
             frame, exact || stale,
             [&](std::string& record_error) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (!warped[i]) {
-                        continue;
-                    }
-                    ViewResources& view = views_[i];
-                    // Drawn into like an output image (RecordDraw does not
-                    // transition those).
-                    Require(barriers, view.compose_target, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    Flush(barriers);
-                    coarse_shading_ = !periphery[i];
-                    const bool recorded = RecordFrame(recordings[i], frame.views[i], record_error);
-                    coarse_shading_ = true;
-                    if (!recorded) {
-                        return false;
-                    }
-                }
                 for (std::size_t e = 0; e < composition.eyes.size(); ++e) {
                     const FrameGenComposeEye& eye = composition.eyes[e];
+                    if (eye_moved[e]) {
+                        for (const std::uint32_t i : {eye.peripheral, eye.focus}) {
+                            Texture& target = *view_compose_targets[i];
+                            // Drawn into like an output image (RecordDraw does not
+                            // transition those).
+                            Require(barriers, target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            Flush(barriers);
+                            coarse_shading_ = !periphery[i];
+                            const bool recorded = RecordFrame(recordings[i], frame.views[i], record_error);
+                            coarse_shading_ = true;
+                            if (!recorded) {
+                                return false;
+                            }
+                        }
+                    }
                     auto source = [&](std::uint32_t index) -> Texture& {
-                        ViewResources& view = views_[index];
-                        return eye_moved[e] ? view.compose_target : view.history[frame.views[index].newest];
+                        return eye_moved[e] ? *view_compose_targets[index]
+                                            : views_[index].history[frame.views[index].newest];
                     };
                     if (!RecordCompose(source(eye.peripheral), source(eye.focus), outputs[e], eye_outputs[e],
                                        BuildFrameGenComposeConstants(eye, composition.output), composition.output,
@@ -4206,9 +4608,13 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     // Sets one view's frame of `recording`'s plan up before anything is
-    // recorded: drawn straight into its one output, or else written into
-    // the view's own image first (created here).
+    // recorded: ensures any lazy synthesis textures (e.g. `depth_stale`),
+    // drawn straight into its one output, or else written into the view's own
+    // image first (created here).
     bool PrepareFrame(ViewRecording& recording, std::string& error) {
+        if (!EnsurePlanTextures(*recording.view, recording.plan, error)) {
+            return false;
+        }
         recording.frames.assign(1, nullptr);
         for (const FrameGenDispatch& dispatch : recording.plan.dispatches) {
             if (Generates(dispatch)) recording.frames[0] = &dispatch;
@@ -4336,6 +4742,10 @@ class D3D12FrameGen final : public FrameGenGpu {
                     views_[i].shading_frame = 0; // its rates may not have been written
                 }
             }
+            if (idle) {
+                ResetSharedSynthesisHalf();
+                compose_targets_.clear();
+            }
             analyzed_.clear();
             return false;
         }
@@ -4435,39 +4845,50 @@ class D3D12FrameGen final : public FrameGenGpu {
         return true;
     }
 
-    // A view's compose target: the view's size, stored as an output of its
-    // kind is (sRGB, UNORM or half float), so a frame drawn or copied into
-    // it reads back as written.
-    bool EnsureComposeTarget(ViewResources& view, const FrameGenViewRequest& request, std::string& error) {
+    // Shared compose target for `role` (0 = peripheral, 1 = focus) at the
+    // view's size and format, reused across eyes by interleaving synthesis and
+    // compose per eye (P5). Stored in std::deque so push_back never invalidates
+    // pointers captured by earlier eyes in the same ComposeSynthesis call.
+    Texture* EnsureComposeTarget(std::uint32_t role, const FrameGenViewRequest& request, std::string& error) {
         const DXGI_FORMAT view_format = static_cast<DXGI_FORMAT>(OutputFormats(request.output).front());
-        if (view.compose_target.resource) {
-            const D3D12_RESOURCE_DESC desc = view.compose_target.resource->GetDesc();
-            if (desc.Width == request.extent.width && desc.Height == request.extent.height &&
-                view.compose_target.view_format == view_format) {
-                return true;
-            }
-            if (!WaitIdle()) {
-                error = "D3D12 Frame Generation GPU work did not finish before reallocation";
-                return false;
+        for (SharedComposeTarget& entry : compose_targets_) {
+            if (entry.role == role && entry.extent.width == request.extent.width &&
+                entry.extent.height == request.extent.height && entry.texture.view_format == view_format &&
+                entry.texture.resource) {
+                return &entry.texture;
             }
         }
-        const DXGI_FORMAT format = view_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? view_format : DXGI_FORMAT_R8G8B8A8_TYPELESS;
-        return Create(view.compose_target, request.extent, format, view_format, false, error, false, true);
+        SharedComposeTarget entry;
+        entry.role = role;
+        entry.extent = request.extent;
+        const DXGI_FORMAT format =
+            view_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? view_format : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        if (!Create(entry.texture, request.extent, format, view_format, false, error, false, true)) {
+            return nullptr;
+        }
+        compose_targets_.push_back(std::move(entry));
+        return &compose_targets_.back().texture;
     }
 
     // The graphics pipeline composing an eye into a render target of this
-    // format; null if it cannot be created. Under the caller's GPU lock.
-    ID3D12PipelineState* ComposePipeline(DXGI_FORMAT format) {
-        const auto found = compose_pipelines_.find(format);
-        if (found != compose_pipelines_.end()) {
+    // format; null if it cannot be created. With `sharpen`, the one whose
+    // pixel shader also gives the eye Sharpening & Color's sharpening: a
+    // shader of its own, so an eye composed without it costs what it did.
+    // Under the caller's GPU lock.
+    ID3D12PipelineState* ComposePipeline(DXGI_FORMAT format, bool sharpen = false) {
+        auto& pipelines = sharpen ? compose_sharpen_pipelines_ : compose_pipelines_;
+        const auto found = pipelines.find(format);
+        if (found != pipelines.end()) {
             return found->second.Get();
         }
-        const framegen_shaders::Blob& pixel = framegen_shaders::kDxbcDraw[framegen_shaders::kComposeDrawShader];
+        const framegen_shaders::Blob& pixel =
+            framegen_shaders::kDxbcDraw[sharpen ? framegen_shaders::kComposeSharpenDrawShader
+                                                : framegen_shaders::kComposeDrawShader];
         ComPtr<ID3D12PipelineState> pipeline;
         if (pixel.data && pixel.size) {
             pipeline = CreateDrawPipeline(pixel, &format, 1);
         }
-        compose_pipelines_[format] = pipeline;
+        pipelines[format] = pipeline;
         return pipeline.Get();
     }
 
@@ -4500,13 +4921,110 @@ class D3D12FrameGen final : public FrameGenGpu {
         return true;
     }
 
+    static DXGI_FORMAT ComposeCsUavFormat(DXGI_FORMAT resource_format, DXGI_FORMAT view_format, bool& srgb_encode) {
+        srgb_encode = false;
+        switch (view_format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            if (resource_format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+                srgb_encode = true;
+                return DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            if (resource_format == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+                srgb_encode = true;
+                return DXGI_FORMAT_B8G8R8A8_UNORM;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+            if (resource_format == DXGI_FORMAT_R8G8B8A8_UNORM || resource_format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+                return DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+            if (resource_format == DXGI_FORMAT_B8G8R8A8_UNORM || resource_format == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+                return DXGI_FORMAT_B8G8R8A8_UNORM;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            if (resource_format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                resource_format == DXGI_FORMAT_R16G16B16A16_TYPELESS) {
+                return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            }
+            return DXGI_FORMAT_UNKNOWN;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
     // Composes one eye into `image`, `output` (ComposeOutput accepted it),
-    // from its peripheral and focus views' images (FG_PASS_COMPOSE_DRAW).
+    // from its peripheral and focus views' images (FG_PASS_COMPOSE_DRAW, or
+    // FG_PASS_COMPOSE_SHARPEN_CS when sharpening is active and the output
+    // supports UAV access).
     bool RecordCompose(Texture& peripheral, Texture& focus, const FrameGenImage& image, ID3D12Resource* output,
                        const FrameGenConstants& constants, FrameGenExtent extent, std::string& error) {
         const D3D12_RESOURCE_DESC desc = output->GetDesc();
         const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(image.format);
-        ID3D12PipelineState* pipeline = ComposePipeline(format);
+        // Fast path (P2): when Sharpening & Color's sharpening is active and
+        // the output supports UAV writes, run the 8x8 CS + 10x10 LDS tile pass
+        // (1.56x ComposeAt calls/pixel instead of 5x in COMPOSE_PS_SHARPEN).
+        bool srgb_encode = false;
+        const DXGI_FORMAT uav_format =
+            compose_cs_enabled_ && compose_color_.sharpen_peak < 0.0f && compose_sharpen_cs_pipeline_ &&
+                    desc.DepthOrArraySize == 1 && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                ? ComposeCsUavFormat(desc.Format, format, srgb_encode)
+                : DXGI_FORMAT_UNKNOWN;
+        if (uav_format != DXGI_FORMAT_UNKNOWN) {
+            if (descriptor_cursor_ + kDescriptorsPerDispatch > descriptor_end_) {
+                error = "D3D12 Frame Generation descriptor budget exhausted";
+                return false;
+            }
+            const UINT base = descriptor_cursor_;
+            descriptor_cursor_ += kDescriptorsPerDispatch;
+            std::vector<D3D12_RESOURCE_BARRIER> barriers;
+            Texture* inputs[2] = {&peripheral, &focus};
+            for (UINT i = 0; i < kShaderResources; ++i) {
+                Texture* texture = i < 2 ? inputs[i] : nullptr;
+                ShaderResource(texture, base, i);
+                if (texture) Require(barriers, *texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = uav_format;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(output, nullptr, &uav, Cpu(base + kFirstUav));
+            UnorderedAccess(nullptr, base + kFirstUav + 1);
+            Transition(barriers, output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Flush(barriers);
+            (void)extent;
+            FrameGenConstants cs_constants = constants;
+            if (srgb_encode) {
+                cs_constants.options[0] |= 8u; // FG_COMPOSE_SRGB_ENCODE
+            }
+            std::array<UINT, kDrawConstants> fill = DrawConstants(image, compose_color_, true, true);
+            fill[2] = static_cast<UINT>(image.rect.extent.width);
+            fill[3] = static_cast<UINT>(image.rect.extent.height);
+            colored_draws_ += compose_color_.active ? 1 : 0;
+            sharpened_draws_ += 1;
+            compose_sharpen_cs_dispatches_ += 1;
+            commands_->SetComputeRootSignature(root_signature_.Get());
+            commands_->SetPipelineState(compose_sharpen_cs_pipeline_.Get());
+            commands_->SetComputeRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &cs_constants, 0);
+            commands_->SetComputeRoot32BitConstants(kFillParameter, kDrawConstants, fill.data(), 0);
+            commands_->SetComputeRootDescriptorTable(1, Gpu(base));
+            commands_->SetComputeRootDescriptorTable(2, Gpu(base + kFirstUav));
+            commands_->Dispatch((fill[2] + 7u) / 8u, (fill[3] + 7u) / 8u, 1u);
+            Transition(barriers, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            Flush(barriers);
+            Stamp(kProfileCompose);
+            return true;
+        }
+        // With Sharpening & Color's sharpening on, the pipeline that sharpens
+        // the eye; without that pipeline the eye is composed unsharpened.
+        ID3D12PipelineState* pipeline = compose_color_.sharpen_peak < 0.0f ? ComposePipeline(format, true) : nullptr;
+        const bool sharpen = pipeline != nullptr;
+        if (!pipeline) {
+            pipeline = ComposePipeline(format);
+        }
         if (!pipeline) {
             error = "D3D12 Frame Generation compose pipeline unavailable";
             return false;
@@ -4547,11 +5065,15 @@ class D3D12FrameGen final : public FrameGenGpu {
                                       static_cast<float>(image.rect.extent.height), 0.0f, 1.0f};
         const D3D12_RECT scissor{0, 0, static_cast<LONG>(image.rect.extent.width),
                                  static_cast<LONG>(image.rect.extent.height)};
-        const std::array<UINT, 4> fill = FillConstants(image);
+        // Composed through sRGB views into an sRGB target: linear values.
+        const std::array<UINT, kDrawConstants> fill = DrawConstants(image, compose_color_, true, sharpen);
+        colored_draws_ += compose_color_.active ? 1 : 0;
+        sharpened_draws_ += sharpen ? 1 : 0;
+        compose_sharpen_ps_draws_ += sharpen ? 1 : 0;
         commands_->SetGraphicsRootSignature(root_signature_.Get());
         commands_->SetPipelineState(pipeline);
         commands_->SetGraphicsRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &constants, 0);
-        commands_->SetGraphicsRoot32BitConstants(kFillParameter, 4, fill.data(), 0);
+        commands_->SetGraphicsRoot32BitConstants(kFillParameter, kDrawConstants, fill.data(), 0);
         commands_->SetGraphicsRootDescriptorTable(1, Gpu(base));
         commands_->SetGraphicsRootDescriptorTable(2, Gpu(base + kFirstUav));
         commands_->RSSetViewports(1, &viewport);
@@ -4640,7 +5162,40 @@ class D3D12FrameGen final : public FrameGenGpu {
         analyzed_.clear();
         images_.clear();
         if (!stalled_) {
+            ResetSharedSynthesisHalf();
+            compose_targets_.clear();
             motion_views_.clear();
+            check_scores_ = {};
+            for (auto& slot : slots_) {
+                slot.allocator.Reset();
+                slot.after_hardware.Reset();
+                slot.check_readback.Reset();
+                slot.engine_readback.Reset();
+                slot.world_readback.Reset();
+                slot.tiles_readback.Reset();
+            }
+            for (auto& slot : capture_slots_) {
+                slot.allocator.Reset();
+            }
+            for (auto& slot : synthesis_slots_) {
+                slot.allocator.Reset();
+            }
+            for (auto& slot : motion_slots_) {
+                slot.allocator.Reset();
+                slot.readback.Reset();
+            }
+            commands_.Reset();
+            capture_commands_.Reset();
+            synthesis_commands_.Reset();
+            query_heap_.Reset();
+            readback_.Reset();
+            capture_query_heap_.Reset();
+            capture_readback_.Reset();
+            profile_heap_.Reset();
+            profile_readback_.Reset();
+            heap_.Reset();
+            rtv_heap_.Reset();
+            clear_heap_.Reset();
         }
         for (MotionSlot& slot : motion_slots_) {
             slot.pending.clear();
@@ -4666,12 +5221,24 @@ class D3D12FrameGen final : public FrameGenGpu {
         hardware_hung_ = true; // RetireHardware keeps the optical flow images as well
         for (auto& view : views_) {
             ForEachTexture(view, [](Texture& texture) { texture.resource.Detach(); });
+            view.work_alias_heap.Detach();
+        }
+        for (auto& shared : shared_synthesis_half_) {
+            shared.shift_keys.resource.Detach();
+            shared.shift_map.resource.Detach();
+            shared.depth_stale.resource.Detach();
+        }
+        synthesis_alias_heap_.Detach();
+        for (auto& target : compose_targets_) {
+            target.texture.resource.Detach();
         }
         root_signature_.Detach();
         for (auto& pipeline : pipelines_) pipeline.Detach();
         for (auto& [key, pipeline] : draw_pipelines_) pipeline.Detach();
         for (auto& [format, pipeline] : compose_pipelines_) pipeline.Detach();
+        for (auto& [format, pipeline] : compose_sharpen_pipelines_) pipeline.Detach();
         flow_merge_pipeline_.Detach();
+        compose_sharpen_cs_pipeline_.Detach();
         heap_.Detach();
         rtv_heap_.Detach();
         clear_heap_.Detach();
@@ -4716,12 +5283,23 @@ class D3D12FrameGen final : public FrameGenGpu {
     std::uint64_t WorkingMemoryBytes() const override {
         std::uint64_t bytes = 0;
         auto add = [&](const Texture& texture) {
-            if (!texture.resource) return;
+            // Placed aliased textures are accounted once via their backing heap.
+            if (!texture.resource || texture.alias_slot) return;
             const D3D12_RESOURCE_DESC desc = texture.resource->GetDesc();
             bytes += device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         };
         for (const ViewResources& view : views_) {
             ForEachTexture(view, add);
+            bytes += view.work_alias_heap_bytes;
+        }
+        for (const SharedSynthesisHalf& shared : shared_synthesis_half_) {
+            add(shared.shift_keys);
+            add(shared.shift_map);
+            add(shared.depth_stale);
+        }
+        bytes += synthesis_alias_heap_bytes_;
+        for (const SharedComposeTarget& target : compose_targets_) {
+            add(target.texture);
         }
 #ifdef DEPTHXR_NVOF
         // Atlas matching owns images in addition to each view's packed
@@ -4758,9 +5336,10 @@ class D3D12FrameGen final : public FrameGenGpu {
     // A view's own images (TrimViews frees them).
     template <typename View, typename Visit>
     static void ForEachOwnTexture(View& view, Visit&& visit) {
-        for (auto* group : {&view.history, &view.filtered, &view.filtered_cover, &view.depth, &view.trust}) {
+        for (auto* group : {&view.history, &view.filtered, &view.filtered_cover, &view.depth, &view.implicit_near}) {
             for (auto& texture : *group) visit(texture);
         }
+        for (auto& texture : view.trust) visit(texture);
         for (auto* group : {&view.luma_newest, &view.luma_previous, &view.flow}) {
             for (auto& texture : *group) visit(texture);
         }
@@ -4769,13 +5348,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         for (auto& texture : view.engine_labels) visit(texture);
         for (auto& texture : view.engine_world) visit(texture);
         for (auto& texture : view.engine_tiles) visit(texture);
-        for (auto* texture : {&view.output, &view.compose_target, &view.shift_keys, &view.shift_map, &view.motion_map,
-                              &view.cross_keys,
-                              &view.depth_stale, &view.depth_decided,
+        for (auto* texture : {&view.output, &view.motion_map, &view.cross_keys, &view.depth_decided,
                               &view.world_partials, &view.world_params, &view.shading_rate, &view.trust_tiles,
                               &view.trust_votes, &view.depth_scales, &view.depth_scale_raw, &view.depth_scale_votes,
                               &view.engine_partials, &view.engine_params, &view.engine_evidence, &view.engine_candidate,
-                              &view.engine_info, &view.engine_flow, &view.engine_verdict, &view.engine_predicate}) {
+                              &view.engine_info, &view.engine_flow, &view.engine_verdict, &view.engine_predicate,
+                              &view.implicit_stereo_costs, &view.implicit_stereo, &view.implicit_stereo_label,
+                              &view.implicit_parallax_costs, &view.implicit_parallax_sums}) {
             visit(*texture);
         }
     }
@@ -5472,14 +6051,21 @@ class D3D12FrameGen final : public FrameGenGpu {
                 continue; // nothing to free, or a later frame tries again
             }
             ForEachOwnTexture(view, [](Texture& texture) { texture = {}; });
+            view.work_alias_heap.Reset();
+            view.work_alias_heap_bytes = 0;
+            view.work_alias_slot.reset();
             // Set up again (EnsureView) when a frame has it; frames analyzed
             // from its old images are not written.
             view.history_state = {};
             view.capture = {};
             view.set_up = false;
             for (auto& generation : view.slot_generation) ++generation;
+            view.trust_newest = 0;
             view.trust_stereo = view.depth_ready = view.depth_fresh = false;
             view.depth_refused = false;
+            view.implicit_valid = {};
+            view.implicit_refused = false;
+            view.implicit_partner = -1;
             view.engine_pair = {};
             view.engine_read = {};
             view.engine_next = 0;
@@ -5687,25 +6273,26 @@ class D3D12FrameGen final : public FrameGenGpu {
             }
             // Square-root luma in [0, 1] and -1 where invalid: half floats keep
             // it to a two-thousandth, below what matching costs resolve.
-            for (std::uint8_t level = 1; level <= kFrameGenPyramidLevels; ++level) {
-                if (!Create(view.luma_newest[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error) ||
-                    !Create(view.luma_previous[level], levels[level], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error)) {
-                    return false;
-                }
-                if (level >= 2 && !Create(view.flow[level], levels[level], DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                          DXGI_FORMAT_R16G16B16A16_FLOAT, true, error)) {
-                    return false;
-                }
+            // Only level 1 luma is created upfront; coarser luma levels [2..5]
+            // and intermediate flow levels [2..5] are allocated lazily in
+            // EnsurePlanTextures only when a shader-flow or implicit-near plan
+            // actually references them (P7).
+            view.luma_newest = {};
+            view.luma_previous = {};
+            view.flow = {};
+            if (!Create(view.luma_newest[1], levels[1], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error) ||
+                !Create(view.luma_previous[1], levels[1], DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, true, error)) {
+                return false;
             }
             view.output = {}; // created when first needed (see EnsureOutput)
-            view.compose_target = {}; // likewise (see EnsureComposeTarget)
             view.trust = {};  // likewise (see EnsureTrust)
-            view.shift_keys = {};
-            view.shift_map = {};
+            view.trust_newest = 0;
             view.motion_map = {};
             view.cross_keys = {};
-            view.depth_stale = {};
             view.depth_decided = {};
+            view.work_alias_heap.Reset();
+            view.work_alias_heap_bytes = 0;
+            view.work_alias_slot.reset();
             view.trust_tiles = {};
             view.trust_votes = {};
             view.depth_scales = {};
@@ -5718,7 +6305,13 @@ class D3D12FrameGen final : public FrameGenGpu {
             view.depth = {};
             view.depth_refused = false;
             view.depth_ready = view.depth_fresh = false;
+            ResetImplicit(view); // likewise (see EnsureImplicit)
             view.set_up = true;
+            if (change != FrameGenHistoryState::kNone) {
+                // Prune stale shared half-res synthesis entries whose extent is
+                // no longer used by any set-up view (GPU was drained above).
+                PruneUnusedSharedSynthesisHalf();
+            }
         }
         if (change != FrameGenHistoryState::kNone || !view.filtered[0].resource) {
             view.filtered = {};
@@ -5930,6 +6523,55 @@ class D3D12FrameGen final : public FrameGenGpu {
     void SetHardwareAtlas(bool on) override { atlas_enabled_ = on; }
     bool UsesHardwareAtlasForTest() const override { return hardware_active_ && atlas_in_use_; }
 
+    bool SetHardwareFlowForTest(std::size_t index, const std::vector<std::int16_t>& xy, FrameGenExtent cells,
+                                bool as_rendered) override {
+        if (index >= views_.size() || xy.empty() || xy.size() != std::size_t{cells.width} * cells.height * 2 ||
+            !WaitIdle()) {
+            return false;
+        }
+        // Idle: nothing submitted still reads the last vectors' buffer.
+        ViewResources& view = views_[index];
+        view.supplied_flow.clear();
+        view.supplied_upload.Reset();
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = cells.width;
+        desc.Height = cells.height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R16G16_SINT;
+        desc.SampleDesc.Count = 1;
+        UINT64 bytes = 0;
+        device_->GetCopyableFootprints(&desc, 0, 1, 0, &view.supplied_footprint, nullptr, nullptr, &bytes);
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = bytes;
+        buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* mapped = nullptr;
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                    nullptr, IID_PPV_ARGS(&view.supplied_upload))) ||
+            FAILED(view.supplied_upload->Map(0, nullptr, &mapped))) {
+            view.supplied_upload.Reset();
+            return false;
+        }
+        for (std::uint32_t y = 0; y < cells.height; ++y) {
+            std::memcpy(static_cast<std::byte*>(mapped) + view.supplied_footprint.Offset +
+                            std::size_t{y} * view.supplied_footprint.Footprint.RowPitch,
+                        xy.data() + std::size_t{y} * cells.width * 2, std::size_t{cells.width} * 2 * sizeof(std::int16_t));
+        }
+        view.supplied_upload->Unmap(0, nullptr);
+        view.supplied_flow = xy;
+        view.supplied_cells = cells;
+        view.supplied_raw = as_rendered;
+        return true;
+    }
+    bool HardwareFlowAsRenderedForTest(std::size_t index) const override {
+        return index < views_.size() && views_[index].raw_in_use;
+    }
+
     // The game's queue waits on the optical flow hardware's fence: should
     // the hardware stop answering, the game would hang behind it, and stop
     // calling us. A watchdog thread signals a fence a quarter second overdue
@@ -5997,17 +6639,73 @@ class D3D12FrameGen final : public FrameGenGpu {
 
     // The view's optical flow session and images for its size; false (and
     // hardware flow off for the session) when the hardware refuses them.
+    static FrameGenExtent BucketHardwareExtent(FrameGenExtent extent) {
+        static constexpr UINT kBucket = 512;
+        static constexpr UINT kMinWidth = 768;
+        static constexpr UINT kMinHeight = 512;
+        static constexpr UINT kHardwareMax = 8192;
+        auto round_up = [](UINT value, UINT min_extent) -> UINT {
+            if (value <= min_extent) return min_extent;
+            const UINT bucketed = ((value + kBucket - 1u) / kBucket) * kBucket;
+            return bucketed < kHardwareMax ? bucketed : kHardwareMax;
+        };
+        if (extent.width > kHardwareMax || extent.height > kHardwareMax) {
+            return extent;
+        }
+        return {round_up(extent.width, kMinWidth), round_up(extent.height, kMinHeight)};
+    }
+
+    static bool SameExtents(const std::vector<FrameGenExtent>& lhs, const std::vector<FrameGenExtent>& rhs) {
+        return lhs.size() == rhs.size() &&
+               std::equal(lhs.begin(), lhs.end(), rhs.begin(), [](FrameGenExtent a, FrameGenExtent b) {
+                   return a.width == b.width && a.height == b.height;
+               });
+    }
+
     // With `own_session` false, only the images the view packs into and
     // unpacks from: the atlas matches them (EnsureAtlas, RunHardwareAtlas).
     bool EnsureHardware(ViewResources& view, std::size_t index, const FrameGenViewSubmission& submission,
                         const FrameGenTuning& tuning, bool own_session) {
 #ifdef DEPTHXR_NVOF
-        const FrameGenExtent input = FrameGenPyramid(submission.request.extent)[1];
-        const FrameGenExtent flow = FrameGenPyramid(submission.request.extent)[kFrameGenHardwareFlowLevel];
+        const FrameGenExtent raw_input = FrameGenPyramid(submission.request.extent)[1];
         const NV_OF_PERF_LEVEL perf = HardwarePerf(tuning);
+        const bool need_raw = !separate_ || (!view.supplied_flow.empty() && view.supplied_raw);
+        FrameGenExtent input = raw_input;
+        if (!own_session && index < atlas_.inputs.size()) {
+            input = atlas_.inputs[index];
+        } else if (own_session) {
+            if (view.hardware && view.hardware_perf == perf &&
+                raw_input.width <= view.hardware_extent.width &&
+                raw_input.height <= view.hardware_extent.height &&
+                (!need_raw || view.raw_flow.resource)) {
+                if (view.hardware_active_extent.width != raw_input.width ||
+                    view.hardware_active_extent.height != raw_input.height) {
+                    view.hardware_fresh = true;
+                    view.hardware_active_extent = raw_input;
+                }
+                return true;
+            }
+            FrameGenExtent source{};
+            const auto sit = images_.find(submission.source.swapchain);
+            if (sit != images_.end() && submission.source.image_index < sit->second.size()) {
+                if (auto* resource = sit->second[submission.source.image_index]) {
+                    const auto desc = resource->GetDesc();
+                    if (desc.Width <= UINT32_MAX) source = {static_cast<std::uint32_t>(desc.Width), desc.Height};
+                }
+            }
+            const FrameGenExtent bucketed = FrameGenFlowCapacity(raw_input, source);
+            input = {std::max(view.hardware_extent.width, bucketed.width),
+                     std::max(view.hardware_extent.height, bucketed.height)};
+        }
+        const FrameGenExtent flow{(input.width + 3u) / 4u, (input.height + 3u) / 4u};
         const bool sized = view.hardware_extent.width == input.width && view.hardware_extent.height == input.height;
-        if (own_session ? view.hardware && sized && view.hardware_perf == perf
+        if (own_session ? view.hardware && sized && view.hardware_perf == perf && (!need_raw || view.raw_flow.resource)
                         : !view.hardware && view.hardware_newest.resource && sized) {
+            if (view.hardware_active_extent.width != raw_input.width ||
+                view.hardware_active_extent.height != raw_input.height) {
+                view.hardware_fresh = true;
+                view.hardware_active_extent = raw_input;
+            }
             return true;
         }
         if ((view.hardware || view.hardware_newest.resource) && !WaitIdle()) {
@@ -6027,6 +6725,7 @@ class D3D12FrameGen final : public FrameGenGpu {
                 return HardwareFailed("its images could not be created (" + error + ")");
             }
             view.hardware_extent = input;
+            view.hardware_active_extent = raw_input;
             view.hardware_fresh = true;
             view.hardware_matched = view.raw_matched = false;
             view.hardware_mode = 0;
@@ -6039,13 +6738,15 @@ class D3D12FrameGen final : public FrameGenGpu {
         // before it returns them (RunHardwareFlow).
         std::string error;
         // Created in COMMON, the state the hardware's own work (on its video
-        // queue) expects them in from registration on.
+        // queue) expects them in from registration on. `raw[0..1]`/`raw_flow`
+        // are allocated lazily only when raw capture matching is active (P8).
         if (!Create(view.hardware_newest, input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
             !Create(view.hardware_previous, input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
             !Create(view.hardware_flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true) ||
-            !Create(view.raw[0], input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
-            !Create(view.raw[1], input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
-            !Create(view.raw_flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true)) {
+            (need_raw &&
+             (!Create(view.raw[0], input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
+              !Create(view.raw[1], input, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
+              !Create(view.raw_flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true)))) {
             return HardwareFailed("its images could not be created (" + error + ")");
         }
         if (hardware_api_.nvCreateOpticalFlowD3D12(device_.Get(), &view.hardware) != NV_OF_SUCCESS || !view.hardware) {
@@ -6080,7 +6781,8 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         Texture* images[6] = {&view.hardware_newest, &view.hardware_previous, &view.hardware_flow,
                               &view.raw[0],          &view.raw[1],               &view.raw_flow};
-        for (int i = 0; i < 6; ++i) {
+        const int register_count = need_raw ? 6 : 3;
+        for (int i = 0; i < register_count; ++i) {
             NV_OF_REGISTER_RESOURCE_PARAMS_D3D12 params{};
             params.resource = images[i]->resource.Get();
             params.inputFencePoint = {view.hardware_fence.Get(), view.hardware_fence_value};
@@ -6098,6 +6800,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         // queue whenever captures pack) waits for the last one there, once.
         work_->Wait(view.hardware_fence.Get(), view.hardware_fence_value);
         view.hardware_extent = input;
+        view.hardware_active_extent = raw_input;
         view.hardware_perf = perf;
         view.hardware_fresh = true;
         view.hardware_matched = view.raw_matched = false;
@@ -6166,6 +6869,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
 #endif
         view.hardware_extent = {};
+        view.hardware_active_extent = {};
         // Values of the fence just retired: a new session's fence starts
         // over, and a game-queue wait for the old value would never end.
         view.raw_last_match = 0;
@@ -6184,18 +6888,31 @@ class D3D12FrameGen final : public FrameGenGpu {
     // hardware refuses it (too large, or anything else): sessions per view.
     bool EnsureAtlas(const std::vector<FrameGenViewSubmission>& views, const FrameGenTuning& tuning) {
         const NV_OF_PERF_LEVEL perf = HardwarePerf(tuning);
-        std::vector<FrameGenExtent> inputs;
+        std::vector<FrameGenExtent> raw_inputs;
+        raw_inputs.reserve(views.size());
         for (const FrameGenViewSubmission& view : views) {
-            inputs.push_back(FrameGenPyramid(view.request.extent)[1]);
+            raw_inputs.push_back(FrameGenPyramid(view.request.extent)[1]);
         }
-        auto same_inputs = [&](const HardwareAtlas& atlas) {
-            return atlas.session && atlas.inputs.size() == inputs.size() &&
-                   std::equal(inputs.begin(), inputs.end(), atlas.inputs.begin(), [](FrameGenExtent a, FrameGenExtent b) {
-                       return a.width == b.width && a.height == b.height;
-                   });
+        auto fits_inputs = [&](const HardwareAtlas& atlas) {
+            if (!atlas.session || atlas.inputs.size() != raw_inputs.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < raw_inputs.size(); ++i) {
+                if (raw_inputs[i].width > atlas.inputs[i].width || raw_inputs[i].height > atlas.inputs[i].height) {
+                    return false;
+                }
+            }
+            return true;
         };
-        auto laid_out = [&](const HardwareAtlas& atlas) { return atlas.perf == perf && same_inputs(atlas); };
+        auto laid_out = [&](const HardwareAtlas& atlas) { return atlas.perf == perf && fits_inputs(atlas); };
         if (laid_out(atlas_)) {
+            if (!SameExtents(atlas_.active_inputs, raw_inputs)) {
+                atlas_.fresh = true;
+                atlas_.active_inputs = raw_inputs;
+            }
+            if (!atlas_cache_.empty()) {
+                TrimAtlases();
+            }
             return true;
         }
         if (hardware_watch_[0].Pending()) {
@@ -6216,16 +6933,35 @@ class D3D12FrameGen final : public FrameGenGpu {
             // is not used again (Execute falls back to shader flow).
             if (hardware_hung_) return HardwareFailed("the optical flow hardware stopped responding");
         }
+        // Remember high-water-mark capacities across DRS growth before moving
+        // the outgoing atlas into the cache.
+        std::vector<FrameGenExtent> previous_inputs;
+        if (atlas_.session && atlas_.inputs.size() == raw_inputs.size()) {
+            previous_inputs = atlas_.inputs;
+        }
         // Another layout's atlas becomes the current one, kept; one laid out
         // so already comes back. Nothing is pending on the current atlas here.
         if (atlas_.session) {
             atlas_cache_.push_back(std::move(atlas_));
         }
         atlas_ = {};
-        const auto cached = std::find_if(atlas_cache_.begin(), atlas_cache_.end(), laid_out);
+        auto cached = atlas_cache_.end();
+        std::uint64_t cached_area = UINT64_MAX;
+        for (auto it = atlas_cache_.begin(); it != atlas_cache_.end(); ++it) {
+            if (!laid_out(*it)) continue;
+            std::uint64_t area = 0;
+            for (const FrameGenExtent& ext : it->inputs) {
+                area += static_cast<std::uint64_t>(ext.width) * ext.height;
+            }
+            if (cached == atlas_cache_.end() || area < cached_area) {
+                cached = it;
+                cached_area = area;
+            }
+        }
         if (cached != atlas_cache_.end()) {
             atlas_ = std::move(*cached);
             atlas_cache_.erase(cached);
+            atlas_.active_inputs = raw_inputs;
             atlas_.fresh = true; // its hints are from another sequence of frames
             if (!WatchAtlas()) return false;
             TrimAtlases();
@@ -6233,51 +6969,84 @@ class D3D12FrameGen final : public FrameGenGpu {
         }
         constexpr UINT kGutter = 64;
         auto align = [](UINT value) { return (value + 7u) & ~7u; };
+        // Coarse 512px high-water-mark buckets (minimum 768x512 half-res per
+        // view) keep DRS resolution steps inside one atlas (stopping VRAM
+        // .Detach() growth and WaitIdle() stalls); fall back to 8px-aligned
+        // extents only if bucketed sizes exceed kHardwareMax.
+        std::vector<FrameGenExtent> bucketed_inputs(raw_inputs.size());
+        std::vector<FrameGenExtent> exact_inputs(raw_inputs.size());
+        for (std::size_t i = 0; i < raw_inputs.size(); ++i) {
+            FrameGenExtent source{};
+            const auto& image = views[i].source;
+            const auto it = images_.find(image.swapchain);
+            if (it != images_.end() && image.image_index < it->second.size()) {
+                if (auto* resource = it->second[image.image_index]) {
+                    const auto desc = resource->GetDesc();
+                    if (desc.Width <= UINT32_MAX) source = {static_cast<std::uint32_t>(desc.Width), desc.Height};
+                }
+            }
+            const FrameGenExtent b = FrameGenFlowCapacity(raw_inputs[i], source);
+            bucketed_inputs[i] =
+                i < previous_inputs.size()
+                    ? FrameGenExtent{std::max(previous_inputs[i].width, b.width),
+                                     std::max(previous_inputs[i].height, b.height)}
+                    : b;
+            exact_inputs[i] = {align(raw_inputs[i].width), align(raw_inputs[i].height)};
+        }
         // Rows of views: in order two a row, or (four views) each row a
         // periphery with a focus view, which wastes less (a quad views
         // atlas 10% smaller); the smallest that fits the hardware.
         std::vector<std::vector<std::vector<std::size_t>>> layouts;
         std::vector<std::vector<std::size_t>> in_order;
-        for (std::size_t row = 0; row < inputs.size(); row += 2) {
-            in_order.push_back(row + 1 < inputs.size() ? std::vector<std::size_t>{row, row + 1} : std::vector<std::size_t>{row});
+        for (std::size_t row = 0; row < raw_inputs.size(); row += 2) {
+            in_order.push_back(row + 1 < raw_inputs.size() ? std::vector<std::size_t>{row, row + 1}
+                                                           : std::vector<std::size_t>{row});
         }
         layouts.push_back(in_order);
-        if (inputs.size() == 4) {
+        if (raw_inputs.size() == 4) {
             layouts.push_back({{0, 2}, {1, 3}});
             layouts.push_back({{0, 3}, {1, 2}});
         }
-        if (inputs.size() == 2) {
+        if (raw_inputs.size() == 2) {
             layouts.push_back({{0}, {1}}); // one above the other, for views too wide side by side
         }
         constexpr UINT kHardwareMax = 8192;
-        std::vector<std::array<UINT, 2>> cells(inputs.size());
+        std::vector<std::array<UINT, 2>> cells(raw_inputs.size());
+        std::vector<FrameGenExtent> inputs;
         UINT width = 0;
         UINT height = 0;
         bool chosen = false;
-        for (const auto& rows : layouts) {
-            std::vector<std::array<UINT, 2>> layout_cells(inputs.size());
-            UINT layout_width = 0;
-            UINT layout_height = 0;
-            for (const auto& row : rows) {
-                UINT x = 0;
-                UINT row_height = 0;
-                for (const std::size_t i : row) {
-                    layout_cells[i] = {x, layout_height};
-                    x += align(inputs[i].width) + kGutter;
-                    row_height = std::max(row_height, align(inputs[i].height));
+        auto try_pack = [&](const std::vector<FrameGenExtent>& candidate_inputs) {
+            for (const auto& rows : layouts) {
+                std::vector<std::array<UINT, 2>> layout_cells(candidate_inputs.size());
+                UINT layout_width = 0;
+                UINT layout_height = 0;
+                for (const auto& row : rows) {
+                    UINT x = 0;
+                    UINT row_height = 0;
+                    for (const std::size_t i : row) {
+                        layout_cells[i] = {x, layout_height};
+                        x += align(candidate_inputs[i].width) + kGutter;
+                        row_height = std::max(row_height, align(candidate_inputs[i].height));
+                    }
+                    layout_width = std::max(layout_width, x - kGutter);
+                    layout_height += row_height + kGutter;
                 }
-                layout_width = std::max(layout_width, x - kGutter);
-                layout_height += row_height + kGutter;
+                layout_height -= kGutter;
+                const bool fits = layout_width <= kHardwareMax && layout_height <= kHardwareMax;
+                const bool smaller = std::uint64_t{layout_width} * layout_height < std::uint64_t{width} * height;
+                if (fits && (!chosen || smaller)) {
+                    cells = layout_cells;
+                    inputs = candidate_inputs;
+                    width = layout_width;
+                    height = layout_height;
+                    chosen = true;
+                }
             }
-            layout_height -= kGutter;
-            const bool fits = layout_width <= kHardwareMax && layout_height <= kHardwareMax;
-            const bool smaller = std::uint64_t{layout_width} * layout_height < std::uint64_t{width} * height;
-            if (fits && (!chosen || smaller)) {
-                cells = layout_cells;
-                width = layout_width;
-                height = layout_height;
-                chosen = true;
-            }
+        };
+        try_pack(bucketed_inputs);
+        if (!chosen) {
+            try_pack(exact_inputs);
         }
         if (!chosen) {
             return false; // too large for one image: sessions per view
@@ -6285,8 +7054,10 @@ class D3D12FrameGen final : public FrameGenGpu {
         std::string error;
         const FrameGenExtent extent{width, height};
         const FrameGenExtent flow{(width + 3) / 4, (height + 3) / 4};
-        if (!Create(atlas_.newest, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, false, error, true) ||
-            !Create(atlas_.previous, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, false, error, true) ||
+        // UAV-enabled atlas inputs allow FG_PASS_FLOW_PACK to write directly
+        // into each view's cell without intermediate per-view buffers or copies (P8).
+        if (!Create(atlas_.newest, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
+            !Create(atlas_.previous, extent, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, true, error, true) ||
             !Create(atlas_.flow, flow, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, false, error, true)) {
             RetireAtlas(atlas_);
             return false;
@@ -6327,7 +7098,9 @@ class D3D12FrameGen final : public FrameGenGpu {
         // one there, once.
         work_->Wait(atlas_.fence.Get(), atlas_.fence_value);
         atlas_.perf = perf;
+        atlas_.extent = extent;
         atlas_.inputs = inputs;
+        atlas_.active_inputs = raw_inputs;
         atlas_.cells = cells;
         atlas_.fresh = true;
         atlas_.matched = false;
@@ -6340,13 +7113,32 @@ class D3D12FrameGen final : public FrameGenGpu {
     // another fence never carry over to it).
     bool WatchAtlas() { return hardware_watch_[0].ResetFence(atlas_.fence.Get()); }
 
-    // Frees kept atlases beyond the newest three once nothing submitted
-    // can use them (never waits).
+    // Frees kept atlases once nothing submitted can use them (never waits):
+    // immediately evicts any cached atlas strictly dominated by the active
+    // high-water-mark atlas (same perf & view count, smaller-or-equal extents),
+    // and caps remaining distinct-layout atlases to kKeptAtlases.
     void TrimAtlases() {
         constexpr std::size_t kKeptAtlases = 3;
-        for (auto it = atlas_cache_.begin(); atlas_cache_.size() > kKeptAtlases && it != atlas_cache_.end();) {
+        auto dominated_by_active = [&](const HardwareAtlas& cached) {
+            if (!atlas_.session || cached.perf != atlas_.perf || cached.inputs.size() != atlas_.inputs.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < cached.inputs.size(); ++i) {
+                if (cached.inputs[i].width > atlas_.inputs[i].width ||
+                    cached.inputs[i].height > atlas_.inputs[i].height) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (auto it = atlas_cache_.begin(); it != atlas_cache_.end();) {
+            const bool dominated = dominated_by_active(*it);
+            if (!dominated && atlas_cache_.size() <= kKeptAtlases) {
+                ++it;
+                continue;
+            }
             const bool done = (!it->fence || it->fence->GetCompletedValue() >= it->fence_value) &&
-                              fence_->GetCompletedValue() >= fence_value_;
+                              (!fence_ || fence_->GetCompletedValue() >= fence_value_);
             if (done) {
                 RetireAtlas(*it);
                 it = atlas_cache_.erase(it);
@@ -6365,7 +7157,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     // Ends the atlas session, as RetireHardware a view's: images the driver
-    // was given are never freed.
+    // was given are never freed (releasing them crashes the NVIDIA driver).
     void RetireAtlas(HardwareAtlas& atlas) {
         ID3D12Fence* const fence = atlas.fence.Get();
         if (atlas.session && !hardware_hung_) {
@@ -6393,37 +7185,21 @@ class D3D12FrameGen final : public FrameGenGpu {
         atlas = {};
     }
 
-    // RunHardwareFlow on the atlas: copies every waiting view's packed images
-    // into its cell, submits, has the hardware match the atlas once, makes
-    // the queue wait for the vectors, reopens the command list and copies
-    // each view's vectors out of its cell into the view's own image.
+    // RunHardwareFlow on the atlas (P8): FG_PASS_FLOW_PACK wrote each view
+    // straight into its cell of atlas_.newest/previous, so this transitions the
+    // atlas to COMMON, submits, runs nvOFExecuteD3D12 once, waits on its fence,
+    // and reopens the command list so FG_PASS_FLOW_UNPACK reads atlas_.flow directly.
     bool RunHardwareAtlas(std::vector<ViewRecording>& recordings, FrameSlot& slot, std::size_t slot_index,
                           std::string& error) {
         std::vector<D3D12_RESOURCE_BARRIER> barriers;
         auto waiting = [&](std::size_t index) {
             return recordings[index].waits_for_hardware && index < atlas_.cells.size();
         };
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (!waiting(index)) continue;
-            Require(barriers, recordings[index].view->hardware_newest, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Require(barriers, recordings[index].view->hardware_previous, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        }
-        Require(barriers, atlas_.newest, D3D12_RESOURCE_STATE_COPY_DEST);
-        Require(barriers, atlas_.previous, D3D12_RESOURCE_STATE_COPY_DEST);
-        Flush(barriers);
         bool temporal = !atlas_.fresh;
         for (std::size_t index = 0; index < recordings.size(); ++index) {
             if (!waiting(index)) continue;
             ViewResources& view = *recordings[index].view;
             temporal = temporal && recordings[index].temporal && !view.hardware_fresh;
-            const auto [x, y] = atlas_.cells[index];
-            for (const auto& [from, to] : {std::pair{&view.hardware_newest, &atlas_.newest},
-                                           std::pair{&view.hardware_previous, &atlas_.previous}}) {
-                D3D12_TEXTURE_COPY_LOCATION destination{to->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                D3D12_TEXTURE_COPY_LOCATION source{from->resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                destination.SubresourceIndex = source.SubresourceIndex = 0;
-                commands_->CopyTextureRegion(&destination, x, y, 0, &source, nullptr);
-            }
         }
         // The hardware reads and writes its images in COMMON.
         Require(barriers, atlas_.newest, D3D12_RESOURCE_STATE_COMMON);
@@ -6498,31 +7274,38 @@ class D3D12FrameGen final : public FrameGenGpu {
             commands_->EndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 2);
             slot.hardware_timed = true;
         }
-        // Each view's vectors, out of its cell.
-        Require(barriers, atlas_.flow, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (waiting(index)) Require(barriers, recordings[index].view->hardware_flow, D3D12_RESOURCE_STATE_COPY_DEST);
-        }
-        Flush(barriers);
-        for (std::size_t index = 0; index < recordings.size(); ++index) {
-            if (!waiting(index)) continue;
-            Texture& flow = recordings[index].view->hardware_flow;
-            const D3D12_RESOURCE_DESC desc = flow.resource->GetDesc();
-            const auto [x, y] = atlas_.cells[index];
-            const D3D12_BOX box{x / 4, y / 4, 0, x / 4 + static_cast<UINT>(desc.Width), y / 4 + desc.Height, 1};
-            D3D12_TEXTURE_COPY_LOCATION destination{flow.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-            D3D12_TEXTURE_COPY_LOCATION source{atlas_.flow.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-            destination.SubresourceIndex = source.SubresourceIndex = 0;
-            commands_->CopyTextureRegion(&destination, 0, 0, 0, &source, &box);
-        }
-        Require(barriers, atlas_.flow, D3D12_RESOURCE_STATE_COMMON);
-        Flush(barriers);
         return true;
     }
 #else
     bool EnsureAtlas(const std::vector<FrameGenViewSubmission>&, const FrameGenTuning&) { return false; }
     void RetireAtlases() {}
 #endif
+
+    // SetHardwareFlowForTest: records the copy of a view's supplied vectors
+    // over the vector image kFlowUnpack reads, after any wait for the
+    // hardware. False when they are not that image's size.
+    bool CopySuppliedFlow(ViewResources& view, std::string& error) {
+        Texture& target = view.raw_in_use ? view.raw_flow : view.hardware_flow;
+        const D3D12_RESOURCE_DESC desc = target.resource ? target.resource->GetDesc() : D3D12_RESOURCE_DESC{};
+        if (!view.supplied_upload || desc.Width < view.supplied_cells.width || desc.Height < view.supplied_cells.height) {
+            error = "Frame Generation was given optical flow vectors of " + std::to_string(view.supplied_cells.width) + "x" +
+                    std::to_string(view.supplied_cells.height) + " cells for a view whose hardware gives " +
+                    std::to_string(desc.Width) + "x" + std::to_string(desc.Height);
+            return false;
+        }
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        Require(barriers, target, D3D12_RESOURCE_STATE_COPY_DEST);
+        Flush(barriers);
+        D3D12_TEXTURE_COPY_LOCATION destination{target.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        destination.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION source{view.supplied_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        source.PlacedFootprint = view.supplied_footprint;
+        commands_->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        // The hardware reads and writes its images in COMMON.
+        Require(barriers, target, D3D12_RESOURCE_STATE_COMMON);
+        Flush(barriers);
+        return true;
+    }
 
     // Submits the work recorded so far, has the optical flow hardware match
     // every view waiting for it, makes the queue wait for its vectors and
@@ -6580,6 +7363,13 @@ class D3D12FrameGen final : public FrameGenGpu {
                 work_->Wait(view.hardware_fence.Get(), wait);
                 continue;
             }
+            if (!view.supplied_flow.empty()) {
+                // SetHardwareFlowForTest: the hardware is not asked (its
+                // vectors are copied in below), and its last vectors hint
+                // nothing later.
+                view.hardware_fresh = true;
+                continue;
+            }
             NV_OF_EXECUTE_INPUT_PARAMS_D3D12 in{};
             in.inputFrame = view.hardware_buffers[0];
             in.referenceFrame = view.hardware_buffers[1];
@@ -6627,6 +7417,12 @@ class D3D12FrameGen final : public FrameGenGpu {
             commands_->EndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 2);
             slot.hardware_timed = true;
         }
+        for (const ViewRecording& recording : recordings) {
+            if (recording.waits_for_hardware && !recording.view->supplied_flow.empty() &&
+                !CopySuppliedFlow(*recording.view, error)) {
+                return false;
+            }
+        }
         return true;
 #else
         static_cast<void>(recordings);
@@ -6649,6 +7445,341 @@ class D3D12FrameGen final : public FrameGenGpu {
         return Create(view.output, submission.request.extent, intermediate, intermediate, true, error);
     }
 
+    // Finds or creates shared half-resolution synthesis textures (`shift_keys`,
+    // `shift_map`, and lazily `depth_stale`) for exact half-res `extent` (P4, P5).
+    struct SharedSynthesisHalf {
+        FrameGenExtent extent{};
+        Texture shift_keys;
+        Texture shift_map;
+        Texture depth_stale;
+    };
+    struct SharedComposeTarget {
+        std::uint32_t role{0}; // 0 = peripheral, 1 = focus
+        FrameGenExtent extent{};
+        Texture texture;
+    };
+
+    SharedSynthesisHalf* FindSharedSynthesisHalf(FrameGenExtent half) {
+        for (SharedSynthesisHalf& entry : shared_synthesis_half_) {
+            if (entry.extent.width == half.width && entry.extent.height == half.height) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    static UINT64 AlignUp(UINT64 value, UINT64 alignment) {
+        return alignment > 1 ? ((value + alignment - 1) / alignment) * alignment : value;
+    }
+
+    static D3D12_RESOURCE_DESC TextureDesc(FrameGenExtent extent, DXGI_FORMAT format, bool uav,
+                                           bool render_target = false) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = extent.width;
+        desc.Height = extent.height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        if (render_target) desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        return desc;
+    }
+
+    bool CreatePlaced(Texture& texture, ID3D12Heap* heap, UINT64 offset, std::shared_ptr<AliasedSlot> slot,
+                      FrameGenExtent extent, DXGI_FORMAT format, DXGI_FORMAT view_format, bool uav,
+                      std::string& error) {
+        texture = {};
+        if (allocation_failure_ && --allocation_failure_ == 0) {
+            error = Failure("D3D12 Frame Generation placed texture", E_OUTOFMEMORY);
+            return false;
+        }
+        const D3D12_RESOURCE_DESC desc = TextureDesc(extent, format, uav);
+        const D3D12_RESOURCE_STATES initial =
+            uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST;
+        const HRESULT hr =
+            device_->CreatePlacedResource(heap, offset, &desc, initial, nullptr, IID_PPV_ARGS(&texture.resource));
+        if (FAILED(hr)) {
+            error = Failure("D3D12 Frame Generation placed texture", hr);
+            texture = {};
+            return false;
+        }
+        texture.view_format = view_format;
+        texture.state = initial;
+        texture.uav = uav;
+        texture.alias_slot = std::move(slot);
+        return true;
+    }
+
+    // Allocates a per-view disjoint half-res analysis transient (`cross_keys`
+    // before `kTrustResolve`, `depth_decided` from `kTrustResolve` onward),
+    // placed at offset 0 of `view.work_alias_heap` when `alias_work_` is on (P6).
+    bool CreateViewWorkTexture(ViewResources& view, Texture& texture, FrameGenExtent half, DXGI_FORMAT format,
+                               std::string& error) {
+        if (!alias_work_) {
+            return Create(texture, half, format, format, true, error);
+        }
+        if (!view.work_alias_heap) {
+            const D3D12_RESOURCE_DESC desc_u32 = TextureDesc(half, DXGI_FORMAT_R32_UINT, true);
+            const D3D12_RESOURCE_DESC desc_f32 = TextureDesc(half, DXGI_FORMAT_R32_FLOAT, true);
+            const D3D12_RESOURCE_ALLOCATION_INFO info_u32 = device_->GetResourceAllocationInfo(0, 1, &desc_u32);
+            const D3D12_RESOURCE_ALLOCATION_INFO info_f32 = device_->GetResourceAllocationInfo(0, 1, &desc_f32);
+            const UINT64 align = std::max<UINT64>(
+                {info_u32.Alignment, info_f32.Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT});
+            const UINT64 bytes = AlignUp(std::max(info_u32.SizeInBytes, info_f32.SizeInBytes), align);
+            D3D12_HEAP_DESC heap{};
+            heap.SizeInBytes = bytes;
+            heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            heap.Alignment = align;
+            heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+            if (SUCCEEDED(device_->CreateHeap(&heap, IID_PPV_ARGS(&view.work_alias_heap)))) {
+                view.work_alias_heap_bytes = bytes;
+                view.work_alias_slot = std::make_shared<AliasedSlot>();
+            } else {
+                // Fall back to committed resource if placed heap creation fails.
+                return Create(texture, half, format, format, true, error);
+            }
+        }
+        return CreatePlaced(texture, view.work_alias_heap.Get(), 0, view.work_alias_slot, half, format, format, true,
+                            error);
+    }
+
+    // Resets all shared synthesis half-res textures and their aliasing heap
+    // (placed resources released before the heap).
+    void ResetSharedSynthesisHalf() {
+        shared_synthesis_half_.clear();
+        synthesis_alias_heap_.Reset();
+        synthesis_alias_heap_bytes_ = 0;
+        synthesis_alias_slot_sizes_ = {};
+        synthesis_alias_slots_ = {};
+    }
+
+    // Ensures `synthesis_alias_heap_` is large enough for slots:
+    //   0 = shift_keys (R32_UINT), 1 = shift_map (R32_UINT),
+    //   2 = lazy depth_stale (R32_FLOAT, 0 bytes until needed).
+    // All extents share each slot via placed-resource aliasing with explicit
+    // D3D12_RESOURCE_BARRIER_TYPE_ALIASING barriers (P6).
+    bool EnsureSynthesisAliasHeap(FrameGenExtent half, bool need_depth_stale, std::string& error) {
+        const D3D12_RESOURCE_DESC desc_u32 = TextureDesc(half, DXGI_FORMAT_R32_UINT, true);
+        const D3D12_RESOURCE_DESC desc_f32 = TextureDesc(half, DXGI_FORMAT_R32_FLOAT, true);
+        const D3D12_RESOURCE_ALLOCATION_INFO info_u32 = device_->GetResourceAllocationInfo(0, 1, &desc_u32);
+        const D3D12_RESOURCE_ALLOCATION_INFO info_f32 = device_->GetResourceAllocationInfo(0, 1, &desc_f32);
+        const UINT64 align = std::max<UINT64>(
+            {info_u32.Alignment, info_f32.Alignment, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT});
+        const std::array<UINT64, 3> req = {
+            AlignUp(info_u32.SizeInBytes, align),
+            AlignUp(info_u32.SizeInBytes, align),
+            need_depth_stale ? AlignUp(info_f32.SizeInBytes, align) : 0u,
+        };
+        const bool need_grow = !synthesis_alias_heap_ || req[0] > synthesis_alias_slot_sizes_[0] ||
+                               req[1] > synthesis_alias_slot_sizes_[1] || req[2] > synthesis_alias_slot_sizes_[2];
+        if (!need_grow) {
+            return true;
+        }
+        if (synthesis_alias_heap_ && !WaitIdle()) {
+            error = "D3D12 Frame Generation GPU work did not finish before alias heap resize";
+            return false;
+        }
+        const std::array<UINT64, 3> sizes = {
+            AlignUp(std::max(synthesis_alias_slot_sizes_[0], req[0]), align),
+            AlignUp(std::max(synthesis_alias_slot_sizes_[1], req[1]), align),
+            AlignUp(std::max(synthesis_alias_slot_sizes_[2], req[2]), align),
+        };
+        const UINT64 total = sizes[0] + sizes[1] + sizes[2];
+        D3D12_HEAP_DESC heap_desc{};
+        heap_desc.SizeInBytes = total;
+        heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap_desc.Alignment = align;
+        heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        ComPtr<ID3D12Heap> new_heap;
+        if (FAILED(device_->CreateHeap(&heap_desc, IID_PPV_ARGS(&new_heap)))) {
+            // Gracefully disable placed aliasing on heap failure.
+            alias_work_ = false;
+            return false;
+        }
+        // Re-place existing entries onto the new heap into temporary storage;
+        // commit only if every placed resource succeeds so partial failure
+        // leaves the prior heap and cached entries intact (E2-1).
+        std::array<std::shared_ptr<AliasedSlot>, 3> new_slots = {
+            std::make_shared<AliasedSlot>(),
+            std::make_shared<AliasedSlot>(),
+            std::make_shared<AliasedSlot>(),
+        };
+        const UINT64 off0 = 0;
+        const UINT64 off1 = sizes[0];
+        const UINT64 off2 = sizes[0] + sizes[1];
+        std::vector<SharedSynthesisHalf> replacements;
+        replacements.reserve(shared_synthesis_half_.size());
+        for (const SharedSynthesisHalf& existing : shared_synthesis_half_) {
+            const bool had_stale = existing.depth_stale.resource != nullptr;
+            SharedSynthesisHalf replaced;
+            replaced.extent = existing.extent;
+            if (!CreatePlaced(replaced.shift_keys, new_heap.Get(), off0, new_slots[0], existing.extent,
+                              DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error) ||
+                !CreatePlaced(replaced.shift_map, new_heap.Get(), off1, new_slots[1], existing.extent,
+                              DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error) ||
+                (had_stale && !CreatePlaced(replaced.depth_stale, new_heap.Get(), off2, new_slots[2], existing.extent,
+                                            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, error))) {
+                return false;
+            }
+            replacements.push_back(std::move(replaced));
+        }
+        shared_synthesis_half_ = std::move(replacements);
+        synthesis_alias_heap_ = std::move(new_heap);
+        synthesis_alias_heap_bytes_ = total;
+        synthesis_alias_slot_sizes_ = sizes;
+        synthesis_alias_slots_ = std::move(new_slots);
+        return true;
+    }
+
+    SharedSynthesisHalf* EnsureSharedSynthesisHalf(FrameGenExtent half, bool need_depth_stale, std::string& error) {
+        if (half.width == 0 || half.height == 0) {
+            return nullptr;
+        }
+        if (alias_work_) {
+            if (!EnsureSynthesisAliasHeap(half, need_depth_stale, error)) {
+                if (alias_work_) {
+                    return nullptr; // real error (e.g. WaitIdle / CreatePlaced failure)
+                }
+                // alias_work_ was disabled due to CreateHeap failure; fall through to committed.
+            } else {
+                const UINT64 off0 = 0;
+                const UINT64 off1 = synthesis_alias_slot_sizes_[0];
+                const UINT64 off2 = synthesis_alias_slot_sizes_[0] + synthesis_alias_slot_sizes_[1];
+                SharedSynthesisHalf* entry = FindSharedSynthesisHalf(half);
+                if (!entry) {
+                    SharedSynthesisHalf created;
+                    created.extent = half;
+                    if (!CreatePlaced(created.shift_keys, synthesis_alias_heap_.Get(), off0, synthesis_alias_slots_[0],
+                                      half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error) ||
+                        !CreatePlaced(created.shift_map, synthesis_alias_heap_.Get(), off1, synthesis_alias_slots_[1],
+                                      half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error)) {
+                        return nullptr;
+                    }
+                    shared_synthesis_half_.push_back(std::move(created));
+                    entry = &shared_synthesis_half_.back();
+                }
+                if (need_depth_stale && !entry->depth_stale.resource &&
+                    !CreatePlaced(entry->depth_stale, synthesis_alias_heap_.Get(), off2, synthesis_alias_slots_[2],
+                                  half, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, error)) {
+                    return nullptr;
+                }
+                return entry;
+            }
+        }
+        SharedSynthesisHalf* entry = FindSharedSynthesisHalf(half);
+        if (!entry) {
+            SharedSynthesisHalf created;
+            created.extent = half;
+            if (!Create(created.shift_keys, half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error) ||
+                !Create(created.shift_map, half, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, error)) {
+                return nullptr;
+            }
+            shared_synthesis_half_.push_back(std::move(created));
+            entry = &shared_synthesis_half_.back();
+        }
+        if (need_depth_stale && !entry->depth_stale.resource &&
+            !Create(entry->depth_stale, half, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, error)) {
+            return nullptr;
+        }
+        return entry;
+    }
+
+    void PruneUnusedSharedSynthesisHalf() {
+        auto is_unused = [&](const SharedSynthesisHalf& entry) {
+            for (const ViewResources& v : views_) {
+                if (!v.set_up) continue;
+                const FrameGenExtent h = FrameGenPyramid(v.history_state.Extent())[1];
+                if (h.width == entry.extent.width && h.height == entry.extent.height) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const SharedSynthesisHalf& entry : shared_synthesis_half_) {
+            if (!is_unused(entry)) continue;
+            for (const Texture* tex : {&entry.shift_keys, &entry.shift_map, &entry.depth_stale}) {
+                if (tex->alias_slot && tex->alias_slot->active == tex->resource.Get()) {
+                    tex->alias_slot->active = nullptr;
+                }
+            }
+        }
+        shared_synthesis_half_.erase(
+            std::remove_if(shared_synthesis_half_.begin(), shared_synthesis_half_.end(), is_unused),
+            shared_synthesis_half_.end());
+        if (shared_synthesis_half_.empty()) {
+            ResetSharedSynthesisHalf();
+        }
+        compose_targets_.erase(
+            std::remove_if(compose_targets_.begin(), compose_targets_.end(),
+                           [&](const SharedComposeTarget& entry) {
+                               for (const ViewResources& v : views_) {
+                                   if (!v.set_up) continue;
+                                   const FrameGenExtent e = v.history_state.Extent();
+                                   if (e.width == entry.extent.width && e.height == entry.extent.height) {
+                                       return false;
+                                   }
+                               }
+                               return true;
+                           }),
+            compose_targets_.end());
+    }
+
+    // Lazily allocates shader-flow pyramid levels (`luma_newest[2..5]`,
+    // `luma_previous[2..5]`, `flow[2..5]`) and shared synthesis textures
+    // (`shift_keys`, `shift_map`, `depth_stale`) referenced by `plan` (P4, P5, P7).
+    bool EnsurePlanTextures(ViewResources& view, const FrameGenViewPlan& plan, std::string& error) {
+        auto ensure = [&](FrameGenTexture ref) -> bool {
+            switch (ref.kind) {
+            case FrameGenTextureKind::kLumaNewest:
+                if (ref.level >= 1 && ref.level <= kFrameGenPyramidLevels && !view.luma_newest[ref.level].resource) {
+                    return Create(view.luma_newest[ref.level], plan.levels[ref.level], DXGI_FORMAT_R16_FLOAT,
+                                  DXGI_FORMAT_R16_FLOAT, true, error);
+                }
+                return true;
+            case FrameGenTextureKind::kLumaPrevious:
+                if (ref.level >= 1 && ref.level <= kFrameGenPyramidLevels && !view.luma_previous[ref.level].resource) {
+                    return Create(view.luma_previous[ref.level], plan.levels[ref.level], DXGI_FORMAT_R16_FLOAT,
+                                  DXGI_FORMAT_R16_FLOAT, true, error);
+                }
+                return true;
+            case FrameGenTextureKind::kLumaPartner:
+                if (view.implicit_partner >= 0 && ref.level >= 1 && ref.level <= kFrameGenPyramidLevels) {
+                    ViewResources& partner = views_[static_cast<std::size_t>(view.implicit_partner)];
+                    if (!partner.luma_newest[ref.level].resource) {
+                        const auto partner_levels = FrameGenPyramid(partner.history_state.Extent());
+                        return Create(partner.luma_newest[ref.level], partner_levels[ref.level], DXGI_FORMAT_R16_FLOAT,
+                                      DXGI_FORMAT_R16_FLOAT, true, error);
+                    }
+                }
+                return true;
+            case FrameGenTextureKind::kFlow:
+                if (ref.level >= 2 && ref.level <= kFrameGenPyramidLevels && !view.flow[ref.level].resource) {
+                    return Create(view.flow[ref.level], plan.levels[ref.level], DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                  DXGI_FORMAT_R16G16B16A16_FLOAT, true, error);
+                }
+                return true;
+            case FrameGenTextureKind::kShiftKeys:
+            case FrameGenTextureKind::kShiftMap:
+                return EnsureSharedSynthesisHalf(plan.levels[1], false, error) != nullptr;
+            case FrameGenTextureKind::kDepthStale:
+                return EnsureSharedSynthesisHalf(plan.levels[1], true, error) != nullptr;
+            default:
+                return true;
+            }
+        };
+        for (const FrameGenDispatch& dispatch : plan.dispatches) {
+            for (const FrameGenTexture& ref : dispatch.inputs) {
+                if (!ensure(ref)) return false;
+            }
+            for (const FrameGenTexture& ref : dispatch.outputs) {
+                if (!ensure(ref)) return false;
+            }
+        }
+        return true;
+    }
+
     Texture* Resolve(ViewResources& view, FrameGenTexture texture) {
         // Recording Synthesize: the analyzed frame's slots.
         const std::uint8_t newest =
@@ -6667,14 +7798,30 @@ class D3D12FrameGen final : public FrameGenGpu {
         case FrameGenTextureKind::kOutput: return &view.output;
         case FrameGenTextureKind::kDepth: return &view.depth[newest];
         case FrameGenTextureKind::kDepthPrevious: return &view.depth[previous];
+#ifdef DEPTHXR_NVOF
+        case FrameGenTextureKind::kHardwareNewest: return atlas_in_use_ ? &atlas_.newest : &view.hardware_newest;
+        case FrameGenTextureKind::kHardwarePrevious: return atlas_in_use_ ? &atlas_.previous : &view.hardware_previous;
+        case FrameGenTextureKind::kHardwareFlow:
+            return view.raw_in_use ? &view.raw_flow : atlas_in_use_ ? &atlas_.flow : &view.hardware_flow;
+#else
         case FrameGenTextureKind::kHardwareNewest: return &view.hardware_newest;
         case FrameGenTextureKind::kHardwarePrevious: return &view.hardware_previous;
         case FrameGenTextureKind::kHardwareFlow: return view.raw_in_use ? &view.raw_flow : &view.hardware_flow;
-        case FrameGenTextureKind::kTrustNewest: return &view.trust[newest];
-        case FrameGenTextureKind::kTrustPrevious: return &view.trust[previous];
-        case FrameGenTextureKind::kShiftKeys: return &view.shift_keys;
-        case FrameGenTextureKind::kShiftMap: return &view.shift_map;
-        case FrameGenTextureKind::kDepthStale: return &view.depth_stale;
+#endif
+        case FrameGenTextureKind::kTrustNewest: return &view.trust[view.trust_newest];
+        case FrameGenTextureKind::kTrustPrevious: return &view.trust[1u - view.trust_newest];
+        case FrameGenTextureKind::kShiftKeys: {
+            SharedSynthesisHalf* shared = FindSharedSynthesisHalf(FrameGenPyramid(view.history_state.Extent())[1]);
+            return shared ? &shared->shift_keys : nullptr;
+        }
+        case FrameGenTextureKind::kShiftMap: {
+            SharedSynthesisHalf* shared = FindSharedSynthesisHalf(FrameGenPyramid(view.history_state.Extent())[1]);
+            return shared ? &shared->shift_map : nullptr;
+        }
+        case FrameGenTextureKind::kDepthStale: {
+            SharedSynthesisHalf* shared = FindSharedSynthesisHalf(FrameGenPyramid(view.history_state.Extent())[1]);
+            return shared && shared->depth_stale.resource ? &shared->depth_stale : nullptr;
+        }
         case FrameGenTextureKind::kDepthDecided: return &view.depth_decided;
         case FrameGenTextureKind::kMotionMap: return &view.motion_map;
         case FrameGenTextureKind::kWorldPartials: return &view.world_partials;
@@ -6705,6 +7852,20 @@ class D3D12FrameGen final : public FrameGenGpu {
             return nullptr;
         case FrameGenTextureKind::kEngineVerdict: return &view.engine_verdict;
         case FrameGenTextureKind::kWorldParamsNewest: return &view.engine_world[newest];
+        case FrameGenTextureKind::kLumaPartner:
+            return view.implicit_partner >= 0
+                       ? &views_[static_cast<std::size_t>(view.implicit_partner)].luma_newest[texture.level]
+                       : nullptr;
+        case FrameGenTextureKind::kImplicitStereoCosts: return &view.implicit_stereo_costs;
+        case FrameGenTextureKind::kImplicitStereo: return &view.implicit_stereo;
+        case FrameGenTextureKind::kImplicitStereoPartner:
+            return view.implicit_partner >= 0 ? &views_[static_cast<std::size_t>(view.implicit_partner)].implicit_stereo
+                                              : nullptr;
+        case FrameGenTextureKind::kImplicitStereoLabel: return &view.implicit_stereo_label;
+        case FrameGenTextureKind::kImplicitParallaxCosts: return &view.implicit_parallax_costs;
+        case FrameGenTextureKind::kImplicitParallaxSums: return &view.implicit_parallax_sums;
+        case FrameGenTextureKind::kImplicitNear: return &view.implicit_near[newest];
+        case FrameGenTextureKind::kImplicitNearPrevious: return &view.implicit_near[previous];
         default: return nullptr;
         }
     }
@@ -6718,6 +7879,16 @@ class D3D12FrameGen final : public FrameGenGpu {
     }
 
     static void Require(std::vector<D3D12_RESOURCE_BARRIER>& barriers, Texture& texture, D3D12_RESOURCE_STATES state) {
+        // Emit an explicit aliasing barrier whenever switching which placed
+        // resource owns an aliased heap slot (P6).
+        if (texture.alias_slot && texture.alias_slot->active != texture.resource.Get()) {
+            D3D12_RESOURCE_BARRIER alias{};
+            alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            alias.Aliasing.pResourceBefore = texture.alias_slot->active;
+            alias.Aliasing.pResourceAfter = texture.resource.Get();
+            barriers.push_back(alias);
+            texture.alias_slot->active = texture.resource.Get();
+        }
         if (texture.state == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE &&
             (state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE || state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
             return; // already readable that way
@@ -6748,7 +7919,9 @@ class D3D12FrameGen final : public FrameGenGpu {
                dispatch.pass == FrameGenPass::kSynthesizeFloat16Sharpen ||
                dispatch.pass == FrameGenPass::kSynthesizeUnorm8Prop || dispatch.pass == FrameGenPass::kSynthesizeFloat16Prop ||
                dispatch.pass == FrameGenPass::kSynthesizeUnorm8PropSharpen ||
-               dispatch.pass == FrameGenPass::kSynthesizeFloat16PropSharpen;
+               dispatch.pass == FrameGenPass::kSynthesizeFloat16PropSharpen ||
+               dispatch.pass == FrameGenPass::kSynthesizeUnorm8Layers ||
+               dispatch.pass == FrameGenPass::kSynthesizeFloat16Layers;
     }
 
     // Sets a view up for this frame and plans it; RecordPlan records it.
@@ -6826,6 +7999,11 @@ class D3D12FrameGen final : public FrameGenGpu {
         effective.hardware_raw = tuning.hardware_flow && effective.synthesize && captured && view.raw_value &&
                                  view.raw_capture.Matches(submission.source) && view.raw_reference &&
                                  view.raw_reference == view.raw_executed;
+        // Vectors a test supplied for this frame (SetHardwareFlowForTest)
+        // come with which frames they are between.
+        if (!view.supplied_flow.empty() && tuning.hardware_flow && effective.synthesize) {
+            effective.hardware_raw = view.supplied_raw;
+        }
         view.raw_in_use = effective.hardware_raw;
         view.raw_executed = captured ? view.raw_captured : 0;
         view.raw_value = effective.hardware_raw ? view.raw_value : 0;
@@ -6857,12 +8035,28 @@ class D3D12FrameGen final : public FrameGenGpu {
             return false;
         }
         depth_used = effective.depth && effective.synthesize;
+        // Research: the implicit near mask where Execute settled on it for
+        // the view (no usable depth this frame), with its partner for the
+        // stereo sweep and the frame before's mask to carry over.
+        const std::size_t index = static_cast<std::size_t>(&view - views_.data());
+        effective.implicit_near =
+            index < implicit_views_.size() && implicit_views_[index] != 0 && !effective.depth && effective.synthesize;
+        if (effective.implicit_near) {
+            effective.implicit_uses = implicit_uses_;
+            effective.implicit_stereo = implicit_stereo_frame_ && view.implicit_partner >= 0;
+            effective.implicit_partner = view.implicit_partner_pose;
+            effective.implicit_partner_extent = view.implicit_partner_extent;
+            effective.implicit_history = effective.temporal && view.implicit_valid[view.history_state.Previous()];
+        }
         recording.submission = &submission;
         recording.view = &view;
         recording.temporal = effective.temporal;
         recording.request = effective;
         recording.plan = BuildFrameGenViewPlan(effective, tuning);
         const FrameGenViewPlan& plan = recording.plan;
+        if (!EnsurePlanTextures(view, plan, error)) {
+            return false;
+        }
         recording.evidence = effective.engine_motion && plan.synthesize;
         recording.assist = std::any_of(plan.dispatches.begin(), plan.dispatches.end(),
                                        [](const FrameGenDispatch& dispatch) { return dispatch.pass == FrameGenPass::kEngineTiles; });
@@ -6898,6 +8092,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         return std::any_of(dispatch.inputs.begin(), dispatch.inputs.end(), [](const FrameGenTexture& texture) {
             return texture.kind == FrameGenTextureKind::kEngineParamsOther;
         });
+    }
+
+    // Whether a dispatch reads `kind` (the implicit near mask's stereo sweep
+    // reads the partner view's luma, then its estimate).
+    static bool Reads(const FrameGenDispatch& dispatch, FrameGenTextureKind kind) {
+        return std::any_of(dispatch.inputs.begin(), dispatch.inputs.end(),
+                           [kind](const FrameGenTexture& texture) { return texture.kind == kind; });
     }
 
     // Records a view's plan from where it stopped, up to `until`
@@ -6939,9 +8140,13 @@ class D3D12FrameGen final : public FrameGenGpu {
         while (recording.next < recording.plan.dispatches.size()) {
             const FrameGenDispatch& next = recording.plan.dispatches[recording.next];
             if ((until == RecordUntil::kHardware && next.pass == FrameGenPass::kFlowUnpack) ||
-                (until == RecordUntil::kVerdicts && ReadsOtherVerdict(next))) {
-                // The optical flow hardware's vectors, or the other view's
-                // verdict, are next.
+                (until != RecordUntil::kEnd && until != RecordUntil::kHardware && ReadsOtherVerdict(next)) ||
+                ((until == RecordUntil::kPartnerLuma || until == RecordUntil::kPartnerStereo) &&
+                 Reads(next, FrameGenTextureKind::kImplicitStereoPartner)) ||
+                (until == RecordUntil::kPartnerLuma && Reads(next, FrameGenTextureKind::kLumaPartner))) {
+                // The optical flow hardware's vectors, the other view's
+                // verdict, or the partner view's luma or stereo estimate are
+                // next.
                 recording.waits_for_hardware = until == RecordUntil::kHardware;
                 predication(false);
                 return flush_batch();
@@ -7021,11 +8226,37 @@ class D3D12FrameGen final : public FrameGenGpu {
             }
             Flush(barriers);
             commands_->SetPipelineState(pipelines_[static_cast<std::size_t>(dispatch.pass)].Get());
-            commands_->SetComputeRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &dispatch.constants, 0);
+            FrameGenConstants constants = dispatch.constants;
+            std::uint32_t dispatch_width = dispatch.width;
+            std::uint32_t dispatch_height = dispatch.height;
+            if (dispatch.pass == FrameGenPass::kFlowPack && view.hardware_extent.width > 0 &&
+                view.hardware_extent.height > 0) {
+                dispatch_width = constants.size[0] = view.hardware_extent.width;
+                dispatch_height = constants.size[1] = view.hardware_extent.height;
+#ifdef DEPTHXR_NVOF
+                if (atlas_in_use_) {
+                    const std::size_t view_index = static_cast<std::size_t>(&view - views_.data());
+                    if (view_index < atlas_.cells.size()) {
+                        const auto [cx, cy] = atlas_.cells[view_index];
+                        constants.options[2] = (cx & 0xffffu) | ((cy & 0xffffu) << 16u);
+                    }
+                }
+#endif
+            }
+#ifdef DEPTHXR_NVOF
+            if (dispatch.pass == FrameGenPass::kFlowUnpack && atlas_in_use_ && !view.raw_in_use) {
+                const std::size_t view_index = static_cast<std::size_t>(&view - views_.data());
+                if (view_index < atlas_.cells.size()) {
+                    const auto [cx, cy] = atlas_.cells[view_index];
+                    constants.options[2] = ((cx / 4u) & 0xffffu) | (((cy / 4u) & 0xffffu) << 16u);
+                }
+            }
+#endif
+            commands_->SetComputeRoot32BitConstants(0, sizeof(FrameGenConstants) / 4, &constants, 0);
             commands_->SetComputeRootDescriptorTable(1, Gpu(base));
             commands_->SetComputeRootDescriptorTable(2, Gpu(base + kFirstUav));
-            commands_->Dispatch((dispatch.width + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize,
-                                (dispatch.height + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize, 1);
+            commands_->Dispatch((dispatch_width + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize,
+                                (dispatch_height + kFrameGenThreadGroupSize - 1) / kFrameGenThreadGroupSize, 1);
             Stamp(static_cast<int>(dispatch.pass));
             if (dispatch.predicate == kFrameGenPredicateSet && view.engine_predicate.resource) {
                 // The frame's verdict for both eyes into the predicate, which
@@ -7164,6 +8395,9 @@ class D3D12FrameGen final : public FrameGenGpu {
     bool world_motion_{true};                       // FrameGenViewRequest::world_motion where depth is in use
     bool occlusion_{true};                          // FrameGenTuning::occlusion allowed
     bool cross_fade_{false};                        // FrameGenTuning::cross_fade forced (research)
+    FrameGenLayers layers_;                         // FrameGenTuning::layers forced (research)
+    std::optional<FrameGenEdges> edges_;            // FrameGenTuning::edges forced, on or off (switch set)
+    float filter_split_{0.0f};                      // FrameGenTuning::filter_split forced (research)
     bool depth_match_{false};                       // FrameGenTuning::depth_match forced (research)
     bool depth_splat_{false};                       // FrameGenTuning::depth_splat forced (research)
     FrameGenResampleChoice resample_;               // FrameGenTuning::resample forced (research)
@@ -7209,6 +8443,22 @@ class D3D12FrameGen final : public FrameGenGpu {
 #endif
     // VECTORXR_FRAMEGEN_HARDWARE_ATLAS=0 (or SetHardwareAtlas): a session
     // per view instead of the atlas.
+    // Research (VECTORXR_FRAMEGEN_DEPTH_IMPLICIT, _STEREO): the implicit near
+    // mask is built for views without usable depth; its stereo sweep runs
+    // every implicit_stereo_every_-th of the frames that build it
+    // (implicit_frames_ so far). implicit_failed_: its passes could not be
+    // made. Per Execute: the views building it, and whether this frame runs
+    // the stereo sweep.
+    // implicit_env_: the research switch is set and decides; otherwise the
+    // tuning does (FrameGenTuning::implicit_near), with the default uses.
+    bool implicit_env_{false};
+    bool implicit_near_{false};
+    std::uint8_t implicit_uses_{kFrameGenImplicitUseDefault}; // kFrameGenImplicitUse*: what reads the mask
+    std::uint32_t implicit_stereo_every_{1};
+    std::uint64_t implicit_frames_{0};
+    bool implicit_failed_{false};
+    std::vector<char> implicit_views_;
+    bool implicit_stereo_frame_{false};
     bool atlas_enabled_{!(std::getenv("VECTORXR_FRAMEGEN_HARDWARE_ATLAS") &&
                           std::string(std::getenv("VECTORXR_FRAMEGEN_HARDWARE_ATLAS")) == "0")};
     bool atlas_failed_{false}; // the hardware refused the atlas: sessions per view from then on
@@ -7227,6 +8477,15 @@ class D3D12FrameGen final : public FrameGenGpu {
     ComPtr<ID3D12DescriptorHeap> clear_heap_;
     UINT clear_cursor_{0};
     bool direct_output_{true};
+    // Sharpening & Color for the draws being recorded: the frames written
+    // just in time into the session's output images (draw_color_), and the
+    // eyes composed from quad views (compose_color_, with its sharpening).
+    FrameGenColor draw_color_;
+    FrameGenColor compose_color_;
+    std::uint64_t colored_draws_{0};
+    std::uint64_t sharpened_draws_{0};
+    std::uint64_t compose_sharpen_cs_dispatches_{0};
+    std::uint64_t compose_sharpen_ps_draws_{0};
     std::uint64_t draws_{0}; // RecordDraw's draws (DrawsForTest)
     // The real frame RecordSynthesis records frames of (0: an Execute's), and
     // the shading-rate images recorded (ShadingRatesForTest).
@@ -7241,9 +8500,19 @@ class D3D12FrameGen final : public FrameGenGpu {
     // and whether the backend composes (SupportsComposition). Generated
     // frames of a periphery skip variable-rate shading (coarse_shading_ off).
     std::unordered_map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> compose_pipelines_;
+    std::unordered_map<DXGI_FORMAT, ComPtr<ID3D12PipelineState>> compose_sharpen_pipelines_;
     ComPtr<ID3D12PipelineState> flow_merge_pipeline_;
+    ComPtr<ID3D12PipelineState> compose_sharpen_cs_pipeline_;
     bool supports_composition_{false};
     bool coarse_shading_{true};
+    bool alias_work_{true};
+    bool compose_cs_enabled_{true};
+    std::vector<SharedSynthesisHalf> shared_synthesis_half_;
+    ComPtr<ID3D12Heap> synthesis_alias_heap_;
+    UINT64 synthesis_alias_heap_bytes_{0};
+    std::array<UINT64, 3> synthesis_alias_slot_sizes_{};
+    std::array<std::shared_ptr<AliasedSlot>, 3> synthesis_alias_slots_;
+    std::deque<SharedComposeTarget> compose_targets_;
     bool profiling_{false};
     ComPtr<ID3D12QueryHeap> profile_heap_;
     ComPtr<ID3D12Resource> profile_readback_;

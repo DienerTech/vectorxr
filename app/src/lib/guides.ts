@@ -11,6 +11,8 @@ export type GuideId =
   | 'quadviews'
   | 'turbo'
   | 'framegen'
+  | 'crop'
+  | 'image'
   | 'pivot'
   | 'depth'
   | 'osd'
@@ -36,11 +38,13 @@ export const guides: GuideEntry[] = [
   { id: 'quadviews', group: 'enhancements', tab: 'quadviews', badges: [] },
   { id: 'turbo', group: 'enhancements', tab: 'turbo', badges: [] },
   { id: 'framegen', group: 'enhancements', tab: 'framegen', badges: [] },
+  { id: 'crop', group: 'enhancements', tab: 'crop', badges: ['new', 'beta'] },
+  { id: 'image', group: 'enhancements', tab: 'image', badges: ['new', 'beta'] },
   { id: 'pivot', group: 'enhancements', tab: 'pivotxr', badges: [] },
   { id: 'depth', group: 'enhancements', tab: 'depthxr', badges: [] },
   { id: 'osd', group: 'tools', tab: 'osd', badges: [] },
-  { id: 'screenshots', group: 'tools', tab: 'screenshots', badges: ['new', 'beta'] },
-  { id: 'mirror', group: 'tools', tab: 'mirror', badges: ['new', 'beta'] },
+  { id: 'screenshots', group: 'tools', tab: 'screenshots', badges: [] },
+  { id: 'mirror', group: 'tools', tab: 'mirror', badges: [] },
 ]
 
 export function guideEntry(id: GuideId): GuideEntry | undefined {

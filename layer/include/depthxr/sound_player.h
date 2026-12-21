@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "depthxr/settings.h"
@@ -40,6 +41,15 @@ class SoundPlayer {
                         int volume_percent,
                         const wchar_t* default_activate_file = L"activate.wav",
                         const wchar_t* default_deactivate_file = L"deactivate.wav");
+
+    // Best-effort localized spoken warning under <layer_dir>/sounds/warnings/:
+    // resolves <stem>-<language_code>.wav on the worker thread, falling back to
+    // <stem>-en.wav, and skips silently when neither exists. Allows longer clips
+    // than binding cues (up to 15 s) while remaining non-blocking on the caller.
+    void PlayLocalizedWarning(const wchar_t* stem,
+                              std::string_view language_code,
+                              const std::filesystem::path& layer_dir,
+                              int volume_percent);
 
     SoundPlayer(const SoundPlayer&) = delete;
     SoundPlayer& operator=(const SoundPlayer&) = delete;

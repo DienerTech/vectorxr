@@ -387,6 +387,9 @@ struct Harness {
     // RENDER_TARGET as a game leaves its motion vector images.
     std::function<void*(std::int64_t, std::uint32_t, std::uint32_t, const std::vector<std::uint8_t>&)>
         create_texture_data;
+    // Direct3D 12 output image with explicit DXGI format and optional UAV flag
+    // (for testing FG_PASS_COMPOSE_SHARPEN_CS vs PS parity).
+    std::function<void*(std::uint32_t, std::uint32_t, std::int64_t, bool)> create_output;
 };
 
 std::map<XrSwapchain, std::vector<void*>> g_swapchains;
@@ -1162,6 +1165,94 @@ int RunScenarios(Harness& harness) {
             if (StallChecksAllowed()) {
                 Check(!gpu->Synthesize(frame, FrameGenSynthesisMode::kInterpolate, 1.0f, {first_output}, error),
                       harness.name + " a real frame's replaced newest images are copied");
+            }
+
+            // 2e'. Sharpening & Color (FrameGenTuning::color): frames written
+            // just in time with a color get it, a real frame's exact copy
+            // and a generated frame alike, as the layer's own pass gives it
+            // to a game's frame (on the stored, display-encoded values);
+            // frames Execute writes beside the real frame as the game
+            // submitted it get none. (The presenter gives a color only to
+            // eyes composed from quad views, further on: stereo views come
+            // processed from the layer's pass, and their frames, written
+            // with no color here, are left exactly as they are: the checks
+            // below on frames without one.)
+            if (gpu->AppliesOutputColor()) {
+                PostFxConstants color_constants;
+                color_constants.gain[0] = 1.2f;
+                color_constants.gain[1] = 0.9f;
+                color_constants.gain[2] = 0.7f;
+                color_constants.contrast = 1.3f;
+                color_constants.brightness = 0.04f;
+                color_constants.saturation = 1.4f;
+                const auto colored_reference = [&](const Pixels& plain) {
+                    Pixels expected(plain.size());
+                    for (std::size_t i = 0; i < plain.size(); ++i) {
+                        float rgb[3];
+                        for (int c = 0; c < 3; ++c) rgb[c] = static_cast<float>((plain[i] >> (8 * c)) & 255) / 255.0f;
+                        PostFxApplyColor(color_constants, rgb);
+                        std::uint32_t texel = plain[i] & 0xff000000u;
+                        for (int c = 0; c < 3; ++c) {
+                            texel |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f))
+                                     << (8 * c);
+                        }
+                        expected[i] = texel;
+                    }
+                    return expected;
+                };
+                // The same two real frames analysed without and with the color.
+                const auto written = [&](const FrameGenTuning& with, float fraction) {
+                    gpu->ResetHistory();
+                    std::uint64_t analysed = 0;
+                    for (std::uint32_t index = 0; index < 2; ++index) {
+                        const std::vector<FrameGenViewSubmission> views{
+                            Submission(index, harness.format, output_format, true, 0, 0)};
+                        Check(gpu->Execute(views, with, result, error), harness.name + " color analyze: " + error);
+                        analysed = result.frame;
+                    }
+                    Check(gpu->Synthesize(analysed, FrameGenSynthesisMode::kInterpolate, fraction, {first_output}, error),
+                          harness.name + " color synthesize: " + error);
+                    return harness.readback(g_swapchains[first_output.swapchain][0]);
+                };
+                FrameGenTuning colored = analyze;
+                colored.color = MakeFrameGenColor(color_constants);
+                const std::uint64_t colored_before = gpu->ColoredDrawsForTest();
+                const Pixels plain_copy = written(analyze, 1.0f);
+                const Pixels plain_half = written(analyze, 0.5f);
+                Check(gpu->ColoredDrawsForTest() == colored_before,
+                      harness.name + " frames without a color were drawn with one");
+                const Pixels colored_copy = written(colored, 1.0f);
+                const Pixels colored_half = written(colored, 0.5f);
+                Check(gpu->ColoredDrawsForTest() == colored_before + 2,
+                      harness.name + " frames written just in time were not drawn with the color");
+                const double copy_error = MeanError(colored_copy, colored_reference(plain_copy), 0, 0, kSize, kSize);
+                const double half_error = MeanError(colored_half, colored_reference(plain_half), 0, 0, kSize, kSize);
+                const double changed = MeanError(colored_copy, plain_copy, 0, 0, kSize, kSize);
+                std::cout << harness.name << " output color: real frame's copy " << copy_error << ", generated frame "
+                          << half_error << " from the reference; changed by " << changed << std::endl;
+                Check(copy_error < 0.004, harness.name + " a real frame's copy does not have the color the layer's pass gives");
+                Check(half_error < 0.004, harness.name + " a generated frame does not have the color a real frame's copy has");
+                Check(changed > 0.02, harness.name + " the color settings change nothing");
+                // A neutral color written after a colored one leaves the frame as it is.
+                const Pixels plain_again = written(analyze, 1.0f);
+                Check(MeanError(plain_again, plain_copy, 0, 0, kSize, kSize) == 0.0,
+                      harness.name + " a frame without a color kept the last frame's");
+                // Execute's frames go out beside the real frame as submitted.
+                const std::uint64_t executed_before = gpu->ColoredDrawsForTest();
+                const FrameGenTuning kept = tuning;
+                tuning.generated = 1;
+                tuning.fractions = {0.5f, 0.0f, 0.0f, 0.0f};
+                gpu->ResetHistory();
+                run(0, true, 0, 0);
+                const Pixels executed_plain = run(1, true, 0, 0);
+                tuning.color = colored.color;
+                gpu->ResetHistory();
+                run(0, true, 0, 0);
+                const Pixels executed_colored = run(1, true, 0, 0);
+                tuning = kept;
+                Check(MeanError(executed_colored, executed_plain, 0, 0, kSize, kSize) == 0.0 &&
+                          gpu->ColoredDrawsForTest() == executed_before,
+                      harness.name + " frames generated beside the real frame got a color the real frame has not");
             }
 
             // 2f. Stale motion: extrapolating, a real frame whose own motion
@@ -3076,7 +3167,10 @@ const char* const kProfileNames[] = {"luma",        "downsample",  "search",    
                                      "engine convert", "engine merge", "engine tiles", "engine splat", "engine resolve",
                                      "engine fill", "trust surface", "filter prior", "synthesize sharpened",
                                      "synthesize16 sharpened", "synthesize prop", "synthesize16 prop",
-                                     "synthesize prop sharpened", "synthesize16 prop sharpened", "source copy", "output copy",
+                                     "synthesize prop sharpened", "synthesize16 prop sharpened", "implicit stereo cost",
+                                     "implicit stereo", "implicit stereo check", "implicit parallax cost",
+                                     "implicit parallax box", "implicit fuse", "synthesize layers",
+                                     "synthesize16 layers", "source copy", "output copy",
                                      "hardware wait", "compose", "flow merge"};
 static_assert(std::size(kProfileNames) == kFrameGenPassCount + 5, "a name per profiled category");
 
@@ -3149,37 +3243,49 @@ Pixels ComposeReference(const LinearImage& periphery, const LinearImage& focus, 
                         FrameGenExtent output) {
     Pixels pixels(std::size_t{output.width} * output.height);
     const auto& rect = c.fov_current;
-    for (std::uint32_t y = 0; y < output.height; ++y) {
-        for (std::uint32_t x = 0; x < output.width; ++x) {
-            const float u = (x + 0.5f) / output.width, v = (y + 0.5f) / output.height;
-            std::array<float, 3> composed = periphery.Sample(u, v);
-            const float alpha = ComposeAlpha(c, u, v);
-            if (alpha >= 0.0f) {
-                const float fu = std::clamp((u - rect[0]) / std::max(rect[2] - rect[0], 0.0001f), 0.0f, 1.0f);
-                const float fv = std::clamp((v - rect[1]) / std::max(rect[3] - rect[1], 0.0001f), 0.0f, 1.0f);
-                std::array<float, 3> sample = focus.Sample(fu, fv);
-                const float sharpen = std::clamp(c.fov_previous[2], 0.0f, 1.0f) * alpha;
-                if (sharpen > 0.001f) {
-                    const float ox = c.rot0[2], oy = c.rot0[3];
-                    auto tap = [&](float du, float dv) {
-                        return focus.Sample(std::clamp(fu + du, 0.0f, 1.0f), std::clamp(fv + dv, 0.0f, 1.0f));
-                    };
-                    const auto n = tap(0.0f, -oy), s = tap(0.0f, oy), e = tap(ox, 0.0f), w = tap(-ox, 0.0f);
-                    for (int k = 0; k < 3; ++k) {
-                        const float average = (n[k] + s[k] + e[k] + w[k]) * 0.25f;
-                        const float low = std::min({sample[k], n[k], s[k], e[k], w[k]});
-                        const float high = std::max({sample[k], n[k], s[k], e[k], w[k]});
-                        const float range = std::max(high - low, 1.0f / 255.0f);
-                        sample[k] = std::clamp(sample[k] + std::clamp((sample[k] - average) * (sharpen * 2.0f),
-                                                                      -range * 0.5f, range * 0.5f),
-                                               0.0f, 1.0f);
+    // Rows in turn across threads: each pixel is written once and read nowhere else, so the image is the same as
+    // one thread's (a replay composes eyes of tens of millions of pixels).
+    auto rows = [&](std::uint32_t first, std::uint32_t step) {
+        for (std::uint32_t y = first; y < output.height; y += step) {
+            for (std::uint32_t x = 0; x < output.width; ++x) {
+                const float u = (x + 0.5f) / output.width, v = (y + 0.5f) / output.height;
+                std::array<float, 3> composed = periphery.Sample(u, v);
+                const float alpha = ComposeAlpha(c, u, v);
+                if (alpha >= 0.0f) {
+                    const float fu = std::clamp((u - rect[0]) / std::max(rect[2] - rect[0], 0.0001f), 0.0f, 1.0f);
+                    const float fv = std::clamp((v - rect[1]) / std::max(rect[3] - rect[1], 0.0001f), 0.0f, 1.0f);
+                    std::array<float, 3> sample = focus.Sample(fu, fv);
+                    const float sharpen = std::clamp(c.fov_previous[2], 0.0f, 1.0f) * alpha;
+                    if (sharpen > 0.001f) {
+                        const float ox = c.rot0[2], oy = c.rot0[3];
+                        auto tap = [&](float du, float dv) {
+                            return focus.Sample(std::clamp(fu + du, 0.0f, 1.0f), std::clamp(fv + dv, 0.0f, 1.0f));
+                        };
+                        const auto n = tap(0.0f, -oy), s = tap(0.0f, oy), e = tap(ox, 0.0f), w = tap(-ox, 0.0f);
+                        for (int k = 0; k < 3; ++k) {
+                            const float average = (n[k] + s[k] + e[k] + w[k]) * 0.25f;
+                            const float low = std::min({sample[k], n[k], s[k], e[k], w[k]});
+                            const float high = std::max({sample[k], n[k], s[k], e[k], w[k]});
+                            const float range = std::max(high - low, 1.0f / 255.0f);
+                            sample[k] = std::clamp(sample[k] + std::clamp((sample[k] - average) * (sharpen * 2.0f),
+                                                                          -range * 0.5f, range * 0.5f),
+                                                   0.0f, 1.0f);
+                        }
                     }
+                    for (int k = 0; k < 3; ++k) composed[k] += (sample[k] - composed[k]) * alpha;
                 }
-                for (int k = 0; k < 3; ++k) composed[k] += (sample[k] - composed[k]) * alpha;
+                pixels[std::size_t{y} * output.width + x] =
+                    Pack(LinearToSrgb(composed[0]), LinearToSrgb(composed[1]), LinearToSrgb(composed[2]));
             }
-            pixels[std::size_t{y} * output.width + x] =
-                Pack(LinearToSrgb(composed[0]), LinearToSrgb(composed[1]), LinearToSrgb(composed[2]));
         }
+    };
+    const std::uint32_t threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    for (std::uint32_t thread = 0; thread < threads; ++thread) {
+        workers.emplace_back(rows, thread, threads);
+    }
+    for (auto& worker : workers) {
+        worker.join();
     }
     return pixels;
 }
@@ -4066,6 +4172,215 @@ int RunQuadViews(Harness& harness) {
             }
         }
         gpu->SetHardwareAtlas(true);
+
+        // Sharpening & Color on the eyes composed from quad views
+        // (FrameGenTuning::color): the one place Frame Generation gives the
+        // color itself, as the layer's pass leaves the four views it claims
+        // alone. The real frame's refresh and a generated frame alike carry
+        // what the layer's own pass gives a frame (on the stored,
+        // display-encoded values), once; without a color the eyes are as
+        // before, also right after colored ones.
+        if (gpu->AppliesOutputColor()) {
+            PostFxConstants color_constants;
+            color_constants.gain[0] = 1.2f;
+            color_constants.gain[1] = 0.9f;
+            color_constants.gain[2] = 0.7f;
+            color_constants.contrast = 1.3f;
+            color_constants.brightness = 0.04f;
+            color_constants.saturation = 1.4f;
+            const auto colored_reference = [&](const Pixels& plain) {
+                Pixels expected(plain.size());
+                for (std::size_t i = 0; i < plain.size(); ++i) {
+                    float rgb[3];
+                    for (int c = 0; c < 3; ++c) rgb[c] = static_cast<float>((plain[i] >> (8 * c)) & 255) / 255.0f;
+                    PostFxApplyColor(color_constants, rgb);
+                    std::uint32_t texel = plain[i] & 0xff000000u;
+                    for (int c = 0; c < 3; ++c) {
+                        texel |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f)) << (8 * c);
+                    }
+                    expected[i] = texel;
+                }
+                return expected;
+            };
+            FrameGenTuning plain_tuning;
+            plain_tuning.mode = FrameGenSynthesisMode::kInterpolate;
+            plain_tuning.cover = true;
+            FrameGenTuning colored_tuning = plain_tuning;
+            colored_tuning.color = MakeFrameGenColor(color_constants);
+            // The same two real frames composed: the newer one's own refresh
+            // and the frame halfway to it.
+            struct Eyes {
+                std::array<Pixels, 2> exact;
+                std::array<Pixels, 2> half;
+            };
+            std::function<QuadScene(float)> scene_at = moving;
+            const auto composed = [&](const FrameGenTuning& with) {
+                gpu->ResetHistory();
+                const QuadFrame a = analyze(*gpu, 0, views, nullptr, scene_at(0.0f), with, 25.0, 0.0, true);
+                const QuadFrame b = analyze(*gpu, 1, views, &a, scene_at(1.0f), with, 25.0, 0.0, true);
+                Eyes eyes;
+                eyes.exact = generate(*gpu, b, FrameGenSynthesisMode::kInterpolate, 1.0f, b.composition);
+                eyes.half = generate(*gpu, b, FrameGenSynthesisMode::kInterpolate, 0.5f, b.composition);
+                return eyes;
+            };
+            const std::uint64_t colored_before = gpu->ColoredDrawsForTest();
+            const Eyes plain = composed(plain_tuning);
+            Check(gpu->ColoredDrawsForTest() == colored_before,
+                  harness.name + " quad views composed without a color were drawn with one");
+            const Eyes colored = composed(colored_tuning);
+            Check(gpu->ColoredDrawsForTest() > colored_before,
+                  harness.name + " quad views composed with a color were not drawn with it");
+            double exact_error = 0.0, half_error = 0.0, changed = 0.0;
+            for (std::size_t eye = 0; eye < 2; ++eye) {
+                exact_error = std::max(exact_error, Compare(colored.exact[eye], colored_reference(plain.exact[eye]), output, path).mean);
+                half_error = std::max(half_error, Compare(colored.half[eye], colored_reference(plain.half[eye]), output, path).mean);
+                changed = std::max(changed, Compare(colored.exact[eye], plain.exact[eye], output, path).mean);
+            }
+            std::cout << harness.name << " quad views output color: real frame's eyes " << exact_error
+                      << ", generated frame's " << half_error << " from the reference; changed by " << changed << std::endl;
+            Check(exact_error < 0.004,
+                  harness.name + " a real frame's composed eyes do not have the color the layer's pass gives");
+            Check(half_error < 0.004,
+                  harness.name + " a generated frame's composed eyes do not have the color the real frame's have");
+            Check(changed > 0.02, harness.name + " the color settings change nothing of the composed eyes");
+            const std::uint64_t colored_after = gpu->ColoredDrawsForTest();
+            const Eyes again = composed(plain_tuning);
+            Check(gpu->ColoredDrawsForTest() == colored_after &&
+                      Compare(again.exact[0], plain.exact[0], output, path).max == 0 &&
+                      Compare(again.exact[1], plain.exact[1], output, path).max == 0,
+                  harness.name + " composed eyes without a color kept the last frame's");
+
+            // Sharpening & Color's sharpening on the eyes composed from quad
+            // views (FrameGenColor::sharpen_peak): what the layer's pass
+            // gives an eye its own compositor composed, on the composed eye
+            // (its linear values, the neighbours kept inside the eye), before
+            // the color. The reference is that pass's math on the eyes
+            // composed without it; the real frame's refresh and a generated
+            // frame get the same, once, across the seam of the two views too.
+            // The scenery carries mid-grey cells with hard edges a few pixels
+            // apart, which sharpening changes by far more than a stored step.
+            scene_at = [&](float t) {
+                const QuadScene scene = moving(t);
+                return QuadScene([=](float tx, float ty) {
+                    QuadColor color = scene(tx, ty);
+                    const float cell = std::sin(tx * 157.0f) * std::sin(ty * 157.0f) > 0.0f ? 0.42f : 0.18f;
+                    for (int c = 0; c < 3; ++c) color[c] = 0.4f * color[c] + cell;
+                    return color;
+                });
+            };
+            const Eyes crisp = composed(plain_tuning);
+            const Eyes crisp_colored = composed(colored_tuning);
+            const auto everywhere = [](std::uint32_t, std::uint32_t) { return true; };
+            const auto processed_reference = [&](const Pixels& plain_eye, const PostFxConstants& constants) {
+                Pixels expected(plain_eye.size());
+                const auto linear = [&](std::int64_t x, std::int64_t y, float rgb[3]) {
+                    x = std::clamp<std::int64_t>(x, 0, output.width - 1);
+                    y = std::clamp<std::int64_t>(y, 0, output.height - 1);
+                    const std::uint32_t texel = plain_eye[static_cast<std::size_t>(y) * output.width + static_cast<std::size_t>(x)];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] = PostFxSrgbDecode(static_cast<float>((texel >> (8 * c)) & 255) / 255.0f);
+                    }
+                };
+                for (std::uint32_t y = 0; y < output.height; ++y) {
+                    for (std::uint32_t x = 0; x < output.width; ++x) {
+                        float center[3], north[3], west[3], east[3], south[3], rgb[3];
+                        linear(x, y, center);
+                        linear(x, std::int64_t{y} - 1, north);
+                        linear(std::int64_t{x} - 1, y, west);
+                        linear(std::int64_t{x} + 1, y, east);
+                        linear(x, std::int64_t{y} + 1, south);
+                        PostFxApplySharpen(constants.sharpness, center, north, west, east, south, rgb);
+                        for (int c = 0; c < 3; ++c) rgb[c] = PostFxSrgbEncode(rgb[c]);
+                        if (PostFxHasColor(constants)) PostFxApplyColor(constants, rgb);
+                        std::uint32_t texel = plain_eye[std::size_t{y} * output.width + x] & 0xff000000u;
+                        for (int c = 0; c < 3; ++c) {
+                            texel |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f)) << (8 * c);
+                        }
+                        expected[std::size_t{y} * output.width + x] = texel;
+                    }
+                }
+                return expected;
+            };
+            // How strongly neighbouring pixels differ: what sharpening raises.
+            const auto detail = [&](const Pixels& eye) {
+                double sum = 0.0;
+                for (std::uint32_t y = 0; y < output.height; ++y) {
+                    for (std::uint32_t x = 0; x + 1 < output.width; ++x) {
+                        const std::uint32_t p = eye[std::size_t{y} * output.width + x], q = eye[std::size_t{y} * output.width + x + 1];
+                        for (int c = 0; c < 3; ++c) {
+                            sum += std::abs(static_cast<int>((p >> (8 * c)) & 255) - static_cast<int>((q >> (8 * c)) & 255));
+                        }
+                    }
+                }
+                return sum;
+            };
+            PostFxConstants sharpen_constants;
+            sharpen_constants.sharpness = 1.0f;
+            PostFxConstants both_constants = color_constants;
+            both_constants.sharpness = 1.0f;
+            FrameGenTuning sharpened_tuning = plain_tuning, both_tuning = plain_tuning, off_tuning = plain_tuning;
+            sharpened_tuning.color = MakeFrameGenColor(sharpen_constants);
+            both_tuning.color = MakeFrameGenColor(both_constants);
+            PostFxConstants off_constants = color_constants;
+            off_constants.sharpness = 0.0f;
+            off_tuning.color = MakeFrameGenColor(off_constants);
+            Check(!sharpened_tuning.color.active && sharpened_tuning.color.sharpen_peak < 0.0f &&
+                      off_tuning.color.sharpen_peak == 0.0f,
+                  harness.name + " the sharpening's weight is not carried as set");
+            const std::uint64_t sharpened_before = gpu->SharpenedDrawsForTest();
+            const Eyes color_alone = composed(off_tuning);
+            Check(gpu->SharpenedDrawsForTest() == sharpened_before,
+                  harness.name + " quad views composed with sharpness 0 were drawn with sharpening");
+            for (std::size_t eye = 0; eye < 2; ++eye) {
+                Check(Compare(color_alone.exact[eye], crisp_colored.exact[eye], output, everywhere).max == 0 &&
+                          Compare(color_alone.half[eye], crisp_colored.half[eye], output, everywhere).max == 0,
+                      harness.name + " sharpness 0 changes the composed eyes");
+            }
+            const std::uint64_t colored_alone = gpu->ColoredDrawsForTest();
+            const Eyes sharpened = composed(sharpened_tuning);
+            Check(gpu->SharpenedDrawsForTest() > sharpened_before && gpu->ColoredDrawsForTest() == colored_alone,
+                  harness.name + " quad views composed with sharpening alone were not drawn with it, or with a color");
+            const Eyes both = composed(both_tuning);
+            double sharp_exact = 0.0, sharp_half = 0.0, both_exact = 0.0, both_half = 0.0, sharp_changed = 1.0;
+            int sharp_max = 0;
+            double raised = 10.0;
+            for (std::size_t eye = 0; eye < 2; ++eye) {
+                const Difference exact =
+                    Compare(sharpened.exact[eye], processed_reference(crisp.exact[eye], sharpen_constants), output, everywhere);
+                const Difference half =
+                    Compare(sharpened.half[eye], processed_reference(crisp.half[eye], sharpen_constants), output, everywhere);
+                sharp_exact = std::max(sharp_exact, exact.mean);
+                sharp_half = std::max(sharp_half, half.mean);
+                sharp_max = std::max({sharp_max, exact.max, half.max});
+                both_exact = std::max(both_exact, Compare(both.exact[eye], processed_reference(crisp.exact[eye], both_constants),
+                                                          output, everywhere).mean);
+                both_half = std::max(both_half, Compare(both.half[eye], processed_reference(crisp.half[eye], both_constants),
+                                                        output, everywhere).mean);
+                sharp_changed = std::min({sharp_changed, Compare(sharpened.exact[eye], crisp.exact[eye], output, everywhere).mean,
+                                          Compare(sharpened.half[eye], crisp.half[eye], output, everywhere).mean});
+                raised = std::min({raised, detail(sharpened.exact[eye]) / std::max(detail(crisp.exact[eye]), 1.0),
+                                   detail(sharpened.half[eye]) / std::max(detail(crisp.half[eye]), 1.0)});
+            }
+            std::cout << harness.name << " quad views output sharpening: real frame's eyes " << sharp_exact
+                      << ", generated frame's " << sharp_half << " from the reference (largest " << sharp_max
+                      << "); with the color " << both_exact << " and " << both_half << "; changed by " << sharp_changed
+                      << ", detail raised " << raised << "x" << std::endl;
+            Check(sharp_exact < 0.005 && sharp_max <= 6,
+                  harness.name + " a real frame's composed eyes are not sharpened as the layer's pass sharpens an eye");
+            Check(sharp_half < 0.005,
+                  harness.name + " a generated frame's composed eyes are not sharpened as the real frame's are");
+            Check(both_exact < 0.006 && both_half < 0.006,
+                  harness.name + " composed eyes with sharpening and color do not have the sharpening, then the color");
+            Check(sharp_changed > 4.0 * std::max(sharp_exact, sharp_half) && raised > 1.15,
+                  harness.name + " the sharpening changes too little of the composed eyes");
+            const std::uint64_t sharpened_after = gpu->SharpenedDrawsForTest();
+            const Eyes unsharpened = composed(plain_tuning);
+            Check(gpu->SharpenedDrawsForTest() == sharpened_after &&
+                      Compare(unsharpened.exact[0], crisp.exact[0], output, everywhere).max == 0 &&
+                      Compare(unsharpened.half[1], crisp.half[1], output, everywhere).max == 0,
+                  harness.name + " composed eyes without sharpening kept the last frame's");
+            gpu->ResetHistory();
+        }
 
         // The atlas' match that never finishes: the watchdog releases the
         // queue waiting for it, the hardware is not used again, and block
@@ -5729,6 +6044,9 @@ void PrintWorkingMemory(const FrameGenGpu& gpu) {
 // composed into two eyes of 6864x6908 (no depth: DCS sends none). Per real
 // frame its analysis (four views, the flow merge) and the compose of its own
 // refresh; per generated frame the four views' frames and the compose.
+// FG_PROFILE_QUAD_SIZE=pw,ph,fw,fh,ow,oh: other sizes (the peripheral views,
+// the focus views, the composed eyes). FG_PROFILE_SHARPNESS=0-100 and
+// FG_PROFILE_SATURATION=0-100: Sharpening & Color on the composed eyes.
 int RunQuadProfile(Harness& harness, const char* const* names, std::size_t name_count) {
     std::string error;
     auto gpu = CreateFrameGenGpu(harness.binding, error);
@@ -5737,7 +6055,21 @@ int RunQuadProfile(Harness& harness, const char* const* names, std::size_t name_
     Check(gpu->SupportsComposition(), harness.name + " composes quad views (just in time)");
     gpu->SetProfiling(true);
     const std::int64_t output_format = gpu->OutputFormats(FrameGenOutputKind::kSrgb8).front();
-    const FrameGenExtent periphery_extent{2184, 2200}, focus_extent{2748, 2764}, output{6864, 6908};
+    FrameGenExtent periphery_extent{2184, 2200}, focus_extent{2748, 2764}, output{6864, 6908};
+    if (const char* size = std::getenv("FG_PROFILE_QUAD_SIZE")) {
+        unsigned values[6]{};
+        Check(std::sscanf(size, "%u,%u,%u,%u,%u,%u", &values[0], &values[1], &values[2], &values[3], &values[4],
+                          &values[5]) == 6 &&
+                  std::all_of(std::begin(values), std::end(values), [](unsigned v) { return v >= 16 && v <= 16384; }),
+              "FG_PROFILE_QUAD_SIZE is six sizes: pw,ph,fw,fh,ow,oh");
+        periphery_extent = {values[0], values[1]};
+        focus_extent = {values[2], values[3]};
+        output = {values[4], values[5]};
+    }
+    ImageSettings image_settings;
+    if (const char* sharpness = std::getenv("FG_PROFILE_SHARPNESS")) image_settings.sharpness = std::atof(sharpness);
+    if (const char* saturation = std::getenv("FG_PROFILE_SATURATION")) image_settings.saturation = std::atof(saturation);
+    const FrameGenColor output_color = MakeFrameGenColor(MakePostFxConstants(image_settings));
     const float outer = 2.0f, inner = 1.26f, vertical = 1.64f, half_ipd = 0.0336f;
     std::array<QuadView, 4> views{};
     views[0] = {{-outer, inner, vertical, -vertical}, periphery_extent};
@@ -5750,6 +6082,9 @@ int RunQuadProfile(Harness& harness, const char* const* names, std::size_t name_
     std::printf("Profiling quad views: 2x %ux%u + 2x %ux%u composed into 2x %ux%u, just in time; rendering test frames...\n",
                 periphery_extent.width, periphery_extent.height, focus_extent.width, focus_extent.height, output.width,
                 output.height);
+    std::printf("Sharpening & Color on the composed eyes: sharpening %s (weight %.4f), color %s\n",
+                output_color.sharpen_peak < 0.0f ? "on" : "off", output_color.sharpen_peak,
+                output_color.active ? "on" : "off");
     std::array<XrSwapchain, 4> sources{};
     for (std::size_t i = 0; i < 4; ++i) {
         sources[i] = reinterpret_cast<XrSwapchain>(0x61 + i);
@@ -5878,6 +6213,7 @@ int RunQuadProfile(Harness& harness, const char* const* names, std::size_t name_
         tuning.quality = config == 1 ? FrameGenFlowQuality::kQuality : FrameGenFlowQuality::kBalanced;
         tuning.hardware_flow = config == 2;
         tuning.mode = interpolate ? FrameGenSynthesisMode::kInterpolate : FrameGenSynthesisMode::kExtrapolate;
+        tuning.color = output_color;
         gpu->ResetHistory();
         std::vector<double> analysis_sums, exact_sums, generated_sums;
         double analysis_total = 0.0, exact_total = 0.0, generated_total = 0.0;
@@ -6145,7 +6481,11 @@ int RunProfile(Harness& harness) {
             view.request.output = FrameGenOutputKind::kSrgb8;
             view.request.synthesize = true;
             view.request.temporal = true;
-            view.request.depth = true;
+            // FG_PROFILE_NODEPTH=1: the frames measured without depth, as a
+            // game that submits none (with VECTORXR_FRAMEGEN_DEPTH_IMPLICIT=1
+            // the implicit near mask's passes are timed).
+            const bool no_depth = std::getenv("FG_PROFILE_NODEPTH") && std::string(std::getenv("FG_PROFILE_NODEPTH")) == "1";
+            view.request.depth = !no_depth;
             // The head moving 2 cm per real frame (a fast turn; FG_PROFILE_EYE_MM
             // sets it): generated frames follow the eye.
             const char* eye_mm = std::getenv("FG_PROFILE_EYE_MM");
@@ -6156,6 +6496,13 @@ int RunProfile(Harness& harness) {
                 geometry->angle_up = std::atan(vertical);
                 geometry->angle_down = -std::atan(vertical);
                 geometry->position = {head, 0, 0};
+            }
+            // Without depth, the head has moved FG_PROFILE_HEAD_MM (5) to the
+            // right since the previous frame, so the mask's parallax sweep has
+            // something to sweep.
+            if (no_depth) {
+                const char* head_mm = std::getenv("FG_PROFILE_HEAD_MM");
+                view.request.previous.position[0] -= (head_mm ? static_cast<float>(std::atof(head_mm)) : 5.0f) / 1000.0f;
             }
             // With FG_PROFILE_MV, Observe takes each frame's evidence (stage 3).
             view.request.engine_motion = view.request.engine_calibrate = engine;
@@ -6451,7 +6798,9 @@ int RunProfile(Harness& harness) {
                                                 FrameGenPass::kSynthesizeFloat16Sharpen, FrameGenPass::kSynthesizeUnorm8Prop,
                                                 FrameGenPass::kSynthesizeFloat16Prop,
                                                 FrameGenPass::kSynthesizeUnorm8PropSharpen,
-                                                FrameGenPass::kSynthesizeFloat16PropSharpen}) {
+                                                FrameGenPass::kSynthesizeFloat16PropSharpen,
+                                                FrameGenPass::kSynthesizeUnorm8Layers,
+                                                FrameGenPass::kSynthesizeFloat16Layers}) {
                     const auto index = static_cast<std::size_t>(pass);
                     synthesis_ms += index < sums.size() ? sums[index] / samples / written : 0.0;
                 }
@@ -6550,6 +6899,21 @@ int RunProfile(Harness& harness) {
 // fine detail against the truth as rendered and the newest frame, residual
 // shifts, the luma pair's residual, the flow by band, the eye-shift map
 // against the CPU's.
+// FG_REPLAY_FLOW_DIR=<directory> (with FG_REPLAY_MODE=interpolate; research):
+// each generated frame k's motion comes from vectors read there instead of
+// the optical flow hardware, which measures only the settling passes
+// (FrameGenGpu::SetHardwareFlowForTest): per view
+//   frame-<k>-view<v>-flow-s10.5-<W>x<H>x2.i16     between the images the
+//       hardware is given (the previous frame turned to the newest's view), or
+//   frame-<k>-view<v>-rawflow-s10.5-<W>x<H>x2.i16  between frames k + 1 and
+//       k - 1 as rendered,
+// int16 x and y per cell of four half-resolution texels row by row, S10.5
+// half-resolution pixels from frame k + 1 to frame k - 1, W x H the
+// hardware's vector image. A frame and view with neither file, both, or the
+// wrong size fails the replay. FG_REPLAY_FLOW_DUMP=1 (with an output
+// directory and the hardware's flow) writes the hardware's own vectors of
+// each frame and view under those names, so a replay reading them back
+// writes the same frames ("Output hash").
 // With FG_REPLAY_CROP the crops include the aligned truth and four times
 // the difference from it. Each frame written and the resolved depth read
 // with it are hashed ("frame k view v hash", and all of them in "Output
@@ -6728,6 +7092,41 @@ bool LoadReplayFrame(const std::string& directory, ReplayFrame& frame) {
         frame.previous_record = before.empty() ? 0 : std::stoull(before[0]);
     }
     return ok;
+}
+
+// The composition a quad views capture's frame.txt ends with (the layer's compose of each eye, as the presenter
+// held it for that frame): `composition <width> <height> eyes <n>`, then per eye `eye <peripheral> <focus> rect
+// <left> <top> <right> <bottom> feather <x> <y> sharpen <s> texel <x> <y> pixel <x> <y>`. None for a stereo
+// capture or one made before the lines were written.
+std::optional<FrameGenComposition> LoadReplayComposition(const std::string& directory) {
+    std::FILE* file = std::fopen((directory + "/frame.txt").c_str(), "r");
+    if (!file) return std::nullopt;
+    std::optional<FrameGenComposition> result;
+    char line[512];
+    std::size_t expected = 0;
+    while (std::fgets(line, sizeof(line), file)) {
+        unsigned width = 0, height = 0;
+        std::size_t count = 0;
+        if (std::sscanf(line, "composition %u %u eyes %zu", &width, &height, &count) == 3) {
+            result = FrameGenComposition{};
+            result->output = {width, height};
+            expected = count;
+            continue;
+        }
+        FrameGenComposeEye eye;
+        unsigned index = 0;
+        if (result && std::sscanf(line,
+                                  "eye %u %u rect %f %f %f %f feather %f %f sharpen %f texel %f %f pixel %f %f", &index,
+                                  &eye.focus, &eye.focus_rect[0], &eye.focus_rect[1], &eye.focus_rect[2],
+                                  &eye.focus_rect[3], &eye.feather[0], &eye.feather[1], &eye.sharpen, &eye.focus_texel[0],
+                                  &eye.focus_texel[1], &eye.output_pixel_in_focus[0], &eye.output_pixel_in_focus[1]) == 13) {
+            eye.peripheral = index;
+            result->eyes.push_back(eye);
+        }
+    }
+    std::fclose(file);
+    if (result && result->eyes.size() != expected) return std::nullopt;
+    return result;
 }
 
 // Half-resolution binary PPM of an RGBA image (2x2 box filter).
@@ -8433,7 +8832,11 @@ int RunReplay(Harness& harness) {
         return std::string(value ? value : "");
     };
     const std::string quality = env("FG_REPLAY_QUALITY");
-    const bool hardware = env("FG_REPLAY_HARDWARE") == "1";
+    // FG_REPLAY_FLOW_DIR: the hardware's flow, its vectors read from there
+    // for the frames measured; FG_REPLAY_FLOW_DUMP=1 writes the hardware's.
+    const std::string flow_directory = env("FG_REPLAY_FLOW_DIR");
+    const bool flow_dump = env("FG_REPLAY_FLOW_DUMP") == "1";
+    const bool hardware = env("FG_REPLAY_HARDWARE") == "1" || !flow_directory.empty();
     const bool no_shift = env("FG_REPLAY_NOSHIFT") == "1";
     const bool no_depth = env("FG_REPLAY_NODEPTH") == "1";
     const bool predict = env("FG_REPLAY_PREDICT") == "1";
@@ -8443,6 +8846,41 @@ int RunReplay(Harness& harness) {
     const bool delta_pairs = env("FG_REPLAY_DELTA_PAIRS") == "still";
     std::size_t paired_still = 0; // views given a still appSpaceDeltaPose by FG_REPLAY_DELTA_PAIRS
     const std::string jit_variant = env("FG_REPLAY_JIT");
+    // FG_REPLAY_COMPOSE=1 (research; a quad views capture whose frame.txt carries the composition, with
+    // FG_REPLAY_JIT=own): the four views generated and composed into the two eyes as the layer composes them live
+    // (the presenter's SynthesizeComposed, the analyses given the composition so the periphery's and the focus's
+    // flows merge), instead of each view generated alone. The truth is each view's real frame turned to the
+    // generated frame's pose, composed by the same compose on the CPU (ComposeReference), so the composed eye is
+    // scored with the focus rectangle, its feather and the sharpening in it. Pictures:
+    // frame-<k>-eye<e>-{generated,truth}.ppm; the log's "Composed bands" line.
+    const bool compose = env("FG_REPLAY_COMPOSE") == "1";
+    std::vector<FrameGenComposition> compositions;
+    std::vector<XrSwapchain> eye_chains;
+    std::vector<FrameGenImage> eye_images;
+    if (compose) {
+        Check(view_count == 4 && !jit_variant.empty(), "replay: FG_REPLAY_COMPOSE=1 needs four views and FG_REPLAY_JIT=own");
+        for (std::size_t k = 0; k < frames.size(); ++k) {
+            std::optional<FrameGenComposition> loaded = LoadReplayComposition(g_replay_directory + "/frame-" + std::to_string(k));
+            Check(loaded && loaded->eyes.size() == 2 && loaded->eyes[0].focus < view_count && loaded->eyes[1].focus < view_count,
+                  "replay: FG_REPLAY_COMPOSE=1 needs the composition lines in frame " + std::to_string(k) + "'s frame.txt");
+            Check(compositions.empty() || (loaded->output.width == compositions[0].output.width &&
+                                           loaded->output.height == compositions[0].output.height),
+                  "replay: the composed eye changes size between frames");
+            compositions.push_back(*loaded);
+        }
+        for (std::size_t e = 0; e < 2; ++e) {
+            const XrSwapchain chain = reinterpret_cast<XrSwapchain>(0x380 + e);
+            g_swapchains[chain] = {harness.create(compositions[0].output.width, compositions[0].output.height)};
+            Check(gpu->Track(chain, EnumerateImages, error), error);
+            eye_chains.push_back(chain);
+            eye_images.push_back({chain, 0, 0,
+                                  {{0, 0}, {static_cast<int>(compositions[0].output.width),
+                                            static_cast<int>(compositions[0].output.height)}},
+                                  output_format});
+        }
+        std::printf("Composed eyes (FG_REPLAY_COMPOSE=1): 2 x %ux%u from four views\n", compositions[0].output.width,
+                    compositions[0].output.height);
+    }
     std::optional<std::array<int, 4>> crop;
     if (std::array<int, 4> box{}; std::sscanf(env("FG_REPLAY_CROP").c_str(), "%d,%d,%d,%d", &box[0], &box[1], &box[2], &box[3]) == 4) {
         crop = box;
@@ -8491,6 +8929,15 @@ int RunReplay(Harness& harness) {
     // and at live fractions always.
     const std::string jit = jit_variant.empty() && live_fractions ? std::string("own") : jit_variant;
     Check(!interpolate || jit.rfind("stale", 0) != 0, "replay: the stale variants of FG_REPLAY_JIT extrapolate");
+    Check(flow_directory.empty() || (interpolate && !live_fractions && env("FG_REPLAY_HARDWARE") != "capture"),
+          "replay: FG_REPLAY_FLOW_DIR needs FG_REPLAY_MODE=interpolate, without FG_REPLAY_FRACTIONS or "
+          "FG_REPLAY_HARDWARE=capture");
+    Check(!flow_dump || (hardware && flow_directory.empty() && !g_replay_output.empty()),
+          "replay: FG_REPLAY_FLOW_DUMP=1 needs FG_REPLAY_HARDWARE=1 and an output directory, without FG_REPLAY_FLOW_DIR");
+    // The generated frame whose vectors the next execute reads from
+    // FG_REPLAY_FLOW_DIR (set right before the pair's second frame).
+    std::optional<std::size_t> supplied_frame;
+    std::size_t supplied_views = 0;
     // The new measures (ReplayMeasures); FG_REPLAY_MEASURES=0 leaves them out.
     const bool measuring = env("FG_REPLAY_MEASURES") != "0";
     std::uint32_t shading_tile = 0;
@@ -8678,6 +9125,7 @@ int RunReplay(Harness& harness) {
         FrameGenTuning tuning = frame.tuning;
         tuning.mode = mode;
         tuning.analyze_only = analyze_only;
+        tuning.composition = compose && analyze_only ? &compositions[k] : nullptr;
         // Analyzed for interpolating just in time, the flow is filtered for
         // cover frames too, as the presenter asks.
         tuning.cover = analyze_only && mode == FrameGenSynthesisMode::kInterpolate;
@@ -8824,6 +9272,25 @@ int RunReplay(Harness& harness) {
                 }
             }
         }
+        // FG_REPLAY_FLOW_DIR: this pair's vectors, in place of the hardware's.
+        for (std::size_t v = 0; v < view_count && supplied_frame; ++v) {
+            const FrameGenExtent cells = FrameGenPyramid(views[v].request.extent)[kFrameGenHardwareFlowLevel];
+            const std::string stem = flow_directory + "/frame-" + std::to_string(*supplied_frame) + "-view" + std::to_string(v);
+            const std::string size = "-s10.5-" + std::to_string(cells.width) + "x" + std::to_string(cells.height) + "x2.i16";
+            const std::string packed = stem + "-flow" + size, raw = stem + "-rawflow" + size;
+            const bool has_packed = std::filesystem::exists(packed), has_raw = std::filesystem::exists(raw);
+            Check(has_packed != has_raw, "replay: FG_REPLAY_FLOW_DIR needs one of " + packed + " and " + raw);
+            const std::string& path = has_raw ? raw : packed;
+            std::vector<std::int16_t> xy(std::size_t{cells.width} * cells.height * 2);
+            std::ifstream file(path, std::ios::binary);
+            file.read(reinterpret_cast<char*>(xy.data()), static_cast<std::streamsize>(xy.size() * sizeof(std::int16_t)));
+            Check(static_cast<std::size_t>(file.gcount()) == xy.size() * sizeof(std::int16_t) && file.peek() == EOF,
+                  "replay: " + path + " does not hold " + std::to_string(cells.width) + "x" + std::to_string(cells.height) +
+                      " vectors");
+            Check(gpu->SetHardwareFlowForTest(v, xy, cells, has_raw), "replay: the backend did not take " + path);
+            ++supplied_views;
+        }
+        supplied_frame.reset();
         Check(gpu->Execute(views, tuning, result, error), "replay execute: " + error);
         // Stage 5: the labels of the measuring pass's frames whose views
         // merged the vectors in (FrameGenExecuteResult::merged; a frame
@@ -9042,6 +9509,24 @@ int RunReplay(Harness& harness) {
             const std::string prefix = g_replay_output + "/frame-" + std::to_string(k) + "-view" + std::to_string(v);
             if (!g_replay_output.empty() && v == 0 && !xy.empty()) {
                 WriteFloats(prefix + "-flow", xy, cells, 2);
+            }
+            // FG_REPLAY_FLOW_DUMP: the hardware's vectors for this frame, as
+            // FG_REPLAY_FLOW_DIR reads them.
+            if (flow_dump) {
+                std::vector<float> values;
+                FrameGenExtent extent{};
+                std::uint32_t channels = 0;
+                Check(gpu->ReadTexture(v, {FrameGenTextureKind::kHardwareFlow, 0}, values, extent, channels) && channels == 2,
+                      "replay: the hardware's vectors could not be read");
+                std::vector<std::int16_t> vectors(values.size());
+                std::transform(values.begin(), values.end(), vectors.begin(),
+                               [](float value) { return static_cast<std::int16_t>(value); });
+                const std::string path = prefix + (gpu->HardwareFlowAsRenderedForTest(v) ? "-rawflow" : "-flow") + "-s10.5-" +
+                                         std::to_string(extent.width) + "x" + std::to_string(extent.height) + "x2.i16";
+                std::ofstream file(path, std::ios::binary);
+                file.write(reinterpret_cast<const char*>(vectors.data()),
+                           static_cast<std::streamsize>(vectors.size() * sizeof(std::int16_t)));
+                Check(file.good(), "replay: " + path + " could not be written");
             }
             if (!g_replay_output.empty() && v == 0 && dump_maps) {
                 const std::pair<const char*, FrameGenTexture> maps[] = {
@@ -9264,10 +9749,64 @@ int RunReplay(Harness& harness) {
                 WriteCropPpm(prefix + "-crop-difference.ppm", difference, view.width, view.height, *crop, 3);
             }
             // Crops alone when cropping: whole frames are tens of MB each.
-            if (!g_replay_output.empty() && v == 0 && !crop) {
+            // FG_REPLAY_PICTURES=view0 keeps to the first view, as before the other views' pictures were written.
+            if (!g_replay_output.empty() && (v == 0 || env("FG_REPLAY_PICTURES") != "view0") && !crop) {
                 WriteHalfPpm(prefix + "-generated.ppm", generated, view.width, view.height);
                 WriteHalfPpm(prefix + "-truth.ppm", truth, view.width, view.height);
                 WriteHalfPpm(prefix + "-newest.ppm", frames[view_frame].views[v].color, view.width, view.height);
+            }
+        }
+    };
+    // FG_REPLAY_COMPOSE: the composed eyes just written, against the real frames' views turned to the pose of
+    // `view_frame` and composed on the CPU the same way. Bad pixels as the views': mean |dRGB| above 0.1 of full
+    // scale, over the pixels the turned truth covers.
+    std::uint64_t composed_hash = kReplayHashBasis;
+    double composed_bad = 0.0, composed_mean = 0.0;
+    std::size_t composed_eyes = 0;
+    auto evaluate_composed = [&](std::size_t k, std::size_t view_frame, std::size_t truth_frame) {
+        const FrameGenComposition& composition = compositions[view_frame];
+        std::vector<Pixels> truth_views(view_count);
+        for (std::size_t v = 0; v < view_count; ++v) {
+            std::vector<bool> valid;
+            truth_views[v] = TurnTo(frames[view_frame].views[v], frames[truth_frame].views[v], valid, cubic_truth);
+        }
+        for (std::size_t e = 0; e < composition.eyes.size(); ++e) {
+            const FrameGenComposeEye& eye = composition.eyes[e];
+            const ReplayView& periphery = frames[view_frame].views[eye.peripheral];
+            const ReplayView& focus = frames[view_frame].views[eye.focus];
+            const Pixels generated = harness.readback_sized(g_swapchains[eye_chains[e]][0]);
+            const Pixels truth =
+                ComposeReference(LinearImage(truth_views[eye.peripheral], {periphery.width, periphery.height}),
+                                 LinearImage(truth_views[eye.focus], {focus.width, focus.height}),
+                                 BuildFrameGenComposeConstants(eye, composition.output), composition.output);
+            Check(generated.size() == truth.size(), "replay: the composed eye and its truth differ in size");
+            std::size_t covered = 0, bad = 0;
+            double error_sum = 0.0;
+            for (std::size_t i = 0; i < generated.size(); ++i) {
+                if (truth[i] == 0xff000000u) continue;
+                double d = 0.0;
+                for (int c = 0; c < 3; ++c) {
+                    d += std::abs(static_cast<int>((generated[i] >> (8 * c)) & 255u) -
+                                  static_cast<int>((truth[i] >> (8 * c)) & 255u));
+                }
+                d /= 3.0 * 255.0;
+                ++covered;
+                bad += d > 0.1 ? 1 : 0;
+                error_sum += d;
+            }
+            const double bad_percent = covered ? 100.0 * static_cast<double>(bad) / static_cast<double>(covered) : 0.0;
+            const double mean = covered ? error_sum / static_cast<double>(covered) : 0.0;
+            composed_hash = ReplayHash(composed_hash, generated.data(), generated.size());
+            composed_bad += bad_percent;
+            composed_mean += mean;
+            ++composed_eyes;
+            std::printf("frame %zu eye %zu composed: generated %016llx, mean %.4f, %.2f%% bad (of %zu pixels the truth covers)\n",
+                        k, e, static_cast<unsigned long long>(ReplayHash(kReplayHashBasis, generated.data(), generated.size())),
+                        mean, bad_percent, covered);
+            if (!g_replay_output.empty()) {
+                const std::string prefix = g_replay_output + "/frame-" + std::to_string(k) + "-eye" + std::to_string(e);
+                WriteHalfPpm(prefix + "-generated.ppm", generated, composition.output.width, composition.output.height);
+                WriteHalfPpm(prefix + "-truth.ppm", truth, composition.output.width, composition.output.height);
             }
         }
     };
@@ -9351,9 +9890,18 @@ int RunReplay(Harness& harness) {
                     predict ? eye_motion(k - 1, k + 1, k + 1, 1.0f) : eye_motion(k, k + 1, k + 1, 1.0f - fraction);
                 gpu->ResetHistory();
                 execute(k - 1, std::nullopt, FrameGenSynthesisMode::kInterpolate, fraction, {}, result, true);
+                if (!flow_directory.empty()) supplied_frame = k;
                 execute(k + 1, k - 1, FrameGenSynthesisMode::kInterpolate, fraction, shifts, result, true);
                 const std::uint64_t id = result.frame;
                 Check(gpu->WaitIdle(), "replay: the analyses did not finish");
+                if (compose) {
+                    Check(gpu->SynthesizeComposed(id, FrameGenSynthesisMode::kInterpolate, fraction, compositions[k + 1],
+                                                  eye_images, error),
+                          "replay composing just in time: " + error);
+                    Check(gpu->WaitIdle(), "replay: the eyes were not written");
+                    evaluate_composed(k, k + 1, k);
+                    continue;
+                }
                 Check(gpu->Synthesize(id, FrameGenSynthesisMode::kInterpolate, fraction, jit_images(k + 1), error),
                       "replay interpolating just in time: " + error);
                 Check(gpu->WaitIdle(), "replay: the frame was not written");
@@ -9384,6 +9932,14 @@ int RunReplay(Harness& harness) {
                     ids[j] = result.frame;
                 }
                 Check(gpu->WaitIdle(), "replay: the analyses did not finish");
+                if (compose) {
+                    Check(gpu->SynthesizeComposed(ids[2], FrameGenSynthesisMode::kExtrapolate, fraction, compositions[k],
+                                                  eye_images, error),
+                          "replay composing just in time: " + error);
+                    Check(gpu->WaitIdle(), "replay: the eyes were not written");
+                    evaluate_composed(k, k, k + 1);
+                    continue;
+                }
                 const std::vector<FrameGenImage> images = jit_images(k);
                 const bool written =
                     jit.rfind("stale", 0) == 0
@@ -9407,6 +9963,7 @@ int RunReplay(Harness& harness) {
                 gpu->ResetHistory();
                 execute(k - 1, std::nullopt, FrameGenSynthesisMode::kInterpolate, fraction, {}, result);
                 const auto shifts = predict ? eye_shifts(k + 1, k - 1, 1.0f) : eye_shifts(k + 1, k, 1.0f - fraction);
+                if (!flow_directory.empty()) supplied_frame = k;
                 execute(k + 1, k - 1, FrameGenSynthesisMode::kInterpolate, fraction, shifts, result);
                 evaluate(k, k + 1, k, frames[k + 1].views[0].color, result, fraction, shifts, 1.0f - fraction,
                          {k - 1, k + 1});
@@ -9434,6 +9991,20 @@ int RunReplay(Harness& harness) {
             }
             execute(k, k > 0 ? std::optional<std::size_t>(k - 1) : std::nullopt, FrameGenSynthesisMode::kExtrapolate,
                     fraction, shifts, result);
+            // FG_REPLAY_DUMP: the implicit near mask (research,
+            // VECTORXR_FRAMEGEN_DEPTH_IMPLICIT) of every frame of the
+            // measuring pass, its last too, as its words' two halves.
+            if (measure && dump_maps && !g_replay_output.empty()) {
+                for (std::size_t v = 0; v < view_count; ++v) {
+                    std::vector<float> values;
+                    FrameGenExtent extent{};
+                    std::uint32_t channels = 0;
+                    if (gpu->ReadTexture(v, {FrameGenTextureKind::kImplicitNear, 0}, values, extent, channels)) {
+                        WriteFloats(g_replay_output + "/frame-" + std::to_string(k) + "-view" + std::to_string(v) + "-implicit",
+                                    values, extent, channels);
+                    }
+                }
+            }
             if (measure && k > 0 && has_target && !interpolate) {
                 // The frame went as far as its plan let it (one interval, or
                 // the reach where the engine motion map took every view), seen
@@ -9454,6 +10025,10 @@ int RunReplay(Harness& harness) {
     if (delta_pairs) {
         std::printf("Paired still appSpaceDeltaPose (FG_REPLAY_DELTA_PAIRS=still): %zu views\n", paired_still);
     }
+    if (!flow_directory.empty()) {
+        std::printf("Flow read from %s (FG_REPLAY_FLOW_DIR): %zu views' vectors in place of the hardware's\n",
+                    flow_directory.c_str(), supplied_views);
+    }
     if (reveal && reveal_sums.views) {
         const double n = static_cast<double>(reveal_sums.views);
         std::printf("Edge reveal: %zu views turned %.2f degrees on average to their truth's pose; %.2f%% of a view "
@@ -9464,6 +10039,11 @@ int RunReplay(Harness& harness) {
     }
     std::printf("Output hash: %zu frames written %016llx, %zu depth reads %016llx\n", hashed_frames,
                 static_cast<unsigned long long>(output_hash), hashed_depths, static_cast<unsigned long long>(depth_hash));
+    if (composed_eyes) {
+        std::printf("Composed bands over %zu eyes: all %.3f%% bad, mean %.4f (hash %016llx)\n", composed_eyes,
+                    composed_bad / static_cast<double>(composed_eyes), composed_mean / static_cast<double>(composed_eyes),
+                    static_cast<unsigned long long>(composed_hash));
+    }
     if (evaluated) {
         std::printf("Mean over %zu views: cockpit %.4f (%.2f%% bad), outside %.4f (%.2f%% bad), cockpit edges %.4f,"
                     " sharpness %.3f, vs newest %.3f\n",
@@ -10686,17 +11266,18 @@ void SubstitutionTest(ID3D12Device* device, ID3D12CommandQueue* game_queue) {
     };
 
     // The game's GPU is busy: its queue waits on a fence the test holds back.
+    // On a 3-image swapchain, Acquire keeps at most image_count - 1 (2) images
+    // acquired in the runtime while a release is held back (audit 2.3b).
     game_queue->Wait(busy.Get(), 1);
     frame(true, "first frame");
     Check(g_strict.calls == "aw", "substitution: a release waits for the game's GPU work on its image (" + g_strict.calls + ")");
     frame(true, "second frame");
-    frame(true, "third frame");
-    Check(g_strict.calls == "awaa",
+    Check(g_strict.calls == "awa",
           "substitution: waits behind a held-back release are held back with it (" + g_strict.calls + ")");
     const auto start = std::chrono::steady_clock::now();
-    frame(true, "fourth frame"); // all three images held, as the runtime sees it
-    Check(g_strict.calls == "awaarwa",
-          "substitution: an acquire the runtime could not serve gets the oldest release and the wait after it (" +
+    frame(true, "third frame"); // hits image_count - 1 (2) acquired in the runtime
+    Check(g_strict.calls == "awarwa",
+          "substitution: an acquire at image_count - 1 gets the oldest release and the wait after it (" +
               g_strict.calls + ")");
     Check(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(1000),
           "substitution: waiting for the oldest release is bounded");
@@ -10704,7 +11285,7 @@ void SubstitutionTest(ID3D12Device* device, ID3D12CommandQueue* game_queue) {
     Check(SUCCEEDED(busy->Signal(1)), "substitution: release the game's queue");
     finish_game_queue("the game's queue finishes");
     frame(true, "frame after the game's work ran");
-    Check(g_strict.calls.rfind("awaarwarwrwraw", 0) == 0,
+    Check(g_strict.calls.rfind("awarwarwraw", 0) == 0,
           "substitution: done calls go at the game's next call (" + g_strict.calls + ")");
     // A frame showing the swapchain: every release first; the game's next
     // waits (one per image) are its own again.
@@ -11138,6 +11719,357 @@ void AllocationFailureRecoveryTest(Harness& harness) {
         std::cout << "D3D12 allocation recovery stage " << stage << ": " << failures << " allocation faults checked\n";
     }
     g_swapchains.erase(source);
+}
+
+// E2-1: Mid-resize placed-resource allocation failure inside
+// EnsureSynthesisAliasHeap must leave existing cached half-resolution entries
+// intact so subsequent synthesis on the prior extent succeeds with zero D3D12
+// debug errors and identical pixels.
+void AliasHeapResizeFailurePreservesExisting(Harness& harness) {
+    if (!harness.upload_sized || !harness.readback_sized || !harness.create_depth_sized) return;
+    const XrSwapchain small_src = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20101});
+    const XrSwapchain large_src = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20102});
+    const XrSwapchain small_out = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20103});
+    const XrSwapchain large_out = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20104});
+    const XrSwapchain small_depth = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20105});
+    const XrSwapchain large_depth = reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20106});
+    auto make_pattern = [](std::uint32_t w, std::uint32_t h, int shift) {
+        Pixels px(std::size_t{w} * h);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::uint32_t sx = (x + static_cast<std::uint32_t>(shift)) % w;
+                const std::uint8_t r = static_cast<std::uint8_t>(((sx / 8u) & 1u) ? 210u : 45u);
+                const std::uint8_t g = static_cast<std::uint8_t>(((y / 8u) & 1u) ? 190u : 60u);
+                const std::uint8_t b = static_cast<std::uint8_t>((sx * 255u) / std::max(1u, w - 1u));
+                px[std::size_t{y} * w + x] =
+                    0xff000000u | (std::uint32_t{b} << 16) | (std::uint32_t{g} << 8) | std::uint32_t{r};
+            }
+        }
+        return px;
+    };
+    g_swapchains[small_src] = {harness.create(128, 128)};
+    g_swapchains[large_src] = {harness.create(384, 384)};
+    g_swapchains[small_out] = {harness.create(128, 128)};
+    g_swapchains[large_out] = {harness.create(384, 384)};
+    g_swapchains[small_depth] = {harness.create_depth_sized(128, 128, 0.25f, {{32, 32}, {64, 64}}, 0.9f)};
+    g_swapchains[large_depth] = {harness.create_depth_sized(384, 384, 0.25f, {{96, 96}, {192, 192}}, 0.9f)};
+
+    FrameGenDepthEncoding depth_enc;
+    depth_enc.near_z = 0.1f;
+    depth_enc.far_z = 100.0f;
+    depth_enc.min_depth = 0.0f;
+    depth_enc.max_depth = 1.0f;
+
+    auto make_view = [&](XrSwapchain src, std::uint32_t size) {
+        FrameGenViewSubmission v;
+        v.source = {src, 0, 0, {{0, 0}, {static_cast<std::int32_t>(size), static_cast<std::int32_t>(size)}},
+                    harness.format};
+        v.request.extent = {size, size};
+        v.request.output = FrameGenOutputKind::kSrgb8;
+        v.request.synthesize = true;
+        v.request.temporal = true;
+        v.request.depth = true;
+        v.request.shift = {0.02f, 0.0f, 0.0f};
+        for (auto* g : {&v.request.newest, &v.request.previous}) {
+            g->orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+            g->position = {0.0f, 0.0f, 0.0f};
+            g->angle_left = -0.8f;
+            g->angle_right = 0.8f;
+            g->angle_up = 0.8f;
+            g->angle_down = -0.8f;
+        }
+        v.request.newest.position = {0.02f, 0.0f, 0.0f};
+        return v;
+    };
+    auto make_out_img = [&](XrSwapchain out, std::uint32_t size) {
+        return FrameGenImage{out, 0, 0, {{0, 0}, {static_cast<std::int32_t>(size), static_cast<std::int32_t>(size)}},
+                             harness.format};
+    };
+    auto make_depth_img = [&](XrSwapchain d, std::uint32_t size) {
+        return FrameGenImage{d, 0, 0, {{0, 0}, {static_cast<std::int32_t>(size), static_cast<std::int32_t>(size)}}, 0};
+    };
+
+    FrameGenTuning tuning;
+    tuning.mode = FrameGenSynthesisMode::kExtrapolate;
+    tuning.analyze_only = true;
+
+    std::string error;
+    const std::vector<FrameGenViewSubmission> small_only = {make_view(small_src, 128)};
+    FrameGenExecuteResult res;
+
+    // 2. Establish 3 analyzed frames with depth so `motion_frame` (frame 1) and
+    //    `newest_frame` (frame 2) both have resolved depth while slot 2
+    //    (`depth_stale`) is still 0 bytes. Calling SynthesizeStale triggers
+    //    EnsureSharedSynthesisHalf(64x64, need_depth_stale=true) ->
+    //    EnsureSynthesisAliasHeap growth while re-placing existing 64x64
+    //    `shift_keys` (ordinal 1) and `shift_map` (ordinal 2).
+    const auto all_px = [](std::uint32_t, std::uint32_t) { return true; };
+    for (const std::uint32_t ordinal : {1u, 2u}) {
+        auto trial = CreateFrameGenGpu(harness.binding, error);
+        Check(trial != nullptr, "E2-1 trial backend: " + error);
+        trial->SetCopyAfterRelease(true);
+        trial->LockDepthForTest(FrameGenDepthReading::kAsSubmitted, false, 1.0f);
+        for (XrSwapchain sc : {small_src, small_out, small_depth}) {
+            Check(trial->Track(sc, EnumerateImages, error), "E2-1 trial track: " + error);
+        }
+        // Frame 0 (setup), Frame 1 (depth), Frame 2 (`motion_frame`, resolved depth).
+        std::uint64_t motion_frame = 0;
+        for (int f = 0; f < 3; ++f) {
+            harness.upload_sized(g_swapchains[small_src][0], 128, 128, make_pattern(128, 128, f * 6));
+            if (f > 0) {
+                Check(trial->Capture(0, small_only[0].source, small_only[0].request, tuning.quality, error),
+                      "E2-1 trial capture: " + error);
+                Check(trial->CaptureDepth(0, make_depth_img(small_depth, 128), depth_enc, small_only[0].request, error),
+                      "E2-1 trial depth: " + error);
+            }
+            res = {};
+            Check(trial->Execute(small_only, tuning, res, error), "E2-1 trial execute: " + error);
+            motion_frame = res.frame;
+        }
+        Check(trial->Synthesize(motion_frame, FrameGenSynthesisMode::kExtrapolate, 0.5f,
+                                {make_out_img(small_out, 128)}, error) &&
+                  trial->WaitIdle(),
+              "E2-1 trial baseline synth: " + error);
+        const Pixels trial_baseline = harness.readback_sized(g_swapchains[small_out][0]);
+        // Frame 3 (`newest_frame`): captured + depth so depth_previous=true and
+        // SynthesizeStale(newest_frame, motion_frame) grows synthesis_alias_heap_!
+        harness.upload_sized(g_swapchains[small_src][0], 128, 128, make_pattern(128, 128, 18));
+        Check(trial->Capture(0, small_only[0].source, small_only[0].request, tuning.quality, error),
+              "E2-1 trial capture3: " + error);
+        Check(trial->CaptureDepth(0, make_depth_img(small_depth, 128), depth_enc, small_only[0].request, error),
+              "E2-1 trial depth3: " + error);
+        res = {};
+        Check(trial->Execute(small_only, tuning, res, error) && trial->WaitIdle(), "E2-1 trial execute3: " + error);
+        const std::uint64_t newest_frame = res.frame;
+
+        // Inject placed-resource creation failure mid-resize inside EnsureSynthesisAliasHeap.
+        trial->FailAllocationForTest(ordinal);
+        std::string resize_err;
+        const bool stale_ok =
+            trial->SynthesizeStale(newest_frame, motion_frame, 0.5f, {make_out_img(small_out, 128)}, resize_err);
+        trial->FailAllocationForTest(0);
+        Check(!stale_ok && resize_err.find("placed texture") != std::string::npos,
+              "E2-1 ordinal " + std::to_string(ordinal) +
+                  ": expected injected placed-texture failure in EnsureSynthesisAliasHeap, got: " + resize_err);
+
+        // Immediately synthesize motion_frame (no heap growth needed: depth_stale not used!).
+        // Without transactional rollback, shared_synthesis_half_[0].shift_map is nullptr
+        // and shift_keys points to the dropped new_heap!
+        Check(trial->Synthesize(motion_frame, FrameGenSynthesisMode::kExtrapolate, 0.5f,
+                                {make_out_img(small_out, 128)}, error) &&
+                  trial->WaitIdle(),
+              "E2-1 ordinal " + std::to_string(ordinal) +
+                  ": prior-extent Synthesize failed after mid-resize fault: " + error);
+        const Pixels recovered_small = harness.readback_sized(g_swapchains[small_out][0]);
+        const Difference diff = Compare(recovered_small, trial_baseline, {128, 128}, all_px);
+        Check(diff.max == 0,
+              "E2-1 ordinal " + std::to_string(ordinal) + ": prior extent pixels corrupted after failed resize (max diff " +
+                  std::to_string(diff.max) + ")");
+
+        // Subsequent unfaulted SynthesizeStale must also succeed cleanly.
+        Check(trial->SynthesizeStale(newest_frame, motion_frame, 0.5f, {make_out_img(small_out, 128)}, error) &&
+                  trial->WaitIdle(),
+              "E2-1 ordinal " + std::to_string(ordinal) + ": unfaulted SynthesizeStale retry failed: " + error);
+    }
+    std::cout << "D3D12 E2-1 alias heap mid-resize rollback verified (ordinals 1 and 2)\n";
+
+    for (XrSwapchain sc : {small_src, large_src, small_out, large_out, small_depth, large_depth}) g_swapchains.erase(sc);
+}
+
+// P2 + E2-3: Verify FG_PASS_COMPOSE_SHARPEN_CS actually executes on UAV-capable
+// outputs (separate counter from PS draws) and matches PS pixel-for-pixel for
+// both UNORM and typeless sRGB targets, including non-empty edge-fill margins.
+void ComposeSharpenComputeParityTest(Harness& harness) {
+    if (!harness.create_output || !harness.upload_sized || !harness.readback_sized) return;
+    constexpr std::uint32_t kPeriph = 128;
+    constexpr std::uint32_t kFocus = 64;
+    constexpr std::uint32_t kContent = 64;
+    constexpr std::uint32_t kMargin = 16;
+    constexpr std::uint32_t kOut = kContent + 2 * kMargin; // 96x96 with 16 px edge-fill margin
+
+    const std::array<XrSwapchain, 4> sources = {
+        reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20301}),
+        reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20302}),
+        reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20303}),
+        reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20304}),
+    };
+    // High-contrast peripheral border (texel 0 bright red, texel 1 bright green) so
+    // unclamped uv=0.0 vs clamped uv=0.5/content in edge-fill margin diverges sharply.
+    auto make_periph = [&](int eye) {
+        Pixels px(std::size_t{kPeriph} * kPeriph);
+        for (std::uint32_t y = 0; y < kPeriph; ++y) {
+            for (std::uint32_t x = 0; x < kPeriph; ++x) {
+                std::uint8_t r = 0, g = 0, b = 0;
+                if (x == 0 || x == kPeriph - 1 || y == 0 || y == kPeriph - 1) {
+                    r = eye == 0 ? 245 : 35;
+                    g = eye == 0 ? 30 : 240;
+                    b = 40;
+                } else if (x == 1 || x == kPeriph - 2 || y == 1 || y == kPeriph - 2) {
+                    r = eye == 0 ? 25 : 240;
+                    g = eye == 0 ? 235 : 30;
+                    b = 200;
+                } else {
+                    const bool checker = ((x / 4u + y / 4u) & 1u) != 0;
+                    r = checker ? 185 : 55;
+                    g = static_cast<std::uint8_t>((x * 220u) / kPeriph + 20u);
+                    b = static_cast<std::uint8_t>((y * 220u) / kPeriph + 20u);
+                }
+                px[std::size_t{y} * kPeriph + x] =
+                    0xff000000u | (std::uint32_t{b} << 16) | (std::uint32_t{g} << 8) | std::uint32_t{r};
+            }
+        }
+        return px;
+    };
+    auto make_focus = [&](int eye) {
+        Pixels px(std::size_t{kFocus} * kFocus);
+        for (std::uint32_t y = 0; y < kFocus; ++y) {
+            for (std::uint32_t x = 0; x < kFocus; ++x) {
+                const bool stripe = (((x + static_cast<std::uint32_t>(eye) * 2u) / 3u) & 1u) != 0;
+                const std::uint8_t r = stripe ? 215 : 50;
+                const std::uint8_t g = ((y / 3u) & 1u) ? 200 : 70;
+                const std::uint8_t b = stripe ? 90 : 195;
+                px[std::size_t{y} * kFocus + x] =
+                    0xff000000u | (std::uint32_t{b} << 16) | (std::uint32_t{g} << 8) | std::uint32_t{r};
+            }
+        }
+        return px;
+    };
+
+    struct FormatCase {
+        const char* name;
+        DXGI_FORMAT resource_format;
+        DXGI_FORMAT view_format;
+        int max_tol;
+    };
+    const std::array<FormatCase, 2> cases = {{
+        {"UNORM", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 1},
+        {"sRGB", DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 2},
+    }};
+
+    for (const FormatCase& fc : cases) {
+        const std::array<XrSwapchain, 2> uav_outs = {
+            reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20310}),
+            reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20311}),
+        };
+        const std::array<XrSwapchain, 2> rtv_outs = {
+            reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20312}),
+            reinterpret_cast<XrSwapchain>(std::uintptr_t{0xe20313}),
+        };
+        for (int i = 0; i < 2; ++i) {
+            g_swapchains[sources[i]] = {harness.create_output(kPeriph, kPeriph, fc.resource_format, false)};
+            g_swapchains[sources[i + 2]] = {harness.create_output(kFocus, kFocus, fc.resource_format, false)};
+            harness.upload_sized(g_swapchains[sources[i]][0], kPeriph, kPeriph, make_periph(i));
+            harness.upload_sized(g_swapchains[sources[i + 2]][0], kFocus, kFocus, make_focus(i));
+            g_swapchains[uav_outs[i]] = {harness.create_output(kOut, kOut, fc.resource_format, true)};
+            g_swapchains[rtv_outs[i]] = {harness.create_output(kOut, kOut, fc.resource_format, false)};
+        }
+
+        std::string error;
+        auto gpu = CreateFrameGenGpu(harness.binding, error);
+        Check(gpu != nullptr, std::string("P2/E2-3 backend (") + fc.name + "): " + error);
+        gpu->SetCopyAfterRelease(true);
+        for (XrSwapchain sc : sources) Check(gpu->Track(sc, EnumerateImages, error), error);
+        for (XrSwapchain sc : uav_outs) Check(gpu->Track(sc, EnumerateImages, error), error);
+        for (XrSwapchain sc : rtv_outs) Check(gpu->Track(sc, EnumerateImages, error), error);
+
+        std::vector<FrameGenViewSubmission> views(4);
+        for (int i = 0; i < 2; ++i) {
+            views[i].source = {sources[i], 0, 0, {{0, 0}, {static_cast<std::int32_t>(kPeriph), static_cast<std::int32_t>(kPeriph)}},
+                               static_cast<std::int64_t>(fc.view_format)};
+            views[i].request.extent = {kPeriph, kPeriph};
+            views[i].request.output = fc.view_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? FrameGenOutputKind::kSrgb8
+                                                                                        : FrameGenOutputKind::kUnorm8;
+            views[i + 2].source = {sources[i + 2], 0, 0, {{0, 0}, {static_cast<std::int32_t>(kFocus), static_cast<std::int32_t>(kFocus)}},
+                                   static_cast<std::int64_t>(fc.view_format)};
+            views[i + 2].request.extent = {kFocus, kFocus};
+            views[i + 2].request.output = views[i].request.output;
+        }
+        PostFxConstants postfx;
+        postfx.sharpness = 0.85f;
+        postfx.contrast = 1.15f;
+        postfx.saturation = 1.2f;
+        FrameGenTuning tuning;
+        tuning.mode = FrameGenSynthesisMode::kInterpolate;
+        tuning.analyze_only = true;
+        tuning.cover = true;
+        tuning.color = MakeFrameGenColor(postfx);
+
+        FrameGenExecuteResult res;
+        for (int f = 0; f < 2; ++f) {
+            res = {};
+            Check(gpu->Execute(views, tuning, res, error), error);
+        }
+
+        FrameGenComposition comp;
+        comp.output = {kContent, kContent};
+        for (int eye = 0; eye < 2; ++eye) {
+            FrameGenComposeEye ce = BuildFrameGenComposeEye({-0.8f, 0.8f, 0.8f, -0.8f}, {-0.35f, 0.35f, 0.35f, -0.35f},
+                                                            {kContent, kContent}, {kFocus, kFocus}, 25.0, 40.0);
+            ce.peripheral = static_cast<std::uint32_t>(eye);
+            ce.focus = static_cast<std::uint32_t>(eye + 2);
+            comp.eyes.push_back(ce);
+        }
+        auto make_eye_outputs = [&](const std::array<XrSwapchain, 2>& outs) {
+            std::vector<FrameGenImage> imgs;
+            for (int eye = 0; eye < 2; ++eye) {
+                FrameGenImage img;
+                img.swapchain = outs[eye];
+                img.image_index = 0;
+                img.array_index = 0;
+                img.rect = {{0, 0}, {static_cast<std::int32_t>(kOut), static_cast<std::int32_t>(kOut)}};
+                img.format = static_cast<std::int64_t>(fc.view_format);
+                img.content = {static_cast<std::int32_t>(kMargin), static_cast<std::int32_t>(kMargin)};
+                imgs.push_back(img);
+            }
+            return imgs;
+        };
+
+        const std::uint64_t cs0 = gpu->ComposeSharpenCsDispatches();
+        const std::uint64_t ps0 = gpu->ComposeSharpenPsDraws();
+        Check(gpu->SynthesizeComposed(res.frame, FrameGenSynthesisMode::kInterpolate, 1.0f, comp,
+                                      make_eye_outputs(uav_outs), error) &&
+                  gpu->WaitIdle(),
+              std::string("P2/E2-3 CS compose (") + fc.name + "): " + error);
+        const std::uint64_t cs1 = gpu->ComposeSharpenCsDispatches();
+        const std::uint64_t ps1 = gpu->ComposeSharpenPsDraws();
+        Check(cs1 == cs0 + 2 && ps1 == ps0,
+              std::string("P2: UAV output did not dispatch FG_PASS_COMPOSE_SHARPEN_CS (") + fc.name +
+                  ", cs=" + std::to_string(cs1 - cs0) + ", ps=" + std::to_string(ps1 - ps0) + ")");
+
+        Check(gpu->SynthesizeComposed(res.frame, FrameGenSynthesisMode::kInterpolate, 1.0f, comp,
+                                      make_eye_outputs(rtv_outs), error) &&
+                  gpu->WaitIdle(),
+              std::string("P2/E2-3 PS compose (") + fc.name + "): " + error);
+        const std::uint64_t cs2 = gpu->ComposeSharpenCsDispatches();
+        const std::uint64_t ps2 = gpu->ComposeSharpenPsDraws();
+        Check(cs2 == cs1 && ps2 == ps1 + 2,
+              std::string("P2: RTV-only output did not run PS sharpen fallback (") + fc.name +
+                  ", cs=" + std::to_string(cs2 - cs1) + ", ps=" + std::to_string(ps2 - ps1) + ")");
+
+        const auto all_px = [](std::uint32_t, std::uint32_t) { return true; };
+        const auto margin_px = [](std::uint32_t x, std::uint32_t y) {
+            return x < kMargin || x >= kMargin + kContent || y < kMargin || y >= kMargin + kContent;
+        };
+        int max_all = 0;
+        int max_margin = 0;
+        for (int eye = 0; eye < 2; ++eye) {
+            const Pixels cs_px = harness.readback_sized(g_swapchains[uav_outs[eye]][0]);
+            const Pixels ps_px = harness.readback_sized(g_swapchains[rtv_outs[eye]][0]);
+            max_all = std::max(max_all, Compare(cs_px, ps_px, {kOut, kOut}, all_px).max);
+            max_margin = std::max(max_margin, Compare(cs_px, ps_px, {kOut, kOut}, margin_px).max);
+        }
+        std::cout << "D3D12 P2/E2-3 compose sharpen CS vs PS (" << fc.name << "): cs=" << (cs1 - cs0)
+                  << " ps=" << (ps2 - ps1) << " max_all=" << max_all << " max_margin=" << max_margin << "\n";
+        Check(max_margin <= fc.max_tol,
+              std::string("E2-3: CS vs PS edge-fill margin mismatch (") + fc.name +
+                  ", max_margin=" + std::to_string(max_margin) + ")");
+        Check(max_all <= fc.max_tol,
+              std::string("P2: CS vs PS pixel mismatch (") + fc.name + ", max_all=" + std::to_string(max_all) + ")");
+
+        for (XrSwapchain sc : sources) g_swapchains.erase(sc);
+        for (XrSwapchain sc : uav_outs) g_swapchains.erase(sc);
+        for (XrSwapchain sc : rtv_outs) g_swapchains.erase(sc);
+    }
 }
 
 // --- Engine motion vectors, stage 0 (Direct3D 12) ----------------------------
@@ -14997,6 +15929,187 @@ void WorldDeltaScenarios(Harness& harness) {
 // test size): each frame's vectors come back as made, with how they decode,
 // and the raw field dumped beside them is their resample; the capture's
 // files without the motion ones (an older capture) load as before.
+// Research (VECTORXR_FRAMEGEN_DEPTH_IMPLICIT): the implicit near mask on a
+// scene whose answer is known. Two eyes 64 mm apart look at a textured plane
+// half a meter away that fills the view below a line (a dashboard), and at
+// textured scenery infinitely far above it; the head moves 10 mm to the right
+// each frame, and no depth is submitted. The mask must call the plane near
+// and the scenery not: by stereo from the first measured frame on, by the
+// head's parallax too, and still so on a frame the head stands still for
+// (parallax silent, the mask carried over). A backend without the switch
+// makes no mask at all.
+void ImplicitNearTest(Harness& harness) {
+    constexpr std::uint32_t kWidth = 1024, kHeight = 768;
+    constexpr float kTanX = 1.0f, kTanY = 0.75f; // the field of view's tangents either way
+    constexpr float kPlane = 0.5f;               // meters
+    constexpr float kEdge = -0.05f;              // the plane lies below this height (meters)
+    constexpr float kEyes = 0.064f, kHead = 0.010f;
+    // Smooth noise in -1..1: a lattice of hashed values, bilinearly between.
+    const auto lattice = [](int x, int y, std::uint32_t seed) {
+        std::uint32_t h = static_cast<std::uint32_t>(x) * 374761393u + static_cast<std::uint32_t>(y) * 668265263u + seed * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return static_cast<float>((h ^ (h >> 16)) & 0xffffu) / 32767.5f - 1.0f;
+    };
+    const auto noise = [&](float x, float y, std::uint32_t seed) {
+        const float fx = std::floor(x), fy = std::floor(y);
+        const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
+        const float tx = x - fx, ty = y - fy;
+        const float top = lattice(ix, iy, seed) + (lattice(ix + 1, iy, seed) - lattice(ix, iy, seed)) * tx;
+        const float bottom = lattice(ix, iy + 1, seed) + (lattice(ix + 1, iy + 1, seed) - lattice(ix, iy + 1, seed)) * tx;
+        return top + (bottom - top) * ty;
+    };
+    // What an eye at `eye_x` (meters, looking down -z) sees.
+    const auto render = [&](float eye_x) {
+        Pixels pixels(std::size_t{kWidth} * kHeight);
+        for (std::uint32_t y = 0; y < kHeight; ++y) {
+            const float tangent_y = kTanY - 2.0f * kTanY * (static_cast<float>(y) + 0.5f) / kHeight;
+            for (std::uint32_t x = 0; x < kWidth; ++x) {
+                const float tangent_x = -kTanX + 2.0f * kTanX * (static_cast<float>(x) + 0.5f) / kWidth;
+                const float plane_x = eye_x + tangent_x * kPlane, plane_y = tangent_y * kPlane;
+                const float value =
+                    plane_y < kEdge ? 0.5f + 0.3f * noise(plane_x / 0.03f, plane_y / 0.03f, 1) +
+                                          0.15f * noise(plane_x / 0.008f, plane_y / 0.008f, 2)
+                                    : 0.5f + 0.3f * noise(tangent_x / 0.06f, tangent_y / 0.06f, 3) +
+                                          0.15f * noise(tangent_x / 0.016f, tangent_y / 0.016f, 4);
+                const std::uint32_t grey = static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+                pixels[std::size_t{y} * kWidth + x] = 0xff000000u | (grey << 16) | (grey << 8) | grey;
+            }
+        }
+        return pixels;
+    };
+    constexpr std::uint32_t kFrames = 3;
+    std::array<XrSwapchain, 2> sources{}, outputs{};
+    for (std::size_t eye = 0; eye < 2; ++eye) {
+        sources[eye] = reinterpret_cast<XrSwapchain>(std::uintptr_t{0x1a0 + eye});
+        outputs[eye] = reinterpret_cast<XrSwapchain>(std::uintptr_t{0x1a2 + eye});
+        g_swapchains[sources[eye]].clear();
+        for (std::uint32_t frame = 0; frame < kFrames; ++frame) {
+            void* image = harness.create(kWidth, kHeight);
+            harness.upload_sized(image, kWidth, kHeight,
+                                 render(static_cast<float>(frame) * kHead + (eye == 0 ? -0.5f : 0.5f) * kEyes));
+            g_swapchains[sources[eye]].push_back(image);
+        }
+        g_swapchains[outputs[eye]] = {harness.create(kWidth, kHeight)};
+    }
+    // A backend made with the switch at `value` (the process's own put back).
+    const char* const set = std::getenv("VECTORXR_FRAMEGEN_DEPTH_IMPLICIT");
+    const std::string own = set ? set : "";
+    const auto backend = [&](const char* value) {
+        _putenv_s("VECTORXR_FRAMEGEN_DEPTH_IMPLICIT", value);
+        std::string error;
+        auto gpu = CreateFrameGenGpu(harness.binding, error);
+        _putenv_s("VECTORXR_FRAMEGEN_DEPTH_IMPLICIT", own.c_str());
+        Check(gpu != nullptr, "implicit near backend: " + error);
+        gpu->SetCopyAfterRelease(true); // the tests' images are their own
+        for (std::size_t eye = 0; eye < 2; ++eye) {
+            Check(gpu->Track(sources[eye], EnumerateImages, error) && gpu->Track(outputs[eye], EnumerateImages, error),
+                  "implicit near: track: " + error);
+        }
+        return gpu;
+    };
+    // Frame `frame` after the head stood at frame `before`'s place (none: the
+    // first frame, nothing measured).
+    const auto execute = [&](FrameGenGpu& gpu, std::uint32_t frame, std::optional<std::uint32_t> before) {
+        const std::int64_t output_format = gpu.OutputFormats(FrameGenOutputKind::kSrgb8).front();
+        std::vector<FrameGenViewSubmission> views(2);
+        for (std::size_t eye = 0; eye < 2; ++eye) {
+            FrameGenViewSubmission& view = views[eye];
+            const XrRect2Di rect{{0, 0}, {static_cast<int>(kWidth), static_cast<int>(kHeight)}};
+            view.source = {sources[eye], frame, 0, rect, harness.format};
+            view.outputs = {{outputs[eye], 0, 0, rect, output_format}};
+            view.request.extent = {kWidth, kHeight};
+            view.request.output = FrameGenOutputKind::kSrgb8;
+            view.request.synthesize = before.has_value();
+            view.request.temporal = true;
+            for (auto* geometry : {&view.request.newest, &view.request.previous}) {
+                geometry->angle_left = -std::atan(kTanX);
+                geometry->angle_right = std::atan(kTanX);
+                geometry->angle_up = std::atan(kTanY);
+                geometry->angle_down = -std::atan(kTanY);
+            }
+            const float offset = (eye == 0 ? -0.5f : 0.5f) * kEyes;
+            view.request.newest.position = {static_cast<float>(frame) * kHead + offset, 0.0f, 0.0f};
+            view.request.previous.position = {static_cast<float>(before.value_or(frame)) * kHead + offset, 0.0f, 0.0f};
+        }
+        FrameGenTuning tuning;
+        tuning.mode = FrameGenSynthesisMode::kExtrapolate;
+        FrameGenExecuteResult result;
+        std::string error;
+        Check(gpu.Execute(views, tuning, result, error), "implicit near: execute: " + error);
+        Check(result.synthesized[0] == before.has_value() && result.synthesized[1] == before.has_value(),
+              "implicit near: the frames after the first are measured");
+    };
+    // The share of an eye's mask cells in a region (cells of the mask's
+    // grid, an eighth of the view) whose word has any of `bits` after `shift`.
+    struct Shares {
+        double near_plane{0.0}, scenery{0.0};
+    };
+    const auto shares = [&](FrameGenGpu& gpu, std::size_t eye, std::uint32_t shift, std::uint32_t bits, std::uint32_t equals) {
+        std::vector<float> values;
+        FrameGenExtent extent{};
+        std::uint32_t channels = 0;
+        Check(gpu.ReadTexture(eye, {FrameGenTextureKind::kImplicitNear, 0}, values, extent, channels) && channels == 2 &&
+                  extent.width == kWidth / 8 && extent.height == kHeight / 8,
+              "implicit near: the mask could not be read");
+        // Inside each region: away from the view's edges, the line between
+        // the two, and the columns one eye alone sees of the plane.
+        const auto share = [&](std::uint32_t top, std::uint32_t bottom) {
+            std::size_t cells = 0, set = 0;
+            for (std::uint32_t y = top; y < bottom; ++y) {
+                for (std::uint32_t x = 24; x < extent.width - 24; ++x) {
+                    const std::size_t i = (std::size_t{y} * extent.width + x) * 2;
+                    const std::uint32_t word = static_cast<std::uint32_t>(values[i]) | (static_cast<std::uint32_t>(values[i + 1]) << 16);
+                    set += ((word >> shift) & bits) == equals || (equals == ~0u && ((word >> shift) & bits) != 0u) ? 1 : 0;
+                    ++cells;
+                }
+            }
+            return static_cast<double>(set) / static_cast<double>(cells);
+        };
+        return Shares{share(extent.height * 2 / 3, extent.height - 8), share(8, extent.height * 4 / 10)};
+    };
+    {
+        auto gpu = backend("1");
+        execute(*gpu, 0, std::nullopt);
+        execute(*gpu, 1, 0);
+        const Shares first = shares(*gpu, 0, 0, kFrameGenImplicitNearMask, ~0u);
+        const Shares stereo = shares(*gpu, 0, kFrameGenImplicitStereoShift, 3u, kFrameGenImplicitClassNear);
+        const Shares parallax = shares(*gpu, 0, kFrameGenImplicitParallaxShift, 3u, kFrameGenImplicitClassNear);
+        std::cout << harness.name << " implicit near, first measured frame: near on the plane " << first.near_plane
+                  << ", on the scenery " << first.scenery << "; by stereo " << stereo.near_plane << " / " << stereo.scenery
+                  << ", by parallax " << parallax.near_plane << " / " << parallax.scenery << '\n';
+        Check(first.near_plane > 0.6 && first.scenery < 0.02, "implicit near: the plane is near and the scenery is not");
+        Check(stereo.near_plane > 0.5 && stereo.scenery < 0.02, "implicit near: stereo calls the plane near");
+        Check(parallax.near_plane > 0.2 && parallax.scenery < 0.02, "implicit near: the head's parallax calls the plane near");
+        execute(*gpu, 2, 1);
+        const Shares second = shares(*gpu, 1, 0, kFrameGenImplicitNearMask, ~0u);
+        Check(second.near_plane > 0.6 && second.scenery < 0.02, "implicit near: the other eye's mask, a frame on");
+        // The head standing still: parallax has nothing to say, and the mask
+        // holds what it had (cells stereo gives no answer for this frame too).
+        execute(*gpu, 2, 2);
+        const Shares still = shares(*gpu, 0, 0, kFrameGenImplicitNearMask, ~0u);
+        const Shares silent = shares(*gpu, 0, kFrameGenImplicitParallaxShift, 3u, ~0u);
+        const Shares answered = shares(*gpu, 0, kFrameGenImplicitFusedShift, 3u, kFrameGenImplicitClassNear);
+        std::cout << harness.name << " implicit near, head still: near on the plane " << still.near_plane << " ("
+                  << answered.near_plane << " answered this frame), on the scenery " << still.scenery << '\n';
+        Check(silent.near_plane == 0.0 && silent.scenery == 0.0, "implicit near: parallax is silent while the head stands still");
+        Check(still.near_plane > 0.6 && still.near_plane >= answered.near_plane && still.scenery < 0.02,
+              "implicit near: the mask carries over a frame the head stands still for");
+        gpu->Reset();
+    }
+    {
+        // Without the switch nothing of the mask exists.
+        auto gpu = backend("");
+        execute(*gpu, 0, std::nullopt);
+        execute(*gpu, 1, 0);
+        std::vector<float> values;
+        FrameGenExtent extent{};
+        std::uint32_t channels = 0;
+        Check(!gpu->ReadTexture(0, {FrameGenTextureKind::kImplicitNear, 0}, values, extent, channels),
+              "implicit near: no mask is made without the switch");
+        gpu->Reset();
+    }
+}
+
 void ReplayMotionLoaderTest(Harness& harness) {
     std::string error;
     auto gpu = CreateFrameGenGpu(harness.binding, error);
@@ -15484,6 +16597,21 @@ int D3D12Test() {
         keep.push_back(resource);
         return resource.Get();
     };
+    harness.create_output = [&](std::uint32_t w, std::uint32_t h, std::int64_t dxgi_format, bool allow_uav) -> void* {
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc = image_desc;
+        desc.Width = w;
+        desc.Height = h;
+        desc.Format = static_cast<DXGI_FORMAT>(dxgi_format);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                     (allow_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+        ComPtr<ID3D12Resource> resource;
+        Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&resource))),
+              "D3D12 output image");
+        keep.push_back(resource);
+        return resource.Get();
+    };
     harness.upload = [&](void* image, const Pixels& pixels) {
         auto upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         void* mapped = nullptr;
@@ -15735,22 +16863,35 @@ int D3D12Test() {
         return nvof;
     }
 #endif
-    if (!g_replay && !g_contention && !g_profile && !g_bench) {
+    // FG_TEST_ONLY=quad: the quad views cases alone (RunQuadViews).
+    const std::string only = std::getenv("FG_TEST_ONLY") ? std::string(std::getenv("FG_TEST_ONLY")) : std::string();
+    const bool quad_only = only == "quad";
+    const bool exp2_e21_only = only == "exp2-e21";
+    const bool exp2_e23_only = only == "exp2-e23";
+    if (exp2_e21_only) {
+        AliasHeapResizeFailurePreservesExisting(harness);
+    } else if (exp2_e23_only) {
+        ComposeSharpenComputeParityTest(harness);
+    } else if (!g_replay && !g_contention && !g_profile && !g_bench && !quad_only) {
         GatesOpenBeforeExitTest(device.Get(), queue.Get());
         SubstitutionTest(device.Get(), queue.Get());
         SubstitutionShownTest(device.Get(), queue.Get());
         AllocationFailureRecoveryTest(harness);
+        AliasHeapResizeFailurePreservesExisting(harness);
+        ComposeSharpenComputeParityTest(harness);
         EngineCensusTest(harness, device.Get(), queue.Get());
         EngineCaptureTest(harness, queue.Get(), device.Get());
         ReplayMotionLoaderTest(harness);
         ReplayMeasureTest();
+        ImplicitNearTest(harness);
     }
     int result = g_replay      ? RunReplay(harness)
                  : g_contention ? RunContention(harness)
                  : g_profile   ? RunProfile(harness)
                  : g_bench   ? RunBench(harness)
+                 : (quad_only || exp2_e21_only || exp2_e23_only) ? 0
                              : RunScenarios(harness);
-    if (result == 0 && !g_replay && !g_contention && !g_profile && !g_bench) {
+    if (result == 0 && !g_replay && !g_contention && !g_profile && !g_bench && !exp2_e21_only && !exp2_e23_only) {
         result = RunQuadViews(harness);
     }
     CloseHandle(event);

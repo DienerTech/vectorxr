@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Captures d'écran",
-    "intro": "Enregistre l'image de chaque œil telle que le jeu l'a rendue, en pleine résolution, dans un fichier PNG. Le fichier est écrit en arrière-plan : le jeu ne se fige pas.",
+    "intro": "Enregistre l'image de chaque œil en pleine résolution dans un fichier PNG : l'image rendue par le jeu, avec Netteté et couleur appliqué s'il est activé. Le fichier est écrit en arrière-plan : le jeu ne se fige pas.",
     "binding": {
       "label": "Prendre une capture d'écran",
       "description": "Enregistre une capture d'écran à chaque appui, dans tous les jeux.",

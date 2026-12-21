@@ -86,7 +86,7 @@ const systemHealthDescription = computed(() => {
   return t('home.systemHealth.ready')
 })
 
-const moduleOrder: ModuleId[] = ['quadviews', 'turbo', 'framegen', 'pivotxr', 'depthxr']
+const moduleOrder: ModuleId[] = ['quadviews', 'turbo', 'framegen', 'crop', 'image', 'pivotxr', 'depthxr']
 
 const enhancementRows = computed(() =>
   moduleOrder.map((id) => {

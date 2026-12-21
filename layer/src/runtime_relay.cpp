@@ -266,6 +266,11 @@ bool WriteRuntimeStatus(const std::filesystem::path& path, const RuntimeStatusDo
            << "\", \"framegenFlow\": \"" << EscapeJson(document.framegen_flow)
            << "\", \"framegenFlowMode\": \"" << EscapeJson(document.framegen_flow_mode)
            << "\", \"framegenFlowReason\": \"" << EscapeJson(document.framegen_flow_reason)
+           << "\", \"cropState\": \"" << EscapeJson(document.crop_state)
+           << "\", \"cropReason\": \"" << EscapeJson(document.crop_reason)
+           << "\", \"imageState\": \"" << EscapeJson(document.image_state)
+           << "\", \"imageReason\": \"" << EscapeJson(document.image_reason)
+           << "\", \"imageSharpening\": \"" << EscapeJson(document.image_sharpening)
            << "\", \"mirrorState\": \"" << EscapeJson(document.mirror_state)
            << "\", \"mirrorReason\": \"" << EscapeJson(document.mirror_reason) << "\" },\n";
     if (const auto& rates = document.framegen_rates) {

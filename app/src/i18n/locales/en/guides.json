@@ -7,7 +7,7 @@
     "tools": "Display and tools"
   },
   "badges": {
-    "new": "New",
+    "new": "New in 0.22",
     "beta": "Beta",
     "experimental": "Experimental"
   },
@@ -35,6 +35,8 @@
     "refresh": "Headset refreshes",
     "focus": "Sharp where you look",
     "periphery": "Lower detail at the edges",
+    "kept": "Rendered",
+    "cropped": "Cropped",
     "before": "Before",
     "after": "After",
     "headTurn": "Your head turns",
@@ -44,13 +46,13 @@
     "depthPlane": "Depth plane",
     "wait": "Waiting on the runtime",
     "render": "Game renders",
-    "osdPanel": "OSD panel",
-    "mirrorWindow": "VectorXR mirror window",
-    "smoothedCopy": "A copy, smoothed",
     "binding": "Your binding",
+    "pngFiles": "PNG for each eye",
+    "osdPanel": "OSD panel",
     "runtimeMirror": "Headset software's mirror",
     "sameImage": "The same image",
-    "pngFiles": "PNG for each eye"
+    "mirrorWindow": "VectorXR mirror window",
+    "smoothedCopy": "A copy, smoothed"
   },
   "items": {
     "start": {
@@ -99,7 +101,7 @@
           "points": {
             "a": "**One enhancement for one game:** turn off that game's profile on the enhancement's page.",
             "b": "**One enhancement everywhere:** turn off its Default Profile and its custom profiles.",
-            "c": "**Everything, for now:** turn off **VectorXR Enabled** in Settings, or in the tray icon's menu. Most things stop at once. Quadviews and Frame Generation pacing stay until the game restarts.",
+            "c": "**Everything, for now:** turn off **VectorXR Enabled** in Settings, or in the tray icon's menu. Most things stop at once. Quadviews, Performance Crop and Frame Generation pacing stay until the game restarts.",
             "d": "**Take it out of the pipeline:** disable the VectorXR layer on the **OpenXR Layers** page. Games no longer load it at all.",
             "e": "**Remove it:** uninstall VectorXR from Windows. That removes the app and unregisters the layer."
           }
@@ -130,7 +132,7 @@
           "body": "Quadviews renders each eye as two images: a sharp one where you're looking and a lower-resolution one for the rest of the view. With eye tracking the sharp area follows your eyes; without it, it follows your head. The GPU draws far fewer pixels, so you can raise the game's quality or frame rate."
         },
         "when": {
-          "body": "The game itself must support OpenXR quad views. **DCS** is the main tested title (Options > VR > Use Quad View). Turning Quadviews on does not make an ordinary stereo game render four views. It is experimental and for Direct3D 11 games."
+          "body": "The game itself must support OpenXR quad views. **DCS** is the main tested title (Options > VR > Use Quad View). Turning Quadviews on does not make an ordinary stereo game render four views. It is experimental and for Direct3D 11 or 12 games."
         },
         "setup": {
           "steps": {
@@ -211,8 +213,75 @@
           "points": {
             "a": "**Wobbly edges or smearing:** try Interpolate, or NVIDIA hardware as the motion source.",
             "b": "**FG STBY:** the game already holds the refresh rate, or the runtime is holding frames to half rate.",
-            "c": "**FG N/A:** this game's images can't be used. The OSD and the page say why."
+            "c": "**FG N/A:** this game's images can't be used. The OSD and the page say why.",
+            "d": "**A black band at the edge on fast head turns:** turn on **Fill edges during fast turns** under **Advanced** in the profile. It is experimental; turn it off if the image looks wrong.",
+            "e": "**The view overshoots when your head stops:** try **Reduce over-prediction** under **Advanced** in the profile, starting at 50. It is experimental, and has no effect on runtimes that limit prediction themselves, such as Pimax's."
           }
+        }
+      }
+    },
+    "crop": {
+      "title": "Performance Crop",
+      "summary": "Trim the edges of the view you rarely look at, so the game renders fewer pixels.",
+      "sections": {
+        "what": {
+          "body": "Performance Crop narrows each eye's view at the top, bottom and outer edges, and asks the game to render a smaller image to match. Cutting 8% from the top, 15% from the bottom and 10% from the outer edges leaves about 69% of the pixels."
+        },
+        "when": {
+          "body": "It helps in games that are limited by the GPU and that size their images from OpenXR's recommendation. A game that picks its own image size saves little. The runtime must allow a changed field of view. With VectorXR Quadviews it trims the peripheral views in Direct3D 11 or 12 games, and stays off with a headset's own quad views."
+        },
+        "setup": {
+          "steps": {
+            "1": "Register the game, then add a Performance Crop profile for it.",
+            "2": "Start with the **Mild** preset, or **Cockpit** or **Sim Racing**.",
+            "3": "Click **Save Changes** and restart the game.",
+            "4": "Increase the crop a little at a time while you don't notice the edges."
+          }
+        },
+        "check": {
+          "body": "The page's running-games status says whether the crop is applied, and the On-Screen Display shows **Crop** in its modules row. The log lists the image sizes the game was offered."
+        },
+        "fill": {
+          "heading": "Fill the cropped area",
+          "body": "Instead of black, VectorXR can show a picture in the cropped area: **Helmet**, **Visor**, **Racing halo**, **Plain color** or **Your own picture** (a PNG file). Turn it on in the profile, pick a picture, and set its tint, opacity, brightness, edge softness and corner rounding with the preview on the page. It applies while the game runs and is off by default. Turn it off if the cropped area stays black or the image looks wrong."
+        },
+        "off": {
+          "body": "Turn off the game's profile, save, and restart the game. The crop stays until the restart, even when you turn off VectorXR Enabled."
+        },
+        "problems": {
+          "points": {
+            "a": "**Black borders at the edges:** that's the cropped area. Use a smaller crop, or turn on **Fill the cropped area** to show a picture there instead.",
+            "b": "**HUD elements cut off:** reduce the edge that clips them.",
+            "c": "**Stays off:** the status names the reason, such as a runtime that doesn't allow it, a headset's own quad views, or another field-of-view layer."
+          }
+        }
+      }
+    },
+    "image": {
+      "title": "Sharpening & Color",
+      "summary": "Sharpen the game's image and adjust its brightness, contrast, saturation and color balance.",
+      "sections": {
+        "what": {
+          "body": "Sharpening & Color processes each eye's image before it reaches the headset. **Sharpness** brings out soft detail without adding much noise or haloing. **Brightness**, **Contrast**, **Saturation** and the **Red**, **Green** and **Blue** balance change the colors. The On-Screen Display and other overlays aren't affected."
+        },
+        "when": {
+          "body": "Use it for a soft-looking game, or one that looks too dark or washed out in your headset. It works in Direct3D 11 and Direct3D 12 games. Vulkan games aren't supported yet."
+        },
+        "setup": {
+          "steps": {
+            "1": "Register the game, then add a Sharpening & Color profile for it.",
+            "2": "Start with **Sharpness** around 30 to 50. Leave the color sliders at 50, which changes nothing.",
+            "3": "Click **Save Changes**. Changes apply while the game runs, so you can adjust and save again."
+          }
+        },
+        "check": {
+          "body": "The page lists running games as **Active** when the image is being processed, and the On-Screen Display shows **Image** in its modules row."
+        },
+        "off": {
+          "body": "Turn off the game's profile and save, or reset every slider to its neutral value. Either applies at once."
+        },
+        "problems": {
+          "body": "Each pass costs a fraction of a millisecond per eye on a recent GPU. Watch the On-Screen Display's performance rows when you turn it on. If processing fails, the game's own image is shown and the page says so."
         }
       }
     },
@@ -375,14 +444,15 @@
       "motion": "Motion between two game frames",
       "interpolate": "Cleanest, about 1 frame later",
       "extrapolate": "No added delay, more edge artifacts",
+      "rarelyLook": "You rarely look at the edges",
       "neck": "That's your neck's limit",
       "deadzone": "Inside the deadzone: 1:1",
       "biggerWorld": "Closer eyes: a bigger world",
       "compactWorld": "Wider eyes: a more compact world",
-      "windowCapture": "Window Capture",
       "mirror": "Desktop mirror",
       "fullRes": "Full resolution",
-      "folder": "Pictures\\VectorXR"
+      "folder": "Pictures\\VectorXR",
+      "windowCapture": "Window Capture"
     }
   },
   "walkthroughs": {
@@ -425,6 +495,24 @@
         "3": "It makes a new frame for each refresh in between, so motion looks smooth.",
         "4": "Interpolate has the fewest artifacts but shows each game frame about one frame later. Extrapolate adds no delay but shows more edge artifacts.",
         "5": "Turn off runtime smoothing, add a profile for the game, save, and restart it. FG ON then appears next to the frame rate in the OSD."
+      }
+    },
+    "crop": {
+      "title": "Watch: how Performance Crop works",
+      "steps": {
+        "1": "You rarely look at the very edges of each eye's view, but the game still renders them.",
+        "2": "Performance Crop trims the top, bottom and outer edges of each eye's view.",
+        "3": "The game is asked for a smaller image to match, so the GPU draws fewer pixels: here about 69%.",
+        "4": "Add a Performance Crop profile, start with the Mild preset, save, and restart the game. Increase it while you don't notice the edges."
+      }
+    },
+    "image": {
+      "title": "Watch: how Sharpening & Color works",
+      "steps": {
+        "1": "Each eye's image passes through VectorXR on its way to the headset.",
+        "2": "Sharpness brings out soft detail, without adding much noise or haloing.",
+        "3": "Brightness, contrast, saturation and color balance change the colors. The OSD and other overlays aren't touched.",
+        "4": "Add a Sharpening & Color profile, start with Sharpness around 30 to 50, and save. Changes apply while the game runs."
       }
     },
     "pivot": {

@@ -30,6 +30,9 @@ namespace {
 // Sounds longer than this are ignored, so a user who accidentally points a
 // binding at a whole song never gets minutes of audio playing back.
 constexpr double kMaxSoundSeconds = 5.0;
+// Spoken startup warnings in verbose languages (e.g. German/French/Russian)
+// run longer than short binding chimes; cap them separately.
+constexpr double kMaxWarningSeconds = 15.0;
 // Hard ceiling on how much audio we will read into memory, regardless of the
 // (untrusted) chunk sizes in the file header.
 constexpr std::uintmax_t kMaxFileBytes = 16u * 1024u * 1024u;
@@ -130,8 +133,10 @@ void ScalePcm16(std::vector<unsigned char>& bytes, const WavInfo& info, double g
 struct SoundPlayerState {
     std::mutex mutex;
     std::condition_variable cv;
-    std::wstring pending; // path queued for playback
+    std::wstring pending;          // primary path queued for playback
+    std::wstring pending_fallback; // optional fallback path (e.g. -en.wav)
     double pending_gain{1.0};
+    double pending_max_seconds{kMaxSoundSeconds};
     bool has_pending{false};
     bool stop{false};
     std::vector<unsigned char> playing; // outlives the async PlaySound call; worker-thread only
@@ -162,7 +167,9 @@ SoundPlayer::SoundPlayer() : state_(std::make_shared<SoundPlayerState>()) {
     std::thread([state]() {
         for (;;) {
             std::wstring path;
+            std::wstring fallback;
             double gain = 1.0;
+            double max_seconds = kMaxSoundSeconds;
             {
                 std::unique_lock<std::mutex> lock(state->mutex);
                 state->cv.wait(lock, [&] { return state->has_pending || state->stop; });
@@ -170,11 +177,16 @@ SoundPlayer::SoundPlayer() : state_(std::make_shared<SoundPlayerState>()) {
                     return;
                 }
                 path = std::move(state->pending);
+                fallback = std::move(state->pending_fallback);
                 gain = state->pending_gain;
+                max_seconds = state->pending_max_seconds;
                 state->has_pending = false;
             }
 
             std::optional<std::vector<unsigned char>> bytes = ReadFile(std::filesystem::path(path));
+            if (!bytes.has_value() && !fallback.empty()) {
+                bytes = ReadFile(std::filesystem::path(fallback));
+            }
             if (!bytes.has_value()) {
                 continue; // missing or unreadable — skip silently
             }
@@ -183,7 +195,7 @@ SoundPlayer::SoundPlayer() : state_(std::make_shared<SoundPlayerState>()) {
             if (!ParseWav(*bytes, info)) {
                 continue; // not a WAV container
             }
-            if (static_cast<double>(info.data_size) / static_cast<double>(info.byte_rate) > kMaxSoundSeconds) {
+            if (static_cast<double>(info.data_size) / static_cast<double>(info.byte_rate) > max_seconds) {
                 continue; // too long
             }
 
@@ -245,7 +257,9 @@ void SoundPlayer::PlayTransition(const SoundFeedback& sound,
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->pending = resolved.wstring();
+        state_->pending_fallback.clear();
         state_->pending_gain = std::clamp(volume_percent, 0, 100) / 100.0;
+        state_->pending_max_seconds = kMaxSoundSeconds;
         state_->has_pending = true;
     }
     state_->cv.notify_one();
@@ -255,6 +269,41 @@ void SoundPlayer::PlayTransition(const SoundFeedback& sound,
     (void)volume_percent;
     (void)default_activate_file;
     (void)default_deactivate_file;
+#endif
+}
+
+void SoundPlayer::PlayLocalizedWarning(const wchar_t* stem,
+                                       std::string_view language_code,
+                                       const std::filesystem::path& layer_dir,
+                                       int volume_percent) {
+#if defined(_WIN32)
+    if (!stem || !*stem || layer_dir.empty() || volume_percent <= 0) {
+        return;
+    }
+    std::wstring code;
+    code.reserve(language_code.size());
+    for (char c : language_code) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+            code.push_back(static_cast<wchar_t>(c));
+        }
+    }
+    const std::filesystem::path dir = layer_dir / L"sounds" / L"warnings";
+    const std::wstring fallback_name = std::wstring(stem) + L"-en.wav";
+    const std::wstring primary_name = code.empty() ? fallback_name : (std::wstring(stem) + L"-" + code + L".wav");
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->pending = (dir / primary_name).wstring();
+        state_->pending_fallback = (primary_name == fallback_name) ? std::wstring() : (dir / fallback_name).wstring();
+        state_->pending_gain = std::clamp(volume_percent, 0, 100) / 100.0;
+        state_->pending_max_seconds = kMaxWarningSeconds;
+        state_->has_pending = true;
+    }
+    state_->cv.notify_one();
+#else
+    (void)stem;
+    (void)language_code;
+    (void)layer_dir;
+    (void)volume_percent;
 #endif
 }
 
