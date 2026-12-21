@@ -17135,6 +17135,29 @@ class FrameGenLeadTestPeer {
         presenter.jit_canvas_ring_ = kFrameGenHistoryRingMax;
         presenter.last_period_ = kPeriod;
     }
+    // As Prepare, Auto holding 2x through real frames of `interval` refreshes.
+    static void PrepareAuto(FrameGenPresenter& presenter, const FrameGenLeadPolicy& policy, double interval,
+                            bool rule = true) {
+        Prepare(presenter, policy);
+        std::scoped_lock lock(presenter.mutex_);
+        presenter.settings_.multiplier = FrameGenMultiplier::kAuto;
+        FrameGenAutoRules rules = presenter.auto_.Rules();
+        rules.fill_hold = rule;
+        presenter.auto_.SetRules(rules);
+        presenter.dynamic_interval_slots_ = interval;
+    }
+    // A game frame's wait at `now`, at `multiplier` and refreshes per real
+    // frame: the ceiling's expiry, Auto's cap, then the lead under it.
+    static std::uint32_t Wait(FrameGenPresenter& presenter, Clock::time_point now, double interval,
+                              std::uint32_t multiplier = 2) {
+        std::scoped_lock lock(presenter.mutex_);
+        presenter.dynamic_interval_slots_ = interval;
+        presenter.ExpireRingCeilingLocked(multiplier, now);
+        presenter.UpdateAutoLeadCapLocked(multiplier, now);
+        const std::uint32_t cap = presenter.LeadCapLocked(multiplier);
+        if (presenter.lead_slots_ > cap) presenter.ClampLeadLocked(cap);
+        return cap;
+    }
     // The lead, the policy's floors and its calm time, as a run left them.
     static void Set(FrameGenPresenter& presenter, std::uint32_t lead, std::uint32_t floor, std::uint32_t proven,
                     bool floor_failed, Clock::time_point calm) {
@@ -17161,6 +17184,7 @@ class FrameGenLeadTestPeer {
         FrameGenPresenter::JitWrite write;
         write.ring_short = true;
         write.ring_short_id = id;
+        write.ring_short_composed = presenter.quad_mode_;
         write.ring_short_lead = presenter.lead_slots_;
         write.ring_short_multiplier = 2;
         write.ring_short_at = Clock::now();
@@ -17657,18 +17681,6 @@ class FrameGenFlowTestPeer {
     static std::uint32_t AutoMultiplier(FrameGenPresenter& p) {
         std::scoped_lock lock(p.mutex_);
         return p.auto_.Multiplier();
-    }
-    // Refreshes per real frame, and the lead cap at `multiplier` for them.
-    static std::uint32_t LeadCap(FrameGenPresenter& p, FrameGenMultiplier setting, std::uint32_t multiplier,
-                                 double interval, bool rule = true) {
-        std::scoped_lock lock(p.mutex_);
-        p.jit_ = true;
-        p.settings_.multiplier = setting;
-        p.dynamic_interval_slots_ = interval;
-        FrameGenAutoRules rules = p.auto_.Rules();
-        rules.fill_hold = rule;
-        p.auto_.SetRules(rules);
-        return p.LeadCapLocked(multiplier);
     }
     static void SetBacklog(FrameGenPresenter& p, Clock::time_point now, std::uint64_t candidate, bool pending,
                            std::uint32_t multiplier) {
@@ -18606,16 +18618,169 @@ void TestFlowBudgetRetriesMildOverrun() {
     Check(!st.hardware && st.probes == 0, "flow budget: 9.5 ms is left at once and not probed");
 }
 
-// Auto holding 2x through longer frames gets the lead cap Dynamic has for
-// them; a game that keeps 2x, a fixed 2x, and Auto without the rule do not.
+// Auto holding 2x through longer frames caps the lead at 4 refreshes per real
+// frame as measured, once they have lasted a second: neither a hitch nor the
+// measure's own noise moves the cap, and with it the lead and its history.
+// From 3x, and with the rule off, it stays at 4 per multiplier.
 void TestLeadCapFollowsHeldFrames() {
-    FrameGenPresenter p;
-    using Peer = FrameGenFlowTestPeer;
-    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.04) == 8, "lead cap: Auto at 2x keeping 2x");
-    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.35) == 12, "lead cap: Auto at 2x, 2.35 refreshes a frame");
-    Check(Peer::LeadCap(p, FrameGenMultiplier::k2, 2, 2.35) == 8, "lead cap: fixed 2x");
-    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.35, false) == 8, "lead cap: Auto, rule off");
-    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 4, 4.8) == 16, "lead cap: no higher than 4x's");
+    using Peer = FrameGenLeadTestPeer;
+    const auto start = std::chrono::steady_clock::now();
+    // The highest and lowest cap over `seconds` of waits 25 ms apart, and
+    // how often it came down; interval(i): refreshes per real frame.
+    struct Caps {
+        std::uint32_t last{0};
+        int lowered{0};
+    };
+    const auto run = [](FrameGenPresenter& p, std::chrono::steady_clock::time_point& t, double seconds,
+                        const std::function<double(int)>& interval, std::uint32_t multiplier = 2) {
+        Caps caps;
+        for (int i = 0; i < static_cast<int>(seconds * 40.0); ++i) {
+            t += 25ms;
+            const std::uint32_t cap = Peer::Wait(p, t, interval(i), multiplier);
+            caps.lowered += caps.last && cap < caps.last ? 1 : 0;
+            caps.last = cap;
+        }
+        return caps;
+    };
+    const auto at = [](double refreshes) { return [refreshes](int) { return refreshes; }; };
+    {
+        FrameGenPresenter p;
+        auto t = start;
+        Peer::PrepareAuto(p, FrameGenLeadPolicy{}, 2.0);
+        Check(run(p, t, 3.0, at(2.04)).last == 8, "lead cap: a game keeping 2x");
+        Check(run(p, t, 0.9, at(2.4)).last == 8, "lead cap: not raised within a second");
+        Check(run(p, t, 0.3, at(2.4)).last == 10, "lead cap: 2.4 refreshes a frame, 10");
+        Check(run(p, t, 0.9, at(2.0)).last == 10, "lead cap: not lowered within a second");
+        Check(run(p, t, 0.3, at(2.0)).last == 8, "lead cap: back at 2x's");
+        // A hitch of ten refreshes, smoothed: above for about half a second.
+        Check(run(p, t, 1.0, [](int i) { return 2.0 + 0.8 * std::pow(0.9, i); }).last == 8,
+              "lead cap: a hitch does not raise it");
+        // 40 to 45 fps, the measure swinging across 2.1 twice a second.
+        const Caps swing = run(p, t, 10.0, [](int i) { return 2.1 + 0.15 * std::sin(i * 0.3); });
+        Check(swing.last == 8 && swing.lowered == 0, "lead cap: the measure's noise does not move it (" +
+                                                         std::to_string(swing.lowered) + " times down)");
+    }
+    {
+        FrameGenPresenter p;
+        auto t = start;
+        Peer::PrepareAuto(p, FrameGenLeadPolicy{}, 2.4);
+        Check(run(p, t, 3.0, at(2.4)).last == 10, "lead cap: raised at 2x");
+        Check(run(p, t, 3.0, at(3.6), 3).last == 12, "lead cap: 3x stays at 12");
+        Check(run(p, t, 0.1, at(2.4)).last == 8, "lead cap: 2x again starts at 8");
+        Peer::PrepareAuto(p, FrameGenLeadPolicy{}, 2.4, false);
+        Check(run(p, t, 3.0, at(2.4)).last == 8, "lead cap: rule off");
+    }
+}
+
+// Dynamic at 2.3 refreshes per real frame caps the lead at 12, not 8: from
+// 10, two real frames finding the ring short lower the ceiling to 9, which
+// is a ceiling to Status, the summary and the lead policy as one below 8 is.
+void TestLeadCeilingDynamicAboveEight() {
+    using Peer = FrameGenLeadTestPeer;
+    const std::string name = "ring ceiling, Dynamic above 8";
+    CeilingGame game(true, FrameGenSynthesisMode::kExtrapolate, FrameGenMultiplier::kDynamic);
+    game.presenter.SetDynamicPolicy(GuardDynamic());
+    game.presenter.SetLeadPolicy(PinnedLead(10, true));
+    const auto works = QuadTicks(game.runtime, {2, 3});
+    auto composing = [&] {
+        const FrameGenStatus status = game.presenter.Status();
+        return status.threaded && status.quad && !status.standby;
+    };
+    game.Run(3000ms, works, composing);
+    Check(composing(), name + ": composing under Dynamic");
+    // Pinned, it starts at 8: nothing is measured yet. Put there again once
+    // the measure is well above 2.
+    game.Run(1500ms, works);
+    Peer::Set(game.presenter, 10, 0, 0, false, std::chrono::steady_clock::now());
+    game.Run(500ms, works);
+    const FrameGenStatus before = game.presenter.Status();
+    Check(before.lead_slots == 10 && before.lead_ceiling == 0 && before.multiplier == 2,
+          name + ": a lead of 10 at " + std::to_string(before.refreshes_per_real_frame) + " refreshes a frame (" +
+              std::to_string(before.lead_slots) + ")");
+    Peer::RingShort(game.presenter, 1);
+    Peer::RingShort(game.presenter, 2);
+    game.Run(300ms, works);
+    const FrameGenStatus after = game.presenter.Status();
+    Check(after.lead_ring_downs == 1 && after.lead_slots == 9 && after.lead_ceiling == 9,
+          name + ": lowered to 9, a ceiling (lead " + std::to_string(after.lead_slots) + ", ceiling " +
+              std::to_string(after.lead_ceiling) + ")");
+    Check(game.Ordered() && composing(), name + ": calls stayed ordered, still composing");
+}
+
+// The ring's ceiling below a cap Auto raised past 8 at 2x: still a ceiling.
+// Judged against 4 * multiplier, one at 9 was none: frames late at it neither
+// undid it nor raised it, and the lead stayed a refresh short for good.
+// And one learned while the game kept 2x goes once it has slowed for a
+// second, not for a hitch.
+void TestLeadCeilingUnderRaisedCap() {
+    using Peer = FrameGenLeadTestPeer;
+    using Clock = std::chrono::steady_clock;
+    FrameGenLeadPolicy policy;
+    policy.probe_after = 1000ms;
+    policy.judge = 500ms;
+    policy.explore_after = 700ms;
+    policy.explore_max = 1400ms;
+    policy.hitch_span = 40ms;
+    policy.event_window = 400ms;
+    policy.ring_ceiling = true;
+    // Lowered from 10 to 9, the cap at 10.
+    const auto lower = [&](FrameGenPresenter& presenter, const std::string& name) {
+        Peer::PrepareAuto(presenter, policy, 2.4);
+        const auto now = Clock::now();
+        Peer::Wait(presenter, now - 3s, 2.4);
+        Peer::Wait(presenter, now - 2s, 2.4);
+        Check(Peer::Wait(presenter, now, 2.4) == 10, name + ": the cap is 10");
+        Peer::Set(presenter, 10, 10, 10, false, now - 400ms);
+        Peer::RingShort(presenter, 1);
+        Peer::RingShort(presenter, 2);
+        const Peer::State lowered = Peer::Get(presenter);
+        Check(lowered.lead == 9 && lowered.ceiling == 9 && lowered.ring_downs == 1,
+              name + ": lowered to 9 (" + LeadStateText(lowered) + ")");
+        Check(presenter.Status().lead_ceiling == 9, name + ": Status has the ceiling");
+    };
+    const auto late = [](FrameGenPresenter& presenter) {
+        for (int i = 0; i < 2; ++i) Peer::Frame(presenter, true);
+    };
+    {
+        const std::string name = "ring ceiling under a raised cap, undone";
+        FrameGenPresenter presenter;
+        lower(presenter, name);
+        late(presenter);
+        Peer::Age(presenter, 100ms);
+        late(presenter);
+        const Peer::State undone = Peer::Get(presenter);
+        Check(undone.lead == 10 && undone.ceiling == 0 && undone.ring_undone == 1,
+              name + ": late in two events while judged, 10 is back (" + LeadStateText(undone) + ")");
+    }
+    {
+        const std::string name = "ring ceiling under a raised cap, raised";
+        FrameGenPresenter presenter;
+        lower(presenter, name);
+        Peer::Age(presenter, 800ms); // judged and held, the retry wait run out
+        late(presenter);
+        Peer::Age(presenter, 100ms);
+        late(presenter);
+        const Peer::State raised = Peer::Get(presenter);
+        Check(raised.lead == 10 && raised.ring_raises == 1,
+              name + ": late in two events later, 10 is tried again (" + LeadStateText(raised) + ")");
+    }
+    for (const bool hitch : {true, false}) {
+        const std::string name = std::string("ring ceiling, Auto ") + (hitch ? "hitches" : "slows down");
+        FrameGenPresenter presenter;
+        Peer::PrepareAuto(presenter, policy, 2.0);
+        Peer::Set(presenter, 8, 8, 8, false, Clock::now() - 400ms);
+        Peer::RingShort(presenter, 1);
+        Peer::RingShort(presenter, 2);
+        Check(Peer::Get(presenter).ceiling == 7, name + ": lowered to 7 at 2 refreshes a frame");
+        auto t = Clock::now();
+        for (int i = 0; i < 60; ++i) {
+            t += 25ms;
+            Peer::Wait(presenter, t, hitch ? 2.0 + 0.8 * std::pow(0.9, i) : 2.4);
+        }
+        const Peer::State after = Peer::Get(presenter);
+        Check(after.ceiling == (hitch ? 7u : 0u),
+              name + ": the ceiling " + (hitch ? "stays" : "goes") + " (" + LeadStateText(after) + ")");
+    }
 }
 
 void TestM3E4SlackFastMultiSlotDropAndBlindDropGuard() {
@@ -19212,6 +19377,8 @@ int main(int argc, char** argv) {
     RUN(TestLeadCeilingSummaryAndSwitch);
     RUN(TestLeadCeilingProbeAndTrial);
     RUN(TestLeadCeilingRaisesOnBursts);
+    RUN(TestLeadCeilingUnderRaisedCap);
+    RUN(TestLeadCeilingDynamicAboveEight);
     RUN(TestLeadCeilingActsThroughHitches);
     if (g_group) {
         RunPolicyTests();

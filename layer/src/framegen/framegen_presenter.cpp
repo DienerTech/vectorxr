@@ -1608,6 +1608,7 @@ void FrameGenPresenter::ResetLeadLocked() {
     // The ring's ceilings were this run's: another mode, rate or engagement
     // captures on another timing.
     ResetRingCeilingLocked();
+    auto_lead_cap_ = {};
     logged_ring_held_ = false;
 }
 
@@ -1623,18 +1624,51 @@ std::uint32_t FrameGenPresenter::RingLeadFloorLocked(std::uint32_t multiplier) c
     return FrameGenRingLeadFloor(JitRingLocked(quad_mode_), jit_interpolate_, DynamicLocked() ? 1 : multiplier);
 }
 
+void FrameGenPresenter::UpdateAutoLeadCapLocked(std::uint32_t multiplier, Clock::time_point now) {
+    // At 2x only: from 3x Auto held its multiplier through longer frames
+    // before fill_hold did, at 4 refreshes per multiplier.
+    if (!AutoHoldsLongerFramesLocked() || multiplier != 2 || dynamic_interval_slots_ <= 0.0) {
+        auto_lead_cap_ = {};
+        return;
+    }
+    AutoLeadCap& held = auto_lead_cap_;
+    if (held.cap == 0) {
+        held.cap = 4 * multiplier;
+    }
+    // Less a tenth of a refresh: the noise of a game that keeps 2x.
+    const auto wanted = static_cast<std::uint32_t>(
+        std::clamp(std::ceil(4.0 * (dynamic_interval_slots_ - 0.1)), 4.0 * multiplier, 16.0));
+    if (wanted == held.cap) {
+        held.since.reset();
+        return;
+    }
+    const bool more = wanted > held.cap;
+    if (!held.since || more != (held.next > held.cap)) {
+        held.since = now;
+        held.next = wanted;
+        return;
+    }
+    held.next = more ? std::min(held.next, wanted) : std::max(held.next, wanted);
+    if (now - *held.since >= kLeadCapSettle) {
+        held.cap = held.next;
+        held.since.reset();
+    }
+}
+
+std::uint32_t FrameGenPresenter::BaseLeadCapLocked(std::uint32_t multiplier) const {
+    if (DynamicLocked()) {
+        // As measured.
+        return dynamic_interval_slots_ > 0.0
+                   ? 4 * std::max(multiplier, static_cast<std::uint32_t>(
+                                                  std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
+                   : 4 * multiplier;
+    }
+    return multiplier == 2 && AutoHoldsLongerFramesLocked() ? std::max(4 * multiplier, auto_lead_cap_.cap)
+                                                            : 4 * multiplier;
+}
+
 std::uint32_t FrameGenPresenter::LeadCapLocked(std::uint32_t multiplier) const {
-    // Refreshes per real frame the cap is for: Dynamic's as measured, and
-    // Auto's where it holds a multiplier through frames that take longer
-    // (FrameGenAutoRules::fill_hold), past the noise of a game that keeps it.
-    const double interval = DynamicLocked() ? dynamic_interval_slots_
-                            : jit_ && settings_.multiplier == FrameGenMultiplier::kAuto && auto_.Rules().fill_hold
-                                ? dynamic_interval_slots_ - 0.1
-                                : 0.0;
-    const std::uint32_t base_mult =
-        interval > 0.0 ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(interval), 2.0, 4.0)))
-                       : multiplier;
-    const std::uint32_t base_cap = 4 * base_mult;
+    const std::uint32_t base_cap = BaseLeadCapLocked(multiplier);
     if (!RingCeilingLocked() || multiplier > 4 || !jit_) {
         return base_cap;
     }
@@ -1658,7 +1692,7 @@ bool FrameGenPresenter::RingJudgedLocked(const LeadRing& ring, Clock::time_point
 }
 
 void FrameGenPresenter::ExpireRingCeilingLocked(std::uint32_t multiplier, Clock::time_point now) {
-    if (multiplier > 4 || !DynamicLocked()) {
+    if (multiplier > 4 || !(DynamicLocked() || AutoHoldsLongerFramesLocked())) {
         return;
     }
     LeadRing& ring = lead_ring_[multiplier];
@@ -1674,8 +1708,18 @@ void FrameGenPresenter::ExpireRingCeilingLocked(std::uint32_t multiplier, Clock:
     // the same run slowed to 2.3, whose ring holds two refreshes more.
     const double more = 1.0 / static_cast<double>(slots - (jit_interpolate_ ? 1 : 2));
     if (dynamic_interval_slots_ < ring.interval + more) {
+        ring.slower_since.reset();
         return;
     }
+    if (!DynamicLocked()) {
+        if (!ring.slower_since) {
+            ring.slower_since = now;
+        }
+        if (now - *ring.slower_since < kLeadCapSettle) {
+            return;
+        }
+    }
+    ring.slower_since.reset();
     const std::uint32_t ceiling = ring.ceiling;
     ring.ceiling = 0;
     ring.trial.reset();
@@ -1816,6 +1860,7 @@ void FrameGenPresenter::NoteRingShortLocked(const JitWrite& write, Clock::time_p
     ring.ceiling = target;
     ring.changed_at = now;
     ring.interval = dynamic_interval_slots_;
+    ring.slower_since.reset();
     ++totals_.lead_ring_downs;
     ClampLeadLocked(target);
     if (as_probe) {
@@ -9176,7 +9221,8 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // short for (DCS on Virtual Desktop, Pierpaolo 2026-10-20:
         // TestLeadCeilingActsThroughHitches).
         std::uint32_t cap = LeadCapLocked(multiplier);
-        const bool at_ceiling = cap < 4 * multiplier && lead_slots_ >= cap;
+        const std::uint32_t base_cap = BaseLeadCapLocked(multiplier);
+        const bool at_ceiling = cap < base_cap && lead_slots_ >= cap;
         const bool judged = at_ceiling && RingJudgedLocked(lead_ring_[multiplier], now);
         bool repeated = false; // late in a second event within event_window
         if (at_ceiling && late) {
@@ -9252,7 +9298,7 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                     }
                     cap = LeadCapLocked(multiplier);
                 } else if (repeated && now - ring.changed_at >= ring.retry) {
-                    ring.ceiling = cap + 1 >= 4 * multiplier ? 0 : cap + 1;
+                    ring.ceiling = cap + 1 >= base_cap ? 0 : cap + 1;
                     ring.raised = true;
                     ring.late_event.reset();
                     ring.changed_at = now;
@@ -9976,7 +10022,9 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     // after the previous one's: it must end about a real frame interval
     // earlier than it is shown.
     const bool interpolate_jit = interpolate && jit_;
-    ExpireRingCeilingLocked(multiplier, Clock::now());
+    const Clock::time_point cap_now = Clock::now();
+    ExpireRingCeilingLocked(multiplier, cap_now);
+    UpdateAutoLeadCapLocked(multiplier, cap_now);
     const std::uint32_t cap = LeadCapLocked(multiplier);
     if (lead_slots_ == 0) {
         // Until measured, assume the frame takes one application frame.
@@ -10584,7 +10632,7 @@ void FrameGenPresenter::SummaryLocked(Clock::time_point now) {
         // or step down of the policy's is judged, as with it on), so it
         // compares with ringMoves of a flight with it on.
         const std::uint32_t cap_multiplier = std::max(2u, EffectiveMultiplierLocked());
-        const std::uint32_t cap4 = 4 * cap_multiplier;
+        const std::uint32_t cap4 = BaseLeadCapLocked(cap_multiplier);
         const std::uint32_t ring_cap = LeadCapLocked(cap_multiplier);
         const std::string ring_text =
             ", ringShort=" + std::to_string(delta(&Totals::ring_short)) + "/" +
@@ -12538,7 +12586,7 @@ FrameGenStatus FrameGenPresenter::Status() const {
     {
         const std::uint32_t multiplier = std::max(2u, EffectiveMultiplierLocked());
         const std::uint32_t cap = LeadCapLocked(multiplier);
-        status.lead_ceiling = cap < 4 * multiplier ? cap : 0;
+        status.lead_ceiling = cap < BaseLeadCapLocked(multiplier) ? cap : 0;
     }
     status.lead_ceiling_on = RingCeilingLocked();
     status.ring_short = totals_.ring_short;
