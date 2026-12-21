@@ -2076,6 +2076,11 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     // (e.g., 8-11 ms on high-res stereo vs ~1.3 ms for Balanced shader flow),
     // switch immediately via non-blocking rolling handoff instead of waiting
     // for multi-window failure cascades.
+    // That is for flow far over the budget, which only a smaller image cures.
+    // A little over (Star Citizen, 2026-12-21: 5.0 ms against 4.2, judged on
+    // the first second after hardware flow was set up, and shader flow for
+    // the 25 minutes after) is judged once it has settled, and hardware is
+    // tried again after the back-off any other fallback has.
     if (hw_measure_lag_ms_.size() >= 8 && hw_ofa_ms_.size() >= 8) {
         std::vector<double> lag_sorted(hw_measure_lag_ms_.begin(), hw_measure_lag_ms_.end());
         std::vector<double> ofa_sorted(hw_ofa_ms_.begin(), hw_ofa_ms_.end());
@@ -2087,14 +2092,30 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
         const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 11.111;
         const double lag_budget_ms = std::min(depth_readable_ ? 3.5 : 4.2, 0.40 * period_ms);
         const double ofa_budget_ms = std::min(depth_readable_ ? 3.0 : 3.5, 0.32 * period_ms);
-        if (med_lag > lag_budget_ms && med_ofa > ofa_budget_ms) {
-            interpolate_flow_budget_pixels_ = std::max<std::uint64_t>(1, active_pixels());
+        const bool over = med_lag > lag_budget_ms && med_ofa > ofa_budget_ms;
+        const bool far_over = over && med_lag > policy.budget_far * lag_budget_ms;
+        const bool settled = hw_measure_lag_ms_.size() >= policy.budget_samples &&
+                             hw_ofa_ms_.size() >= policy.budget_samples && now - start.start >= policy.budget_settle;
+        if (far_over || (over && settled)) {
+            const bool failed_probe = interpolate_flow_probing_;
             interpolate_flow_probing_ = false;
             ++interpolate_flow_fallbacks_;
-            interpolate_flow_probe_due_ = {};
-            SwitchInterpolateFlowLocked(false, now,
-                                        "auto latency budget: hardware flow " + Number(med_lag, 1) + " ms (OFA " +
-                                            Number(med_ofa, 1) + " ms) > " + Number(lag_budget_ms, 1) + " ms");
+            if (far_over) {
+                interpolate_flow_budget_pixels_ = std::max<std::uint64_t>(1, active_pixels());
+                interpolate_flow_probe_due_ = {};
+            } else {
+                if (failed_probe) {
+                    interpolate_flow_backoff_ = std::min(interpolate_flow_backoff_ * 2, policy.hold_max);
+                }
+                interpolate_flow_probe_due_ = now + interpolate_flow_backoff_;
+            }
+            SwitchInterpolateFlowLocked(
+                false, now,
+                "auto latency budget: hardware flow " + Number(med_lag, 1) + " ms (OFA " + Number(med_ofa, 1) +
+                    " ms) > " + Number(lag_budget_ms, 1) + " ms" +
+                    (far_over ? std::string()
+                              : "; shader hold " +
+                                    Number(std::chrono::duration<double>(interpolate_flow_backoff_).count(), 0) + " s"));
             return false;
         }
     }

@@ -345,6 +345,12 @@ struct FrameGenInterpolateFlowPolicy {
     std::uint64_t min_generated{30};
     std::uint64_t min_hardware_samples{8};
     std::uint32_t bad_windows{2};
+    // The latency budget: past budget_far times it hardware flow is left at
+    // once, until the image shrinks. Less far over, only on this many
+    // samples, this long into a window, and for shader_hold as above.
+    double budget_far{1.75};
+    std::size_t budget_samples{16};
+    std::chrono::milliseconds budget_settle{2000};
 };
 
 // A profile's experimental pacing settings, as the research switches they

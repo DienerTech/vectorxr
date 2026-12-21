@@ -18556,6 +18556,55 @@ void TestM3LatencyBudgetSwitchesHardwareToShaderFast() {
     }
 }
 
+// Hardware flow a little over its latency budget (5.0 ms against 4.2, Star
+// Citizen, 2026-12-21) is not judged on its first second, and shader flow is
+// not kept for the session: hardware is tried again after 60 s, then 120.
+void TestFlowBudgetRetriesMildOverrun() {
+    using Clock = std::chrono::steady_clock;
+    FrameGenPresenter p;
+    auto t = Clock::now();
+    FrameGenFlowTestPeer::Prepare(p, t);
+    const auto feed = [&](std::chrono::milliseconds length, double lag, double ofa) {
+        const auto until = t + length;
+        while (t < until) {
+            t += 25ms;
+            FrameGenFlowTestPeer::FeedHardwareLag(p, t, lag, ofa);
+        }
+        return FrameGenFlowTestPeer::Get(p);
+    };
+    auto st = feed(1500ms, 5.0, 4.1);
+    Check(st.hardware && st.fallbacks == 0, "flow budget: 5.0 ms is not judged on the first second and a half");
+    st = feed(1000ms, 5.0, 4.1);
+    Check(!st.hardware && st.fallbacks == 1 && st.reason.find("shader hold 60 s") != std::string::npos,
+          "flow budget: settled, it goes to shader flow for 60 s (" + st.reason + ")");
+    t += 58s;
+    FrameGenFlowTestPeer::Feed(p, t);
+    Check(!FrameGenFlowTestPeer::Get(p).hardware, "flow budget: not tried before the hold ends");
+    t += 3s;
+    FrameGenFlowTestPeer::Feed(p, t);
+    st = FrameGenFlowTestPeer::Get(p);
+    Check(st.hardware && st.probing && st.probes == 1, "flow budget: tried again after it");
+    st = feed(3000ms, 5.0, 4.1);
+    Check(!st.hardware && st.backoff == 120s, "flow budget: over it again, the hold doubles");
+    t += 121s;
+    FrameGenFlowTestPeer::Feed(p, t);
+    st = feed(3000ms, 1.8, 1.5);
+    Check(st.hardware && st.fallbacks == 2, "flow budget: within it, hardware flow stays");
+
+    // Far over the budget nothing changes: at once, and not tried again.
+    FrameGenPresenter heavy;
+    t = Clock::now();
+    FrameGenFlowTestPeer::Prepare(heavy, t);
+    for (int i = 0; i < 12; ++i) {
+        t += 25ms;
+        FrameGenFlowTestPeer::FeedHardwareLag(heavy, t, 9.5, 8.5);
+    }
+    t += 600s;
+    FrameGenFlowTestPeer::Feed(heavy, t);
+    st = FrameGenFlowTestPeer::Get(heavy);
+    Check(!st.hardware && st.probes == 0, "flow budget: 9.5 ms is left at once and not probed");
+}
+
 // Auto holding 2x through longer frames gets the lead cap Dynamic has for
 // them; a game that keeps 2x, a fixed 2x, and Auto without the rule do not.
 void TestLeadCapFollowsHeldFrames() {
@@ -19088,6 +19137,7 @@ int main(int argc, char** argv) {
     RUN(TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon);
     GROUP("m3");
     RUN(TestM3LatencyBudgetSwitchesHardwareToShaderFast);
+    RUN(TestFlowBudgetRetriesMildOverrun);
     RUN(TestLeadCapFollowsHeldFrames);
     RUN(TestM3E4SlackFastMultiSlotDropAndBlindDropGuard);
     RUN(TestM3ImmediateGpuBacklogArmsPromptlyAndIgnoresStalls);
