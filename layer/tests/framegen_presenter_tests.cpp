@@ -1706,6 +1706,7 @@ FrameGenAutoRules AutoRulesOff() {
     rules.engage_below = false;
     rules.reach = false;
     rules.cause_backoff = false;
+    rules.fill_hold = false;
     return rules;
 }
 

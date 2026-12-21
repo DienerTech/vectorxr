@@ -152,7 +152,7 @@ void FrameGenAutoController::SetDynamicPolicy(const FrameGenDynamicPolicy& polic
 
 void FrameGenAutoController::OnFrameUnjudged(TimePoint now, bool idle) {
     last_app_end_ = now;
-    cadence_.clear();
+    ClearCadence();
     if (idle) {
         below_since_.reset();
     }
@@ -160,7 +160,7 @@ void FrameGenAutoController::OnFrameUnjudged(TimePoint now, bool idle) {
 
 void FrameGenAutoController::OnChange(TimePoint now) {
     changed_at_ = now;
-    cadence_.clear();
+    ClearCadence();
 }
 
 void FrameGenAutoController::OnSwapchainChange(TimePoint at) {
@@ -193,6 +193,7 @@ void FrameGenAutoController::Reenable() {
     halving_hold_ = dynamic_.hold;
     no_projection_ = false;
     below_since_.reset();
+    fill_below_since_.reset();
     disturbed_at_ = {};
     disturbance_ = Cause::kSustained;
     disturbance_text_.clear();
@@ -208,7 +209,7 @@ void FrameGenAutoController::Reenable() {
 
 void FrameGenAutoController::ResetSession() {
     multiplier_ = 1;
-    cadence_.clear();
+    ClearCadence();
     last_app_end_.reset();
     changed_at_ = {};
     probe_not_before_ = {};
@@ -250,7 +251,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         probing_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         log.push_back("Frame Generation automatic multiplier " + MultiplierText(before) + " -> " +
                       MultiplierText(multiplier_) +
                       ": process video memory is near its budget; it stays at most this until video memory "
@@ -279,7 +280,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         halving_hold_ = std::min(halving_hold_ * 2, dynamic_.hold_max);
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         log.push_back("Frame Generation automatic multiplier " + MultiplierText(before) + " -> full rate: " +
                       framegen_auto::kHalvingStandDown + "; frames pass straight through, retrying in " +
                       Number(std::chrono::duration<double>(hold).count(), 0) + " s.");
@@ -306,7 +307,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         decision.left_no_projection = true;
         no_projection_ = true;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         late_at_ceiling_since_.reset();
         below_since_.reset();
         return decision;
@@ -315,7 +316,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         no_projection_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
         return decision;
     }
@@ -343,7 +344,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         veto_logged_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
         late_at_ceiling_since_.reset();
         log.push_back("Frame Generation automatic multiplier " +
@@ -656,9 +657,8 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         if (probing_) {
             probe_started_at_ = now;
         }
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
-        fill_below_since_.reset();
         veto_logged_ = false;
         const bool stepped_up = multiplier_ > before && !gave_up_inline;
         // Why it stepped up: for a hitch or a mode switch where one ended

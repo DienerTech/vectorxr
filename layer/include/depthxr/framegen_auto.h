@@ -281,6 +281,12 @@ private:
         TimePoint at{};
     };
 
+    // The cadence starts afresh, and with it the second below the
+    // multiplier's rate judged on it (fill_hold).
+    void ClearCadence() {
+        cadence_.clear();
+        fill_below_since_.reset();
+    }
     // Whether the game's own time per frame is within reach of `slots`
     // periods a frame (`period`: the grid its frames are timed by).
     bool ProbeInReach(const Frame& frame, std::uint32_t slots, std::int64_t period) const;
