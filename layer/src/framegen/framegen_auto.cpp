@@ -515,17 +515,29 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
     // well above the 1/(multiplier * kLateFactor) threshold (24 fps at 90 Hz)
     // and closer to 3x (30 fps) than 4x (22.5 fps). Require the 1 s rolling rate
     // to actually fall below refresh / (multiplier * kLateFactor) before escalating 3x -> 4x.
-    bool marginal_high_mult_beat = false;
-    if (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3 && frame.app_frames &&
+    // Where every refresh between real frames is generated for its own time
+    // (fill_hold), the same holds from 2x and for probes: a game at 40 fps
+    // takes two refreshes for most frames and three for the rest, every
+    // refresh shows a new image either way, and 3x would only hold it to 30.
+    const bool fill = rules_.fill_hold && frame.threaded && frame.fills_gaps && multiplier_ >= 2;
+    bool keeps_rate = false;
+    double engaged_rate = 0.0; // for the log
+    if ((fill || (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3)) && frame.app_frames &&
         cadence_period > 0) {
-        const double rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
+        engaged_rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
         const double refresh = 1e9 / static_cast<double>(cadence_period);
         const double min_hold_rate = refresh / (static_cast<double>(multiplier_) * kLateFactor);
-        if (rate >= min_hold_rate) {
-            marginal_high_mult_beat = true;
-        }
+        keeps_rate = engaged_rate >= min_hold_rate * (fill && probing_ ? rules_.fill_margin : 1.0);
     }
-    const bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !marginal_high_mult_beat;
+    bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !keeps_rate;
+    if (!fill || probing_ || !late_share) {
+        fill_below_since_.reset();
+    } else {
+        if (!fill_below_since_) {
+            fill_below_since_ = now;
+        }
+        late_share = now - *fill_below_since_ >= rules_.fill_below;
+    }
     if (late_share || below) {
         if (late_share) {
             late_percent_ = recent_late * 100 / recent;
@@ -646,6 +658,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         }
         cadence_.clear();
         below_since_.reset();
+        fill_below_since_.reset();
         veto_logged_ = false;
         const bool stepped_up = multiplier_ > before && !gave_up_inline;
         // Why it stepped up: for a hitch or a mode switch where one ended
@@ -707,7 +720,9 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
                 (before == 1 ? std::string("full rate") : MultiplierText(before)) + " -> " +
                 (multiplier_ == 1 ? std::string("full rate") : MultiplierText(multiplier_)) +
                 (up ? " (" + std::string(probe_failed ? "the probe failed: " : "") +
-                          (late_share ? std::to_string(late_percent_) + "% of frames late" : below_text) +
+                          (late_share ? std::to_string(late_percent_) + "% of frames late" +
+                                            (fill ? ", the game at " + Number(engaged_rate, 1) + " fps" : std::string())
+                                      : below_text) +
                           "; cause: " + cause_text +
                           (recheck ? ", checked again in " +
                                          Number(std::chrono::duration<double>(rules_.transient_recheck).count(),

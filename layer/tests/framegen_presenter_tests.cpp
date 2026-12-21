@@ -15322,10 +15322,13 @@ void RunHitch(AutoGame& game) {
 // again after a few seconds: the game is back at 2x within seconds. A second
 // hitch soon after backs off as sustained lateness does, and with the rule
 // off the step waits out the back-off (framegen_auto_tests,
-// TestHitchStepsBackSoon): here, all rules end to end.
+// TestHitchStepsBackSoon): here, end to end, with late frames alone stepping
+// up (fill_hold off). By default the same hitch steps nothing up:
+// TestAutoHitchKeepsMultiplier.
 void TestAutoHitchStepsBackSoon() {
     const std::string name = "auto hitch";
     FrameGenAutoRules rules;
+    rules.fill_hold = false;
     rules.transient_recheck = 500ms;
     rules.transient_spacing = 20s;
     AutoGame game("auto-hitch", rules);
@@ -15362,6 +15365,34 @@ void TestAutoHitchStepsBackSoon() {
           name + ": it is back at 2x within seconds and stays (" + std::to_string(back_after) + " s, " +
               std::to_string(settled) + "x" + said + ")");
     Check(game.log.Lines("checked again in").size() == 1, name + ": the log names the short check, once" + said);
+    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+}
+
+// The same hitch with the shipped rules: just in time each refresh between
+// the late frames still shows a new image, the game is back at its rate
+// within the second fill_below asks for, and Auto stays at 2x throughout.
+void TestAutoHitchKeepsMultiplier() {
+    const std::string name = "auto hitch, held";
+    AutoGame game("auto-hitch-held", FrameGenAutoRules{});
+    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 60s);
+    game.presenter.SetDynamicPolicy(QuickAutoRate());
+    RunWork(*game.app, 7000ms, PeriodsOfWork(kPeriod, 1.6),
+            [&](const XrFrameState&) { return game.Multiplier() == 2 && game.presenter.Status().threaded; });
+    RunWork(*game.app, 1500ms, {6ms});
+    const std::uint32_t steady = game.Multiplier();
+    std::uint32_t highest = steady;
+    for (int hitch = 0; hitch < 2; ++hitch) {
+        RunHitch(game);
+        RunWork(*game.app, 2000ms, {6ms}, [&](const XrFrameState&) {
+            highest = std::max(highest, game.Multiplier());
+            return false;
+        });
+    }
+    game.presenter.Stop();
+    const std::string said = AutoLines(game.log);
+    Check(steady == 2 && highest == 2,
+          name + ": two hitches leave Auto at 2x (" + std::to_string(steady) + "x, up to " + std::to_string(highest) +
+              "x" + said + ")");
     Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
 }
 
@@ -17609,6 +17640,35 @@ class FrameGenFlowTestPeer {
         p.NoteGpuTimingLocked(timing.submission, frame, std::nullopt, {timing}, {}, true);
         p.UpdateInterpolateFlowLocked(now, FrameGenSynthesisMode::kInterpolate, true);
     }
+    // The first-use budget exceeded for two seconds up to now, by a game at
+    // 20 fps: held to passthrough.
+    static bool TripSourceBudget(FrameGenPresenter& p) {
+        std::scoped_lock lock(p.mutex_);
+        const auto now = Clock::now();
+        p.source_budget_.Configure(FrameGenSourceBudget::kDefaultLimit);
+        p.source_budget_.Start(now - 10s);
+        std::uint64_t source = 1;
+        for (auto at = now - 7s; at <= now && !p.source_budget_.Held(); at += 50ms) {
+            p.source_budget_.Observe(source++, at - 190ms, at);
+        }
+        return p.source_budget_.Held();
+    }
+    static std::uint32_t AutoMultiplier(FrameGenPresenter& p) {
+        std::scoped_lock lock(p.mutex_);
+        return p.auto_.Multiplier();
+    }
+    // Refreshes per real frame, and the lead cap at `multiplier` for them.
+    static std::uint32_t LeadCap(FrameGenPresenter& p, FrameGenMultiplier setting, std::uint32_t multiplier,
+                                 double interval, bool rule = true) {
+        std::scoped_lock lock(p.mutex_);
+        p.jit_ = true;
+        p.settings_.multiplier = setting;
+        p.dynamic_interval_slots_ = interval;
+        FrameGenAutoRules rules = p.auto_.Rules();
+        rules.fill_hold = rule;
+        p.auto_.SetRules(rules);
+        return p.LeadCapLocked(multiplier);
+    }
     static void SetBacklog(FrameGenPresenter& p, Clock::time_point now, std::uint64_t candidate, bool pending,
                            std::uint32_t multiplier) {
         std::scoped_lock lock(p.mutex_);
@@ -18432,6 +18492,40 @@ void TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon() {
     }
 }
 
+// While the first-use budget holds frames to passthrough Auto judges nothing:
+// a game at 30 fps there took more than a refresh for every frame, and Auto
+// came back from the hold at 4x. Then it recovers, at the multiplier it had.
+void TestAutoWaitsOutSourceBudget() {
+    const std::string name = "auto, first-use budget";
+    AutoGame game("auto-budget", FrameGenAutoRules{});
+    game.presenter.SetAutoPolicy(300ms, 500ms, 600ms, 800ms);
+    game.presenter.SetDynamicPolicy(QuickAutoRate());
+    FrameGenResolvedSettings settings;
+    settings.enabled = true;
+    settings.synthesis_mode = FrameGenSynthesisMode::kInterpolate;
+    settings.multiplier = FrameGenMultiplier::kAuto;
+    settings.auto_lowest_multiplier = 2;
+    game.presenter.Configure(settings);
+    RunTicksAtFullRate(game, 5000ms, {1}, 4ms, [&](const XrFrameState&) { return game.Multiplier() >= 2; });
+    Check(game.Multiplier() == 2, name + ": engaged at 2x" + AutoLines(game.log));
+    Check(FrameGenFlowTestPeer::TripSourceBudget(game.presenter), name + ": the budget is exceeded");
+    std::uint32_t highest = 0;
+    RunTicksAtFullRate(game, 2500ms, {5}, 4ms, [&](const XrFrameState&) {
+        highest = std::max(highest, FrameGenFlowTestPeer::AutoMultiplier(game.presenter));
+        return false;
+    });
+    Check(game.presenter.Status().source_standby, name + ": still held for a game no faster than it was");
+    Check(highest == 2, name + ": Auto keeps 2x while held (" + std::to_string(highest) + "x)" + AutoLines(game.log));
+    bool back = false;
+    RunTicksAtFullRate(game, 6000ms, {1}, 4ms, [&](const XrFrameState&) {
+        back = !game.presenter.Status().source_standby && game.Multiplier() == 2;
+        return back;
+    });
+    game.presenter.Stop();
+    Check(back, name + ": a game that recovers is generated for again, at 2x" + AutoLines(game.log));
+    Check(!game.runtime.ordering_violation && !g_release_violation, name + ": calls stayed ordered");
+}
+
 void TestM3LatencyBudgetSwitchesHardwareToShaderFast() {
     using Clock = std::chrono::steady_clock;
     // Fast hardware OFA (~1.5 ms) stays on hardware.
@@ -18460,6 +18554,18 @@ void TestM3LatencyBudgetSwitchesHardwareToShaderFast() {
         Check(st.reason.find("auto latency budget") != std::string::npos,
               "M3: slow OFA auto-switch reason must mention auto latency budget (got '" + st.reason + "')");
     }
+}
+
+// Auto holding 2x through longer frames gets the lead cap Dynamic has for
+// them; a game that keeps 2x, a fixed 2x, and Auto without the rule do not.
+void TestLeadCapFollowsHeldFrames() {
+    FrameGenPresenter p;
+    using Peer = FrameGenFlowTestPeer;
+    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.04) == 8, "lead cap: Auto at 2x keeping 2x");
+    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.35) == 12, "lead cap: Auto at 2x, 2.35 refreshes a frame");
+    Check(Peer::LeadCap(p, FrameGenMultiplier::k2, 2, 2.35) == 8, "lead cap: fixed 2x");
+    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 2, 2.35, false) == 8, "lead cap: Auto, rule off");
+    Check(Peer::LeadCap(p, FrameGenMultiplier::kAuto, 4, 4.8) == 16, "lead cap: no higher than 4x's");
 }
 
 void TestM3E4SlackFastMultiSlotDropAndBlindDropGuard() {
@@ -18982,6 +19088,7 @@ int main(int argc, char** argv) {
     RUN(TestWedgedThreadedEndSlotWaitBoundedExitAndAbandon);
     GROUP("m3");
     RUN(TestM3LatencyBudgetSwitchesHardwareToShaderFast);
+    RUN(TestLeadCapFollowsHeldFrames);
     RUN(TestM3E4SlackFastMultiSlotDropAndBlindDropGuard);
     RUN(TestM3ImmediateGpuBacklogArmsPromptlyAndIgnoresStalls);
     RUN(TestM3RunningStartWindowSurvivesSingleWaitDip);
@@ -18996,9 +19103,11 @@ int main(int argc, char** argv) {
     RUN(TestAutoCadenceLeavesOutUnrelatedFrames);
     RUN(TestAutoEngagesBelowRefresh);
     RUN(TestAutoLowestRate);
+    RUN(TestAutoWaitsOutSourceBudget);
     RUN(TestAutoGpuBoundNotProbedToFullRate);
     RUN(TestAutoProbesDownEarly);
     RUN(TestAutoHitchStepsBackSoon);
+    RUN(TestAutoHitchKeepsMultiplier);
     // The probe tests from before the rules, with the rules on: what they
     // assert must hold either way (a game that cannot run at full rate is
     // not probed there, a failed probe returns promptly, capture latency

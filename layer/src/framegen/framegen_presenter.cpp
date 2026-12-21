@@ -639,6 +639,10 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     //   VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF=0  a step up for a hitch or a
     //     mode switch waits the back-off before its probe, and a probe that
     //     fails for one doubles it, as a step up for sustained lateness does.
+    //   VECTORXR_FRAMEGEN_AUTO_FILL_HOLD=0  just in time, late frames alone
+    //     step 2x up to 3x again though the game keeps above 80% of 2x's rate
+    //     and every refresh shows a new image (and the lead cap follows the
+    //     multiplier alone).
     {
         FrameGenAutoRules rules = auto_.Rules();
         const auto rule = [&](const char* name, bool& value, const char* off) {
@@ -655,6 +659,8 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
              "probes by its back-off alone, without the game's measured work, as before 0.22");
         rule("VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF", rules.cause_backoff,
              "backs off the same after a hitch or a mode switch as after sustained lateness, as before 0.22");
+        rule("VECTORXR_FRAMEGEN_AUTO_FILL_HOLD", rules.fill_hold,
+             "steps up for late frames alone, whatever rate the game keeps, as before 0.22");
         auto_.SetRules(rules);
     }
     // VECTORXR_FRAMEGEN_HALVING_PUSH=<seconds>, 0 to 120: Dynamic keeps
@@ -1618,10 +1624,16 @@ std::uint32_t FrameGenPresenter::RingLeadFloorLocked(std::uint32_t multiplier) c
 }
 
 std::uint32_t FrameGenPresenter::LeadCapLocked(std::uint32_t multiplier) const {
+    // Refreshes per real frame the cap is for: Dynamic's as measured, and
+    // Auto's where it holds a multiplier through frames that take longer
+    // (FrameGenAutoRules::fill_hold), past the noise of a game that keeps it.
+    const double interval = DynamicLocked() ? dynamic_interval_slots_
+                            : jit_ && settings_.multiplier == FrameGenMultiplier::kAuto && auto_.Rules().fill_hold
+                                ? dynamic_interval_slots_ - 0.1
+                                : 0.0;
     const std::uint32_t base_mult =
-        (DynamicLocked() && dynamic_interval_slots_ > 0.0)
-            ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
-            : multiplier;
+        interval > 0.0 ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(interval), 2.0, 4.0)))
+                       : multiplier;
     const std::uint32_t base_cap = 4 * base_mult;
     if (!RingCeilingLocked() || multiplier > 4 || !jit_) {
         return base_cap;
@@ -3881,7 +3893,10 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     // Nor while the runtime's display times do not advance with the time:
     // frames pass straight through then, and judged against one refresh each
     // they would step the multiplier up for nothing.
-    if (!(automatic || dynamic) || period <= 0 || !RunnableLocked() || clock_displaced_) {
+    // Nor while the first-use budget holds frames to passthrough: against one
+    // refresh each, a game too heavy for the budget is late on every frame,
+    // and Auto would come back from the hold at 4x.
+    if (!(automatic || dynamic) || period <= 0 || !RunnableLocked() || clock_displaced_ || source_budget_.Held()) {
         auto_.OnFrameUnjudged(now, true);
         dynamic_below_since_.reset(); // standing by, the game's rate is measured afresh
         if (clock_displaced_ && dynamic && dynamic_standby_) {
@@ -3965,6 +3980,7 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     input.game_grid = GameGridLocked();
     input.pause_limit = PauseLimitLocked();
     input.threaded = compositor_running_;
+    input.fills_gaps = compositor_running_ && jit_;
     input.memory_pressure = memory_pressure;
     input.memory_ceiling = auto_memory_ceiling_;
     input.runtime_halving = runtime_halving_;
