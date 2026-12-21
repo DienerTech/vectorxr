@@ -7677,14 +7677,29 @@ void TestCropGateAndSwapchainJudgement() {
         for (const char* position : {"above", "below"}) {
             for (const bool fov_override : {false, true}) {
                 Expect(QuadViewsFoveatedCropConflict({position, false, fov_override}).empty(),
-                       "It bypasses itself for an application without XR_KHR_D3D11_enable");
+                       "It bypasses itself for an application it does not work on");
             }
         }
+        // 1.x works on Direct3D 11 applications only; 2.0 on Direct3D 12 and
+        // Vulkan ones too, and so does one whose version is not known.
+        using depthxr::QuadViewsFoveatedWorksOn;
+        for (const int major : {0, 1, 2, 3}) {
+            Expect(QuadViewsFoveatedWorksOn(major, true, false) && QuadViewsFoveatedWorksOn(major, true, true),
+                   "Every version works on a Direct3D 11 application");
+            Expect(QuadViewsFoveatedWorksOn(major, false, true) == (major != 1),
+                   "A Direct3D 12 or Vulkan application: from 2.0, version " + std::to_string(major));
+            Expect(!QuadViewsFoveatedWorksOn(major, false, false), "No version works on any other application");
+        }
+        Expect(depthxr::ModuleMajorVersion(GetModuleHandleW(L"kernel32.dll")) >= 6,
+               "A DLL's major version comes from its version resource");
+        Expect(depthxr::ModuleMajorVersion(nullptr) == 0 &&
+                   depthxr::ModuleMajorVersion(GetModuleHandleW(nullptr)) == 0,
+               "A module without a version resource has no known version");
         const std::string above = QuadViewsFoveatedCropConflict({"above", true, false});
         Expect(above.find("loaded above VectorXR") != std::string::npos &&
-                   above.find("Direct3D 11") != std::string::npos &&
+                   above.find("works on this game") != std::string::npos &&
                    above == QuadViewsFoveatedCropConflict({"above", true, true}),
-               "Above a Direct3D 11 application it is a conflict, whatever its settings: " + above);
+               "Above an application it works on it is a conflict, whatever its settings: " + above);
         const std::string below = QuadViewsFoveatedCropConflict({"below", true, true});
         Expect(below.find("loaded below VectorXR") != std::string::npos &&
                    below.find("fov_tangent") != std::string::npos,

@@ -48,7 +48,8 @@ defineEmits<{
 }>();
 
 // Performance Crop with Quadviews: it trims the peripheral views where
-// VectorXR makes the quad views (Direct3D 11 games), and stays off elsewhere.
+// VectorXR makes the quad views (Direct3D 11 and 12 games), and stays off
+// elsewhere.
 const cropOverlapWarnings = computed(() => cropWarnings(props.config));
 const diagnosticBindingWarnings = computed(() => savedBindingConflictWarnings(props.config, [
   props.config.modules.quadviews.diagnosticVisualizationBinding,

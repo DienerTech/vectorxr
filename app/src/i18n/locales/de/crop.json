@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "Andere Sichtfeld-Layer.",
-      "body": "{label} Performance Crop bleibt aus, solange OpenXR-Layer-crop-fov geladen ist. Neben Quad-Views-Foveated bleibt es in Direct3D-11-Spielen aus, wenn dieser Layer in der Layer-Reihenfolge über VectorXR steht oder seine Einstellungen das Sichtfeld ändern. Mit OpenXR Toolkit dessen Sichtfeld-Überschreibung ausgeschaltet lassen: zwei Sichtfeldänderungen addieren sich. Steht OpenXR Toolkit in der Layer-Reihenfolge unter VectorXR, arbeiten sein Foveated Rendering und Upscaling am nicht zugeschnittenen Bild, und die Render-Größe wird doppelt reduziert: Setze es über VectorXR oder schalte diese Funktionen aus."
+      "body": "{label} Performance Crop bleibt aus, solange OpenXR-Layer-crop-fov geladen ist. Neben Quad-Views-Foveated bleibt es in Direct3D-11-Spielen (ab Version 2.0 auch in Direct3D-12- und Vulkan-Spielen) aus, wenn dieser Layer in der Layer-Reihenfolge über VectorXR steht oder seine Einstellungen das Sichtfeld ändern. Mit OpenXR Toolkit dessen Sichtfeld-Überschreibung ausgeschaltet lassen: zwei Sichtfeldänderungen addieren sich. Steht OpenXR Toolkit in der Layer-Reihenfolge unter VectorXR, arbeiten sein Foveated Rendering und Upscaling am nicht zugeschnittenen Bild, und die Render-Größe wird doppelt reduziert: Setze es über VectorXR oder schalte diese Funktionen aus."
     }
   },
   "status": {

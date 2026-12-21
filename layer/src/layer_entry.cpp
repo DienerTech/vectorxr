@@ -804,32 +804,32 @@ std::string QuadViewsFoveatedPosition(const XrInstanceCreateInfo* create_info, c
                : "absent";
 }
 
+// Quad-Views-Foveated's DLL in this process: the one its enabled manifest
+// names, else the usual name; null when neither is loaded.
+HMODULE QuadViewsFoveatedModule() {
+    constexpr std::string_view kName = "XR_APILAYER_MBUCCHIA_quad_views_foveated";
+    for (const depthxr::ImplicitApiLayer& layer : depthxr::EnumerateImplicitApiLayers()) {
+        HMODULE module = nullptr;
+        if (layer.manifest.name == kName && !layer.library.empty() &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, layer.library.c_str(), &module)) {
+            return module;
+        }
+    }
+    return GetModuleHandleW(L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll");
+}
+
 // Whether Quad-Views-Foveated's settings may override a stereo application's
 // field of view (fov_tangent_x / fov_tangent_y), from the files it reads
 // them from: the settings.cfg beside its DLL, then the one in its folder
 // under %LOCALAPPDATA%. Only read, never written. True when either cannot
 // be judged.
-bool QuadViewsFoveatedMayOverrideFov() {
-    constexpr std::string_view kName = "XR_APILAYER_MBUCCHIA_quad_views_foveated";
-    // Its DLL: the one its enabled manifest names, else the usual name.
-    std::filesystem::path library;
-    for (const depthxr::ImplicitApiLayer& layer : depthxr::EnumerateImplicitApiLayers()) {
-        HMODULE module = nullptr;
-        if (layer.manifest.name == kName && !layer.library.empty() &&
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, layer.library.c_str(), &module)) {
-            library = layer.library;
-            break;
-        }
+bool QuadViewsFoveatedMayOverrideFov(HMODULE module) {
+    wchar_t path[MAX_PATH * 4];
+    const DWORD length = module ? GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) : 0;
+    if (length == 0 || length >= std::size(path)) {
+        return true;
     }
-    if (library.empty()) {
-        wchar_t path[MAX_PATH * 4];
-        const HMODULE module = GetModuleHandleW(L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll");
-        const DWORD length = module ? GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) : 0;
-        if (length == 0 || length >= std::size(path)) {
-            return true;
-        }
-        library = std::wstring(path, length);
-    }
+    const std::filesystem::path library(std::wstring(path, length));
     wchar_t local_app_data[MAX_PATH * 4];
     const DWORD local_length =
         GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, static_cast<DWORD>(std::size(local_app_data)));
@@ -1595,20 +1595,29 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     // list cannot be trusted: such scans sometimes come back empty), ahead of
     // the layer's other additions, and it never makes the application's
     // instance fail (see the retry below).
-    // Quad-Views-Foveated below VectorXR changes a Direct3D 11 stereo
-    // application's views only through its field-of-view override.
-    if (diagnostics.quad_views_foveated == "below" && diagnostics.app_requested_d3d11) {
-        try {
-            diagnostics.quad_views_foveated_fov_override = QuadViewsFoveatedMayOverrideFov();
-        } catch (...) {
-            diagnostics.quad_views_foveated_fov_override = true;
-        }
-    }
     diagnostics.vulkan_enable1_requested = ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable");
     diagnostics.vulkan_enable_version =
         ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable2") ? 2
         : diagnostics.vulkan_enable1_requested                                          ? 1
                                                                                         : 0;
+    // Quad-Views-Foveated works on more applications from 2.0. Below VectorXR
+    // it changes a stereo application's views only through its field-of-view
+    // override.
+    if (diagnostics.quad_views_foveated != "absent") {
+        try {
+            const HMODULE module = QuadViewsFoveatedModule();
+            diagnostics.quad_views_foveated_major = ModuleMajorVersion(module);
+            diagnostics.quad_views_foveated_works =
+                QuadViewsFoveatedWorksOn(diagnostics.quad_views_foveated_major, diagnostics.app_requested_d3d11,
+                                         app_requested_d3d12 || diagnostics.vulkan_enable_version != 0);
+            if (diagnostics.quad_views_foveated == "below" && diagnostics.quad_views_foveated_works) {
+                diagnostics.quad_views_foveated_fov_override = QuadViewsFoveatedMayOverrideFov(module);
+            }
+        } catch (...) {
+            diagnostics.quad_views_foveated_works = true;
+            diagnostics.quad_views_foveated_fov_override = true;
+        }
+    }
     // The application's graphics extension, of an API a bridge takes.
     const char* const bridged_extension = diagnostics.app_requested_d3d11              ? d3d11_extension
                                           : diagnostics.vulkan_enable_version == 2 ? "XR_KHR_vulkan_enable2"

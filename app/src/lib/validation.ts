@@ -871,7 +871,7 @@ export function frameGenTurboOverlap(config: VectorXRConfig): { applications: st
 
 // Applications where Performance Crop and Quadviews would both start. The
 // layer crops the peripheral views where it makes the quad views itself
-// (Direct3D 11 games) and keeps Performance Crop off elsewhere, which the
+// (Direct3D 11 and 12 games) and keeps Performance Crop off elsewhere, which the
 // app cannot tell apart. Applications covered only by both
 // default profiles are reported once, as `defaults`.
 export function cropQuadViewsOverlap(config: VectorXRConfig): { applications: string[]; defaults: boolean } {

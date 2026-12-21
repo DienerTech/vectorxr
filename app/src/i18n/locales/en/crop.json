@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "Other field-of-view layers.",
-      "body": "{label} Performance Crop stays off while OpenXR-Layer-crop-fov is loaded. Beside Quad-Views-Foveated it stays off in Direct3D 11 games, when that layer is above VectorXR in the layer order or its settings change the field of view. With OpenXR Toolkit, keep its field-of-view override off: two field-of-view changes add up. If OpenXR Toolkit is below VectorXR in the layer order, its foveated rendering and upscaling work on the uncropped image and the render size is reduced twice: put it above VectorXR, or turn those features off."
+      "body": "{label} Performance Crop stays off while OpenXR-Layer-crop-fov is loaded. Beside Quad-Views-Foveated it stays off in Direct3D 11 games (from version 2.0 also in Direct3D 12 and Vulkan games), when that layer is above VectorXR in the layer order or its settings change the field of view. With OpenXR Toolkit, keep its field-of-view override off: two field-of-view changes add up. If OpenXR Toolkit is below VectorXR in the layer order, its foveated rendering and upscaling work on the uncropped image and the render size is reduced twice: put it above VectorXR, or turn those features off."
     }
   },
   "status": {

@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "Inne warstwy pola widzenia.",
-      "body": "{label} Performance Crop pozostaje wyłączone, dopóki OpenXR-Layer-crop-fov jest załadowany. Przy Quad-Views-Foveated pozostaje wyłączone w grach Direct3D 11, gdy ta warstwa jest w kolejności warstw powyżej VectorXR albo jej ustawienia zmieniają pole widzenia. Z OpenXR Toolkit pozostaw wyłączone jego nadpisywanie pola widzenia: dwie zmiany pola widzenia się sumują. Jeśli OpenXR Toolkit jest w kolejności warstw poniżej VectorXR, jego renderowanie foveated i skalowanie działają na nieprzyciętym obrazie, a rozmiar renderowania jest zmniejszany dwukrotnie: umieść go powyżej VectorXR albo wyłącz te funkcje."
+      "body": "{label} Performance Crop pozostaje wyłączone, dopóki OpenXR-Layer-crop-fov jest załadowany. Przy Quad-Views-Foveated pozostaje wyłączone w grach Direct3D 11 (od wersji 2.0 także w grach Direct3D 12 i Vulkan), gdy ta warstwa jest w kolejności warstw powyżej VectorXR albo jej ustawienia zmieniają pole widzenia. Z OpenXR Toolkit pozostaw wyłączone jego nadpisywanie pola widzenia: dwie zmiany pola widzenia się sumują. Jeśli OpenXR Toolkit jest w kolejności warstw poniżej VectorXR, jego renderowanie foveated i skalowanie działają na nieprzyciętym obrazie, a rozmiar renderowania jest zmniejszany dwukrotnie: umieść go powyżej VectorXR albo wyłącz te funkcje."
     }
   },
   "status": {

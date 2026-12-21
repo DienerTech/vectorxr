@@ -42,6 +42,10 @@ struct ImplicitApiLayer {
 // view). Manifests that cannot be read are left out.
 std::vector<ImplicitApiLayer> EnumerateImplicitApiLayers();
 
+// The major file version in the version resource of a DLL in this process (an
+// HMODULE); 0 when it has none.
+int ModuleMajorVersion(void* module);
+
 // The names of XR_ENABLE_API_LAYERS (';'-separated on Windows).
 std::vector<std::string> ExplicitApiLayerNames(std::string_view enable_api_layers);
 

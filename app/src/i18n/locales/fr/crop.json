@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "Autres couches de champ de vision.",
-      "body": "{label} Performance Crop reste désactivé tant qu’OpenXR-Layer-crop-fov est chargé. Avec Quad-Views-Foveated, il reste désactivé dans les jeux Direct3D 11, lorsque cette couche est au-dessus de VectorXR dans l’ordre des couches ou que ses réglages modifient le champ de vision. Avec OpenXR Toolkit, laissez son remplacement du champ de vision désactivé : deux changements du champ de vision s’additionnent. Si OpenXR Toolkit est sous VectorXR dans l’ordre des couches, son rendu fovéal et sa mise à l’échelle s’appliquent à l’image non recadrée et la taille de rendu est réduite deux fois : placez-le au-dessus de VectorXR ou désactivez ces fonctions."
+      "body": "{label} Performance Crop reste désactivé tant qu’OpenXR-Layer-crop-fov est chargé. Avec Quad-Views-Foveated, il reste désactivé dans les jeux Direct3D 11 (à partir de la version 2.0, aussi dans les jeux Direct3D 12 et Vulkan), lorsque cette couche est au-dessus de VectorXR dans l’ordre des couches ou que ses réglages modifient le champ de vision. Avec OpenXR Toolkit, laissez son remplacement du champ de vision désactivé : deux changements du champ de vision s’additionnent. Si OpenXR Toolkit est sous VectorXR dans l’ordre des couches, son rendu fovéal et sa mise à l’échelle s’appliquent à l’image non recadrée et la taille de rendu est réduite deux fois : placez-le au-dessus de VectorXR ou désactivez ces fonctions."
     }
   },
   "status": {

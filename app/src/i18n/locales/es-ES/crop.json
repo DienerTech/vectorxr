@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "Otras capas de campo de visión.",
-      "body": "{label} Performance Crop permanece desactivado mientras OpenXR-Layer-crop-fov esté cargado. Junto a Quad-Views-Foveated permanece desactivado en juegos Direct3D 11, cuando esa capa está por encima de VectorXR en el orden de capas o sus ajustes cambian el campo de visión. Con OpenXR Toolkit, deja desactivada su anulación del campo de visión: dos cambios del campo de visión se suman. Si OpenXR Toolkit está por debajo de VectorXR en el orden de capas, su renderizado foveado y su escalado trabajan sobre la imagen sin recortar y el tamaño de renderizado se reduce dos veces: colócalo por encima de VectorXR o desactiva esas funciones."
+      "body": "{label} Performance Crop permanece desactivado mientras OpenXR-Layer-crop-fov esté cargado. Junto a Quad-Views-Foveated permanece desactivado en juegos Direct3D 11 (desde la versión 2.0 también en juegos Direct3D 12 y Vulkan), cuando esa capa está por encima de VectorXR en el orden de capas o sus ajustes cambian el campo de visión. Con OpenXR Toolkit, deja desactivada su anulación del campo de visión: dos cambios del campo de visión se suman. Si OpenXR Toolkit está por debajo de VectorXR en el orden de capas, su renderizado foveado y su escalado trabajan sobre la imagen sin recortar y el tamaño de renderizado se reduce dos veces: colócalo por encima de VectorXR o desactiva esas funciones."
     }
   },
   "status": {

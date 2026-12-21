@@ -384,12 +384,12 @@ public:
     static OpenXrLayer& Layer() { return OpenXrLayer::Instance(); }
 
     // A fresh instance with crop resolved as given; nothing decided yet.
-    // Quad-Views-Foveated: where it is, whether the game enabled
-    // XR_KHR_D3D11_enable (it works on such games only) and whether its
-    // settings may override the field of view.
+    // Quad-Views-Foveated: where it is, whether it works on the game (its
+    // version and the game's graphics API say) and whether its settings may
+    // override the field of view.
     static void Start(const CropSettings& crop, bool crop_enabled = true, std::optional<bool> fov_mutable = true,
                       const std::string& fov_crop_layer = "absent", const std::string& toolkit = "absent",
-                      const std::string& quad_views_foveated = "absent", bool app_enabled_d3d11 = true,
+                      const std::string& quad_views_foveated = "absent", bool quad_views_foveated_works = true,
                       bool quad_views_foveated_fov_override = true) {
         auto& layer = Layer();
         layer.ResetInstanceState();
@@ -414,7 +414,7 @@ public:
         layer.next_get_visibility_mask_khr_ = &FakeRuntime::VisibilityMask;
         layer.has_active_primary_view_configuration_ = false;
         std::scoped_lock lock(layer.mutex_);
-        layer.ResetPerformanceCropLocked(fov_crop_layer, toolkit, quad_views_foveated, app_enabled_d3d11,
+        layer.ResetPerformanceCropLocked(fov_crop_layer, toolkit, quad_views_foveated, quad_views_foveated_works,
                                          quad_views_foveated_fov_override);
         FakeRuntime::fov_mutable = fov_mutable;
         FakeRuntime::properties_calls = 0;
@@ -508,7 +508,11 @@ public:
         Layer().JudgeHeldPerformanceCropSwapchainsLocked();
     }
 
-    // VectorXR Quadviews on for the game, a Direct3D 11 one: the layer
+    // The game with Quadviews on enabled XR_KHR_D3D12_enable, not
+    // XR_KHR_D3D11_enable.
+    static inline bool quad_game_is_d3d12 = false;
+
+    // VectorXR Quadviews on for the game, a Direct3D 11 or 12 one: the layer
     // invents the four views from the runtime's two (`native`: the runtime
     // has quad views of its own instead).
     static void UseQuadViews(const QuadViewsSettings& settings, bool native = false) {
@@ -516,7 +520,8 @@ public:
         static_cast<QuadViewsSettings&>(layer.resolved_settings_.quadviews) = settings;
         layer.resolved_settings_.quadviews.enabled = true;
         layer.application_can_select_quad_views_ = true;
-        layer.d3d11_graphics_extension_requested_ = true;
+        layer.d3d11_graphics_extension_requested_ = !quad_game_is_d3d12;
+        layer.d3d12_graphics_extension_requested_ = quad_game_is_d3d12;
         layer.varjo_compatible_quadviews_active_ = native;
     }
 
@@ -741,13 +746,13 @@ void TestCropOffWithQuadviewsAndConflictingLayers() {
     Peer::Start(crop);
     Peer::Settings().quadviews.enabled = true;
     const auto views = Peer::Enumerate();
-    // Quadviews on for a game that is not Direct3D 11: the layer composes
-    // no quad views for it, and the crop stays off as before.
+    // Quadviews on for a game that is neither Direct3D 11 nor 12: the layer
+    // composes no quad views for it, and the crop stays off as before.
     Expect(views[0].recommendedImageRectWidth == 4000, "Quadviews keeps the native recommendation");
     ExpectFov(Peer::Locate(1000)[0].fov, ExpectedCrop({}, 0), "Quadviews keeps the native FOV");
     Expect(Peer::State() == "quadviews" && Peer::Reason().find("Quadviews") != std::string::npos &&
-               Peer::Reason().find("Direct3D 11") != std::string::npos,
-           "Quadviews must be named as the reason: " + Peer::Reason());
+               Peer::Reason().find("Direct3D 11 and Direct3D 12 games only") != std::string::npos,
+           "Quadviews must be named as the reason, with the games the crop works in: " + Peer::Reason());
 
     // The runtime's own quad views (a Varjo headset): the runtime owns their
     // fields of view and sizes, and the crop leaves them alone.
@@ -765,25 +770,26 @@ void TestCropOffWithQuadviewsAndConflictingLayers() {
            "The conflicting layer must be named");
 
     // Quad-Views-Foveated keeps the crop off only where it changes this
-    // game's views. It works on Direct3D 11 games alone. Above VectorXR it
-    // may turn the game's quad views into the stereo views VectorXR sees;
+    // game's views: in the games it works on, which its version and the
+    // game's graphics API decide (config_tests). Above VectorXR it may turn
+    // the game's quad views into the stereo views VectorXR sees;
     // below, a stereo game's views are changed only by the field-of-view
     // override of its settings: either way two layers changing the FOV.
     struct QuadViewsFoveatedCase {
         const char* position;
-        bool d3d11;
+        bool works;
         bool fov_override;
         bool conflict;
         const char* reason; // what the status must say of a conflict
     };
     const QuadViewsFoveatedCase cases[] = {
-        {"above", true, true, true, "works on this Direct3D 11 game"},
-        {"above", true, false, true, "works on this Direct3D 11 game"},
+        {"above", true, true, true, "works on this game"},
+        {"above", true, false, true, "works on this game"},
         {"below", true, true, true, "its settings change the field of view"},
         // Below with no override: the quad views it may give the game are a
         // view configuration the crop leaves alone.
         {"below", true, false, false, ""},
-        // Not a Direct3D 11 game: it bypasses itself, wherever it is.
+        // Not a game it works on: it bypasses itself, wherever it is.
         {"above", false, true, false, ""},
         {"above", false, false, false, ""},
         {"below", false, true, false, ""},
@@ -791,9 +797,9 @@ void TestCropOffWithQuadviewsAndConflictingLayers() {
     };
     for (const QuadViewsFoveatedCase& test : cases) {
         const std::string what = std::string("Quad-Views-Foveated ") + test.position +
-                                 (test.d3d11 ? ", a Direct3D 11 game" : ", not a Direct3D 11 game") +
+                                 (test.works ? ", a game it works on" : ", a game it does not work on") +
                                  (test.fov_override ? ", FOV override possible" : ", no FOV override");
-        Peer::Start(crop, true, true, "absent", "absent", test.position, test.d3d11, test.fov_override);
+        Peer::Start(crop, true, true, "absent", "absent", test.position, test.works, test.fov_override);
         const std::uint32_t width = Peer::Enumerate()[0].recommendedImageRectWidth;
         if (test.conflict) {
             Expect(width == 4000, what + ": the crop must stay off");
@@ -882,7 +888,7 @@ depthxr::QuadViewsSettings QuadSettings(double horizontal_percent = 40.0, double
     return settings;
 }
 
-// Performance Crop with VectorXR Quadviews, in a Direct3D 11 game on a
+// Performance Crop with VectorXR Quadviews, in a Direct3D 11 or 12 game on a
 // stereo runtime: the layer invents the four views from the runtime's two,
 // cropped first. The peripheral views are the cropped eyes at their smaller
 // size, the focus views keep their size and lie inside them (pushed to an
@@ -1664,7 +1670,11 @@ int main() {
         TestCropScalesRecommendationAndLocatedFov();
         TestCropNeedsMutableFov();
         TestCropOffWithQuadviewsAndConflictingLayers();
-        TestCropWithQuadviews();
+        for (const bool d3d12 : {false, true}) {
+            Peer::quad_game_is_d3d12 = d3d12;
+            TestCropWithQuadviews();
+        }
+        Peer::quad_game_is_d3d12 = false;
         TestCropIsRestartRequired();
         TestCropNeedsNoTracking();
         TestCropOutlastsTheSuiteSwitch();
