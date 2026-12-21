@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <cstring>
 
-#include "postfx_ps.h"
+#include "postfx_ps_both.h"
+#include "postfx_ps_both_linear.h"
+#include "postfx_ps_color.h"
+#include "postfx_ps_color_linear.h"
+#include "postfx_ps_neutral.h"
+#include "postfx_ps_sharpen.h"
 #include "postfx_vs.h"
 
 namespace depthxr {
@@ -21,6 +26,34 @@ std::string Failure(const char* operation, HRESULT result) {
 // color math goes (what Frame Generation takes them for as well).
 bool LinearTexels(const SubmittedFormat& format) {
     return format.srgb || format.kind == SubmittedPixelKind::kFloat16;
+}
+
+struct ShaderBytecode {
+    const void* data;
+    std::size_t size;
+};
+
+int PostFxVariant(std::uint32_t flags) {
+    const bool sharpen = (flags & kPostFxFlagSharpen) != 0u;
+    const bool color = (flags & kPostFxFlagColor) != 0u;
+    const bool linear = color && (flags & kPostFxFlagLinear) != 0u;
+    if (!sharpen && !color) return 0;
+    if (!sharpen && !linear) return 1;
+    if (!sharpen && linear) return 2;
+    if (sharpen && !color) return 3;
+    if (sharpen && !linear) return 4;
+    return 5;
+}
+
+ShaderBytecode PostFxPixelShader(int variant) {
+    switch (variant) {
+    case 0: return {kPostFxPsNeutralDxbc, sizeof(kPostFxPsNeutralDxbc)};
+    case 1: return {kPostFxPsColorDxbc, sizeof(kPostFxPsColorDxbc)};
+    case 2: return {kPostFxPsColorLinearDxbc, sizeof(kPostFxPsColorLinearDxbc)};
+    case 3: return {kPostFxPsSharpenDxbc, sizeof(kPostFxPsSharpenDxbc)};
+    case 4: return {kPostFxPsBothDxbc, sizeof(kPostFxPsBothDxbc)};
+    default: return {kPostFxPsBothLinearDxbc, sizeof(kPostFxPsBothLinearDxbc)};
+    }
 }
 
 // What both backends check before a draw.
@@ -81,9 +114,6 @@ bool D3D11PostFx::Ensure(std::string& error) {
     }
     failed_ = true;
     HRESULT result = device_->CreateVertexShader(kPostFxVsDxbc, sizeof(kPostFxVsDxbc), nullptr, &vertex_shader_);
-    if (SUCCEEDED(result)) {
-        result = device_->CreatePixelShader(kPostFxPsDxbc, sizeof(kPostFxPsDxbc), nullptr, &pixel_shader_);
-    }
     if (FAILED(result)) {
         error = Failure("Creating the shaders", result);
         return false;
@@ -327,6 +357,8 @@ bool D3D11PostFx::Draw(ID3D11Texture2D* source, const SubmittedView& view, const
     const PostFxShaderConstants packed =
         PackPostFxConstants(constants, offset_x, offset_y, view.rect.extent.width, view.rect.extent.height,
                             LinearTexels(source_format), target_info.offset_x, target_info.offset_y);
+    ID3D11PixelShader* pixel_shader = PixelShader(packed.flags, error);
+    if (!pixel_shader) return false;
     context_->UpdateSubresource(constants_.Get(), 0, nullptr, &packed, 0, 0);
     ID3D11RenderTargetView* render_target = target_views.target.Get();
     context_->OMSetRenderTargets(1, &render_target, nullptr);
@@ -342,7 +374,7 @@ bool D3D11PostFx::Draw(ID3D11Texture2D* source, const SubmittedView& view, const
     context_->IASetInputLayout(nullptr);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(pixel_shader, nullptr, 0);
     context_->PSSetShaderResources(0, 1, &source_view);
     ID3D11Buffer* buffer = constants_.Get();
     context_->PSSetConstantBuffers(0, 1, &buffer);
@@ -352,6 +384,19 @@ bool D3D11PostFx::Draw(ID3D11Texture2D* source, const SubmittedView& view, const
     context_->PSSetShaderResources(0, 1, &no_source);
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     return true;
+}
+
+ID3D11PixelShader* D3D11PostFx::PixelShader(std::uint32_t flags, std::string& error) {
+    const int variant = PostFxVariant(flags);
+    ComPtr<ID3D11PixelShader>& shader = pixel_shaders_[static_cast<std::size_t>(variant)];
+    if (shader) return shader.Get();
+    const ShaderBytecode bytecode = PostFxPixelShader(variant);
+    const HRESULT result = device_->CreatePixelShader(bytecode.data, bytecode.size, nullptr, &shader);
+    if (FAILED(result)) {
+        error = Failure("Creating the pixel shader", result);
+        return nullptr;
+    }
+    return shader.Get();
 }
 
 void D3D11PostFx::Forget(ID3D11Texture2D* texture) {
@@ -493,14 +538,18 @@ int D3D12PostFx::SourceSlot(ID3D12Resource* image, std::uint32_t slice, DXGI_FOR
     return free_slot;
 }
 
-ID3D12PipelineState* D3D12PostFx::Pipeline(DXGI_FORMAT target_format, std::string& error) {
-    if (const auto found = pipelines_.find(static_cast<int>(target_format)); found != pipelines_.end()) {
+ID3D12PipelineState* D3D12PostFx::Pipeline(DXGI_FORMAT target_format, std::uint32_t flags, std::string& error) {
+    const int variant = PostFxVariant(flags);
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(target_format)) << 4) | static_cast<std::uint64_t>(variant);
+    if (const auto found = pipelines_.find(key); found != pipelines_.end()) {
         return found->second.Get();
     }
+    const ShaderBytecode ps = PostFxPixelShader(variant);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = root_.Get();
     desc.VS = {kPostFxVsDxbc, sizeof(kPostFxVsDxbc)};
-    desc.PS = {kPostFxPsDxbc, sizeof(kPostFxPsDxbc)};
+    desc.PS = {ps.data, ps.size};
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.SampleMask = 0xffffffffu;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -516,7 +565,7 @@ ID3D12PipelineState* D3D12PostFx::Pipeline(DXGI_FORMAT target_format, std::strin
         error = Failure("Creating the pipeline", result);
         return nullptr;
     }
-    return (pipelines_[static_cast<int>(target_format)] = std::move(pipeline)).Get();
+    return (pipelines_[key] = std::move(pipeline)).Get();
 }
 
 bool D3D12PostFx::Begin(std::string& error) {
@@ -632,8 +681,12 @@ bool D3D12PostFx::Draw(ID3D12Resource* source, const SubmittedView& view, const 
         error = "the source cannot be read or the target cannot be drawn into";
         return false;
     }
+    const PostFxShaderConstants packed =
+        PackPostFxConstants(constants, view.rect.offset.x, view.rect.offset.y, view.rect.extent.width,
+                            view.rect.extent.height, LinearTexels(source_format), target_info.offset_x,
+                            target_info.offset_y);
     const auto target_view_format = static_cast<DXGI_FORMAT>(target_format.view_format);
-    ID3D12PipelineState* pipeline = Pipeline(target_view_format, error);
+    ID3D12PipelineState* pipeline = Pipeline(target_view_format, packed.flags, error);
     if (!pipeline) return false;
     const int slot = SourceSlot(source, view.array_slice, static_cast<DXGI_FORMAT>(source_format.view_format));
     if (slot < 0) {
@@ -678,10 +731,6 @@ bool D3D12PostFx::Draw(ID3D12Resource* source, const SubmittedView& view, const 
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
     commands->SetPipelineState(pipeline);
-    const PostFxShaderConstants packed =
-        PackPostFxConstants(constants, view.rect.offset.x, view.rect.offset.y, view.rect.extent.width,
-                            view.rect.extent.height, LinearTexels(source_format), target_info.offset_x,
-                            target_info.offset_y);
     const SIZE_T constant_offset = static_cast<SIZE_T>(draw_slot) * kConstantStride;
     std::memcpy(alloc.constants_mapped + constant_offset, &packed, sizeof(packed));
     commands->SetGraphicsRootConstantBufferView(0, alloc.constants->GetGPUVirtualAddress() + constant_offset);

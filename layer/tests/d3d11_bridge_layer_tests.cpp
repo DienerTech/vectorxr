@@ -7542,7 +7542,7 @@ void TestCropFillWithFrameGen(Game& game) {
     do {
         SideBySideFrame(session, game, options);
         CheckValidation(game, name + ", frame " + std::to_string(frames));
-    } while (carried() < 40 && ++frames < 900);
+    } while ((carried() < 40 || Peer::FrameGen().generated == 0) && ++frames < 900);
     Check(Peer::FrameGen().generated > 0, name + ": Frame Generation generates frames");
     {
         std::scoped_lock lock(g_runtime_mutex);

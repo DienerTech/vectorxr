@@ -21,9 +21,15 @@ float4 VSMain(uint vertex : SV_VertexID) : SV_Position {
 
 #elif defined(POSTFX_PS)
 
-#define POSTFX_FLAG_LINEAR 1u
-#define POSTFX_FLAG_COLOR 2u
-#define POSTFX_FLAG_SHARPEN 4u
+#ifndef POSTFX_USE_SHARPEN
+#define POSTFX_USE_SHARPEN 0
+#endif
+#ifndef POSTFX_USE_COLOR
+#define POSTFX_USE_COLOR 0
+#endif
+#ifndef POSTFX_USE_LINEAR
+#define POSTFX_USE_LINEAR 0
+#endif
 
 // One array slice of the image (a view of that slice alone).
 Texture2DArray<float4> g_source : register(t0);
@@ -42,10 +48,13 @@ cbuffer PostFxConstantBuffer : register(b0) {
     uint2 g_padding;
 };
 
+#if POSTFX_USE_SHARPEN
 float3 Tap(int2 texel) {
     return g_source.Load(int4(clamp(texel, g_source_offset, g_source_last), 0, 0)).rgb;
 }
+#endif
 
+#if POSTFX_USE_COLOR && POSTFX_USE_LINEAR
 // Sign-kept and unclamped, so half-float values outside 0..1 survive.
 float3 SrgbEncode(float3 value) {
     const float3 magnitude = abs(value);
@@ -60,13 +69,14 @@ float3 SrgbDecode(float3 value) {
                                      step(magnitude, 0.04045));
     return sign(value) * linear_value;
 }
+#endif
 
 float4 PSMain(float4 position : SV_Position) : SV_Target {
     const int2 texel = int2(position.xy) - g_target_offset + g_source_offset;
     const float4 center = g_source.Load(int4(clamp(texel, g_source_offset, g_source_last), 0, 0));
     float3 color = center.rgb;
-    [branch]
-    if ((g_flags & POSTFX_FLAG_SHARPEN) != 0u) {
+#if POSTFX_USE_SHARPEN
+    {
         const float3 north = Tap(texel + int2(0, -1));
         const float3 west = Tap(texel + int2(-1, 0));
         const float3 east = Tap(texel + int2(1, 0));
@@ -79,19 +89,20 @@ float4 PSMain(float4 position : SV_Position) : SV_Target {
         const float3 weight = amplitude * g_sharpen_peak;
         color = ((north + west + east + south) * weight + color) / (1.0 + 4.0 * weight);
     }
-    [branch]
-    if ((g_flags & POSTFX_FLAG_COLOR) != 0u) {
-        const bool linear_texels = (g_flags & POSTFX_FLAG_LINEAR) != 0u;
-        if (linear_texels) {
-            color = SrgbEncode(color);
-        }
+#endif
+#if POSTFX_USE_COLOR
+    {
+#if POSTFX_USE_LINEAR
+        color = SrgbEncode(color);
+#endif
         color = (color * g_gain - 0.5) * g_contrast + 0.5 + g_brightness;
         const float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
         color = lerp(luma.xxx, color, g_saturation);
-        if (linear_texels) {
-            color = SrgbDecode(color);
-        }
+#if POSTFX_USE_LINEAR
+        color = SrgbDecode(color);
+#endif
     }
+#endif
     return float4(color, center.a);
 }
 

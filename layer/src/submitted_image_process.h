@@ -74,6 +74,7 @@ class D3D11PostFx {
     };
 
     bool Ensure(std::string& error);
+    ID3D11PixelShader* PixelShader(std::uint32_t flags, std::string& error);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -81,7 +82,7 @@ class D3D11PostFx {
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> state_;
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> game_state_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>, 6> pixel_shaders_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     std::unordered_map<ID3D11Texture2D*, Views> views_;
     std::array<Copy, 4> copies_;
@@ -128,7 +129,7 @@ class D3D12PostFx {
     bool Ensure(std::string& error);
     void Sweep();
     int SourceSlot(ID3D12Resource* image, std::uint32_t slice, DXGI_FORMAT format);
-    ID3D12PipelineState* Pipeline(DXGI_FORMAT target_format, std::string& error);
+    ID3D12PipelineState* Pipeline(DXGI_FORMAT target_format, std::uint32_t flags, std::string& error);
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
@@ -136,7 +137,7 @@ class D3D12PostFx {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> source_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target_heap_;
-    std::unordered_map<int, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines_;
+    std::unordered_map<std::uint64_t, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines_;
     std::vector<Allocator> allocators_;
     std::vector<SourceView> sources_;
     std::vector<std::pair<std::uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> retired_;

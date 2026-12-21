@@ -194,23 +194,42 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
     set(_postfx_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/postfx.hlsl")
     set(_postfx_out "${CMAKE_CURRENT_BINARY_DIR}/postfx")
     file(MAKE_DIRECTORY "${_postfx_out}")
-    set(_postfx_headers "")
-    foreach(_postfx_shader VS PS)
-        if(_postfx_shader STREQUAL "VS")
-            set(_postfx_args -T vs_5_0 -E VSMain)
-            set(_postfx_name kPostFxVsDxbc)
-        else()
-            set(_postfx_args -T ps_5_0 -E PSMain)
-            set(_postfx_name kPostFxPsDxbc)
-        endif()
-        string(TOLOWER "${_postfx_shader}" _postfx_file)
-        set(_postfx_header "${_postfx_out}/postfx_${_postfx_file}.h")
+    set(_postfx_vs_header "${_postfx_out}/postfx_vs.h")
+    add_custom_command(
+        OUTPUT "${_postfx_vs_header}"
+        COMMAND "${DEPTHXR_FXC}" -nologo -T vs_5_0 -E VSMain -D "POSTFX_VS=1" -O3 -WX
+                -Vn kPostFxVsDxbc -Fh "${_postfx_vs_header}" "${_postfx_hlsl}"
+        DEPENDS "${_postfx_hlsl}"
+        COMMENT "Compiling post-processing VS (DXBC)"
+        VERBATIM)
+    set(_postfx_headers "${_postfx_vs_header}")
+    # Compile branch-free specialized pixel shader variants (neutral, color,
+    # color+linear, sharpen, both, both+linear) to eliminate dynamic control
+    # flow in the hot per-pixel pass and avoid D3D12 WARP 10.0.20348 dynamic
+    # branch issues on odd-offset viewports.
+    foreach(_postfx_variant
+            "neutral:kPostFxPsNeutralDxbc:0:0:0"
+            "color:kPostFxPsColorDxbc:0:1:0"
+            "color_linear:kPostFxPsColorLinearDxbc:0:1:1"
+            "sharpen:kPostFxPsSharpenDxbc:1:0:0"
+            "both:kPostFxPsBothDxbc:1:1:0"
+            "both_linear:kPostFxPsBothLinearDxbc:1:1:1")
+        string(REPLACE ":" ";" _parts "${_postfx_variant}")
+        list(GET _parts 0 _v_suffix)
+        list(GET _parts 1 _v_name)
+        list(GET _parts 2 _v_sharpen)
+        list(GET _parts 3 _v_color)
+        list(GET _parts 4 _v_linear)
+        set(_postfx_header "${_postfx_out}/postfx_ps_${_v_suffix}.h")
         add_custom_command(
             OUTPUT "${_postfx_header}"
-            COMMAND "${DEPTHXR_FXC}" -nologo ${_postfx_args} -D "POSTFX_${_postfx_shader}=1" -O3 -WX
-                    -Vn ${_postfx_name} -Fh "${_postfx_header}" "${_postfx_hlsl}"
+            COMMAND "${DEPTHXR_FXC}" -nologo -T ps_5_0 -E PSMain -D "POSTFX_PS=1"
+                    -D "POSTFX_USE_SHARPEN=${_v_sharpen}"
+                    -D "POSTFX_USE_COLOR=${_v_color}"
+                    -D "POSTFX_USE_LINEAR=${_v_linear}"
+                    -O3 -WX -Vn ${_v_name} -Fh "${_postfx_header}" "${_postfx_hlsl}"
             DEPENDS "${_postfx_hlsl}"
-            COMMENT "Compiling post-processing ${_postfx_shader} (DXBC)"
+            COMMENT "Compiling post-processing PS ${_v_suffix} (DXBC)"
             VERBATIM)
         list(APPEND _postfx_headers "${_postfx_header}")
     endforeach()
