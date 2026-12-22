@@ -700,6 +700,72 @@ void TestHoldsRateItKeeps() {
         Check(sim.Lines("stays at 2x: the probe held").empty() && sim.Lines("the probe failed").size() >= 2 &&
                   sim.Probes() <= 5,
               "its probes fail and back off" + sim.Trace());
+        Check(sim.Lines("the probe failed: the game averaged 37.").size() == sim.Lines("the probe failed").size(),
+              "on their average" + sim.Said());
+    }
+
+    // A probe is judged as the multiplier it tries will be: a short dip ends
+    // none (Star Citizen, 2026-12-21: 13 s at 42.5 fps, then a dip to 37.6),
+    // a second below the rate does.
+    struct Dip {
+        const char* name;
+        std::uint32_t from; // probed from here
+        std::vector<double> steady;
+        double dip;       // refreshes a frame
+        int dip_frames;
+        double heavy;     // what takes Auto up to `from`
+    };
+    for (const Dip& scenario : {Dip{"2x, a dip under 36 fps", 3, {2, 2, 2, 2, 2, 2, 2, 3}, 3, 22, 2.6},
+                                Dip{"2x, a dip to 37 fps", 3, {2, 2, 2, 2, 2, 2, 2, 3}, 3, 14, 2.6},
+                                Dip{"3x, a dip under 24 fps", 4, {3, 3, 3, 3, 3, 4}, 4, 16, 3.6}}) {
+        g_test = std::string("a dip in a probe to ") + scenario.name;
+        Sim sim;
+        sim.lowest = scenario.from - 1;
+        sim.Changed();
+        sim.Run(8.0, Work(scenario.heavy));
+        Check(sim.Multiplier() == scenario.from, "a heavy scene takes it up" + sim.Trace());
+        std::optional<TimePoint> probed;
+        int dipped = 0;
+        double lowest_rate = 1000.0;
+        sim.Run(60.0, [&](std::uint32_t multiplier, std::uint64_t index) {
+            if (multiplier >= scenario.from) return Refreshes(multiplier);
+            if (!probed) probed = sim.now;
+            if (sim.now - *probed > 8s && dipped < scenario.dip_frames) {
+                ++dipped;
+                return Refreshes(scenario.dip);
+            }
+            return Refreshes(scenario.steady[index % scenario.steady.size()]);
+        }, [&] {
+            if (probed && sim.now - *probed > 2s) {
+                std::deque<TimePoint> stamps = sim.app_frames;
+                lowest_rate = std::min(lowest_rate, framegen_auto::RatePerSecond(stamps, sim.now));
+            }
+            return false;
+        });
+        const std::string kept = "stays at " + std::to_string(scenario.from - 1) + "x: the probe held";
+        Check(dipped == scenario.dip_frames && sim.Probes() == 1 && sim.Lines(kept).size() == 1 &&
+                  sim.Multiplier() == scenario.from - 1,
+              "the first probe holds (lowest rate " + std::to_string(lowest_rate) + " fps)" + sim.Trace());
+        // The scene did reach below what a probe used to be ended for.
+        Check(lowest_rate < 1e9 / kRefreshNs / ((scenario.from - 1) * framegen_auto::kLateFactor) * 1.05,
+              "the dip is one (" + std::to_string(lowest_rate) + " fps)");
+    }
+    g_test = "a probe the game cannot hold";
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        // 32 fps at 2x.
+        sim.Run(60.0, TicksBelow(3, {3, 3, 3, 3, 2}));
+        std::vector<double> lasted;
+        for (std::size_t i = 1; i + 1 < sim.changes.size(); ++i) {
+            if (sim.changes[i].to == 2) lasted.push_back(sim.changes[i + 1].at - sim.changes[i].at);
+        }
+        Check(lasted.size() >= 2 && sim.Lines("stays at 2x: the probe held").empty(), "its probes fail" + sim.Trace());
+        for (const double seconds : lasted) {
+            // Judged from 0.75 s on, below for a second.
+            Check(seconds >= 1.7 && seconds < 2.1, "lasted " + std::to_string(seconds) + " s" + sim.Trace());
+        }
     }
 
     // One hitch, and frames late after it, steps nothing up.

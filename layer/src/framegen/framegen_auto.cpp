@@ -404,6 +404,8 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
             (after_pause ? decision.left_pause : decision.left_swapchain) = true;
         } else {
             cadence_.push_back({now, late, late && frame.started_late});
+            ++judged_frames_;
+            judged_time_ += took;
         }
     }
     last_app_end_ = now;
@@ -522,16 +524,28 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
     // refresh shows a new image either way, and 3x would only hold it to 30.
     const bool fill = rules_.fill_hold && frame.threaded && frame.fills_gaps && multiplier_ >= 2;
     bool keeps_rate = false;
+    bool short_of_margin = false;
     double engaged_rate = 0.0; // for the log
     if ((fill || (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3)) && frame.app_frames &&
         cadence_period > 0) {
         engaged_rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
         const double refresh = 1e9 / static_cast<double>(cadence_period);
         const double min_hold_rate = refresh / (static_cast<double>(multiplier_) * kLateFactor);
-        keeps_rate = engaged_rate >= min_hold_rate * (fill && probing_ ? rules_.fill_margin : 1.0);
+        keeps_rate = engaged_rate >= min_hold_rate;
+        // A probe about to be kept: only for a game that averaged a little
+        // more over it (fill_margin).
+        const double took = std::chrono::duration<double>(judged_time_).count();
+        const double average = took > 0.0 ? static_cast<double>(judged_frames_) / took : 0.0;
+        if (fill && probing_ && judged && now - changed_at_ >= policy_.probe_confirm &&
+            average < min_hold_rate * rules_.fill_margin) {
+            short_of_margin = true;
+            below_text = "the game averaged " + Number(average, 1) + " fps over " +
+                         Number(std::chrono::duration<double>(now - changed_at_).count(), 0) + " s, less than " +
+                         Number(min_hold_rate * rules_.fill_margin, 1);
+        }
     }
     bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !keeps_rate;
-    if (!fill || probing_ || !late_share) {
+    if (!fill || !late_share) {
         fill_below_since_.reset();
     } else {
         if (!fill_below_since_) {
@@ -539,7 +553,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         }
         late_share = now - *fill_below_since_ >= rules_.fill_below;
     }
-    if (late_share || below) {
+    if (late_share || below || short_of_margin) {
         if (late_share) {
             late_percent_ = recent_late * 100 / recent;
         }
@@ -663,10 +677,12 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         const bool stepped_up = multiplier_ > before && !gave_up_inline;
         // Why it stepped up: for a hitch or a mode switch where one ended
         // within the second judged (FrameGenAutoRules::transient_window),
-        // for sustained lateness otherwise.
+        // for sustained lateness otherwise. No hitch decides a whole probe's
+        // average.
         Cause cause = Cause::kSustained;
         std::string cause_text = "sustained";
-        if (stepped_up && disturbed_at_ != TimePoint{} && now - disturbed_at_ <= rules_.transient_window) {
+        if (stepped_up && (late_share || !short_of_margin) && disturbed_at_ != TimePoint{} &&
+            now - disturbed_at_ <= rules_.transient_window) {
             cause = disturbance_;
             cause_text = std::string(cause == Cause::kTransient ? "transient, " : "mode switch, ") +
                          disturbance_text_ + " " +

@@ -101,11 +101,15 @@ struct FrameGenAutoRules {
     // 29 steps from 2x to 3x came with the game at 36 to 39 fps and every
     // refresh already showing a new image, and each held it to 30.
     bool fill_hold{true};
-    // A probe holds only this much above that rate, so a game hovering at it
-    // stays at the higher multiplier instead of going up and down.
+    // A probe is kept only if the game averaged this much above that rate
+    // over the whole of it, so a game hovering at it stays at the higher
+    // multiplier instead of going up and down. On the average, not at any
+    // moment: Star Citizen, 2026-12-21, ran 13 s of a probe at 42.5 fps, and
+    // one dip to 37.6 ended it for 40 s at 30 fps.
     double fill_margin{1.05};
     // The rate is taken over a second: below it for this long besides, so
-    // that one hitch, gone from that second by then, steps nothing up.
+    // that one hitch, gone from that second by then, steps nothing up and
+    // ends no probe.
     std::chrono::milliseconds fill_below{1000};
 };
 
@@ -282,10 +286,12 @@ private:
     };
 
     // The cadence starts afresh, and with it the second below the
-    // multiplier's rate judged on it (fill_hold).
+    // multiplier's rate and the average judged on it (fill_hold).
     void ClearCadence() {
         cadence_.clear();
         fill_below_since_.reset();
+        judged_frames_ = 0;
+        judged_time_ = {};
     }
     // Whether the game's own time per frame is within reach of `slots`
     // periods a frame (`period`: the grid its frames are timed by).
@@ -319,6 +325,11 @@ private:
     // Engaged (fill_hold): since when the game has run below the rate its
     // multiplier stands for, without a break.
     std::optional<TimePoint> fill_below_since_;
+    // The frames the cadence took in since it last started afresh, and the
+    // time they took: a probe's average rate (fill_margin). cadence_ itself
+    // goes back a few seconds only.
+    std::uint64_t judged_frames_{0};
+    Clock::duration judged_time_{};
     // What last disturbed the game's frames (FrameGenAutoRules::
     // transient_window): when, what, and for a hitch its length.
     TimePoint disturbed_at_{};

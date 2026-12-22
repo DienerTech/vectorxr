@@ -888,8 +888,9 @@ once allocated, are kept for the session, so changing rate never stalls the game
 
 Auto keeps a rate while the game runs above 80% of it: at 90 Hz, 36 fps at 2x and 24 fps at 3x.
 Every refresh still shows a new image there, and stepping up would only hold the game lower. It
-steps up once the game stays below that for about a second, so a single hitch does not. This is
-for just-in-time writing (`justInTime=1` in the session summaries), which all three graphics
+steps up once the game stays below that for about a second, so a single hitch does not. A try at a
+lower rate ends the same way, and is kept if the game averaged 5% above that limit over its 15
+seconds (37.8 fps at 2x). This is for just-in-time writing (`justInTime=1` in the session summaries), which all three graphics
 APIs use; otherwise Auto steps from 2x to 3x once more than 30% of the last second's frames took
 over 1.25 times their refreshes. For comparing, `VECTORXR_FRAMEGEN_AUTO_FILL_HOLD=0` brings that
 rule back everywhere.
