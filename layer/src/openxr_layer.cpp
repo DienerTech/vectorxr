@@ -2429,7 +2429,7 @@ XrResult OpenXrLayer::OnInstanceCreated(const XrInstanceCreateInfo* create_info,
     layer_conflict_sound_played_ = false;
     layers_below_ = diagnostics.layers_below;
     ResetPerformanceCropLocked(diagnostics.fov_crop_layer, diagnostics.openxr_toolkit,
-                               diagnostics.quad_views_foveated, diagnostics.app_requested_d3d11,
+                               diagnostics.quad_views_foveated, diagnostics.quad_views_foveated_works,
                                diagnostics.quad_views_foveated_fov_override);
     resolved_settings_generation_ = ~0ull; // resolve again with the Toolkit's position
     ResetSessionState();
@@ -2512,16 +2512,20 @@ XrResult OpenXrLayer::OnInstanceCreated(const XrInstanceCreateInfo* create_info,
         }
         logger_.Info(ext_stream.str());
         logger_.Info("OpenXR API layers below VectorXR: [" + diagnostics.layers_below + "]");
-        if (diagnostics.quad_views_foveated != "absent" && !diagnostics.app_requested_d3d11) {
-            logger_.Info("Quad-Views-Foveated is loaded " + diagnostics.quad_views_foveated +
-                         " VectorXR and bypasses itself for this application (it works on Direct3D 11 applications "
-                         "only): Performance Crop is not kept off for it.");
+        const std::string foveated_loaded =
+            "Quad-Views-Foveated is loaded " + diagnostics.quad_views_foveated + " VectorXR (version " +
+            (diagnostics.quad_views_foveated_major > 0 ? std::to_string(diagnostics.quad_views_foveated_major) + ".x"
+                                                       : std::string("not known")) +
+            ")";
+        if (diagnostics.quad_views_foveated != "absent" && !diagnostics.quad_views_foveated_works) {
+            logger_.Info(foveated_loaded +
+                         " and bypasses itself for this application (1.x works on Direct3D 11 applications only, 2.0 "
+                         "and later on Direct3D 12 and Vulkan ones too): Performance Crop is not kept off for it.");
         } else if (diagnostics.quad_views_foveated == "above") {
-            logger_.Info("Quad-Views-Foveated is loaded above VectorXR: for a Direct3D 11 application it does the "
-                         "quad views itself and VectorXR sees a stereo application. Performance Crop stays off.");
+            logger_.Info(foveated_loaded + ": for this application it does the quad views itself and VectorXR sees a "
+                                           "stereo application. Performance Crop stays off.");
         } else if (diagnostics.quad_views_foveated == "below") {
-            logger_.Info(std::string("Quad-Views-Foveated is loaded below VectorXR: it sees the views VectorXR "
-                                     "sends on. ") +
+            logger_.Info(foveated_loaded + ": it sees the views VectorXR sends on. " +
                          (diagnostics.quad_views_foveated_fov_override
                               ? "Its settings change the field of view (fov_tangent_x / fov_tangent_y), or could "
                                 "not be read: Performance Crop stays off."
@@ -16377,14 +16381,15 @@ std::string OpenXrLayer::DescribeActiveLayerConflictsLocked() const {
 }
 
 void OpenXrLayer::ResetPerformanceCropLocked(const std::string& fov_crop_layer, const std::string& openxr_toolkit,
-                                             const std::string& quad_views_foveated, bool app_enabled_d3d11,
+                                             const std::string& quad_views_foveated, bool quad_views_foveated_works,
                                              bool quad_views_foveated_fov_override) {
     performance_crop_ = {};
     performance_crop_.fov_crop_layer = fov_crop_layer;
     performance_crop_.openxr_toolkit = openxr_toolkit;
     performance_crop_.quad_views_foveated = quad_views_foveated;
     performance_crop_.quad_views_foveated_conflict =
-        QuadViewsFoveatedCropConflict({quad_views_foveated, app_enabled_d3d11, quad_views_foveated_fov_override});
+        QuadViewsFoveatedCropConflict({quad_views_foveated, quad_views_foveated_works,
+                                       quad_views_foveated_fov_override});
     UpdateCropFillLocked();
 }
 
@@ -16478,7 +16483,7 @@ void OpenXrLayer::ApplyPerformanceCropToViewSizesLocked(XrInstance instance,
             stream << "off: VectorXR Quadviews is on for this game with "
                    << (varjo_compatible_quadviews_active_ ? "the runtime's own quad views"
                                                           : "no quad views VectorXR composes (it does for Direct3D 11 "
-                                                            "games)")
+                                                            "and Direct3D 12 games)")
                    << ", and the crop works with quad views only where VectorXR makes and composes them itself.";
             break;
         case CropGate::kLayerConflict:
@@ -16732,7 +16737,7 @@ std::string OpenXrLayer::PerformanceCropReasonLocked(CropState state) const {
         reason = varjo_compatible_quadviews_active_
                      ? "off while VectorXR Quadviews uses the runtime's own quad views for this game"
                      : "off while VectorXR Quadviews is on for this game: the crop works with quad views in "
-                       "Direct3D 11 games only";
+                       "Direct3D 11 and Direct3D 12 games only";
         break;
     case CropState::kLayerConflict:
         reason = PerformanceCropConflictLocked();

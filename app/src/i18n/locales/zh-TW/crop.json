@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "其他視野層。",
-      "body": "{label}只要已載入 OpenXR-Layer-crop-fov，Performance Crop 就會保持關閉。與 Quad-Views-Foveated 一起使用時，在 Direct3D 11 遊戲中，如果該層在層順序中位於 VectorXR 之上，或其設定變更了視野，Performance Crop 也會保持關閉。使用 OpenXR Toolkit 時，請關閉其視野覆寫：兩次視野變更會疊加。如果 OpenXR Toolkit 在層順序中位於 VectorXR 之下，其注視點渲染和升頻會作用於未裁切的影像，渲染尺寸會被縮小兩次：請將它放在 VectorXR 之上，或關閉這些功能。"
+      "body": "{label}只要已載入 OpenXR-Layer-crop-fov，Performance Crop 就會保持關閉。與 Quad-Views-Foveated 一起使用時，在 Direct3D 11 遊戲中（從 2.0 版起也包括 Direct3D 12 和 Vulkan 遊戲），如果該層在層順序中位於 VectorXR 之上，或其設定變更了視野，Performance Crop 也會保持關閉。使用 OpenXR Toolkit 時，請關閉其視野覆寫：兩次視野變更會疊加。如果 OpenXR Toolkit 在層順序中位於 VectorXR 之下，其注視點渲染和升頻會作用於未裁切的影像，渲染尺寸會被縮小兩次：請將它放在 VectorXR 之上，或關閉這些功能。"
     }
   },
   "status": {

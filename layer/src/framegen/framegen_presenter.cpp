@@ -639,6 +639,10 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     //   VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF=0  a step up for a hitch or a
     //     mode switch waits the back-off before its probe, and a probe that
     //     fails for one doubles it, as a step up for sustained lateness does.
+    //   VECTORXR_FRAMEGEN_AUTO_FILL_HOLD=0  just in time, late frames alone
+    //     step 2x up to 3x again though the game keeps above 80% of 2x's rate
+    //     and every refresh shows a new image (and the lead cap follows the
+    //     multiplier alone).
     {
         FrameGenAutoRules rules = auto_.Rules();
         const auto rule = [&](const char* name, bool& value, const char* off) {
@@ -655,6 +659,8 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
              "probes by its back-off alone, without the game's measured work, as before 0.22");
         rule("VECTORXR_FRAMEGEN_AUTO_CAUSE_BACKOFF", rules.cause_backoff,
              "backs off the same after a hitch or a mode switch as after sustained lateness, as before 0.22");
+        rule("VECTORXR_FRAMEGEN_AUTO_FILL_HOLD", rules.fill_hold,
+             "steps up for late frames alone, whatever rate the game keeps, as before 0.22");
         auto_.SetRules(rules);
     }
     // VECTORXR_FRAMEGEN_HALVING_PUSH=<seconds>, 0 to 120: Dynamic keeps
@@ -1602,6 +1608,7 @@ void FrameGenPresenter::ResetLeadLocked() {
     // The ring's ceilings were this run's: another mode, rate or engagement
     // captures on another timing.
     ResetRingCeilingLocked();
+    auto_lead_cap_ = {};
     logged_ring_held_ = false;
 }
 
@@ -1617,12 +1624,51 @@ std::uint32_t FrameGenPresenter::RingLeadFloorLocked(std::uint32_t multiplier) c
     return FrameGenRingLeadFloor(JitRingLocked(quad_mode_), jit_interpolate_, DynamicLocked() ? 1 : multiplier);
 }
 
+void FrameGenPresenter::UpdateAutoLeadCapLocked(std::uint32_t multiplier, Clock::time_point now) {
+    // At 2x only: from 3x Auto held its multiplier through longer frames
+    // before fill_hold did, at 4 refreshes per multiplier.
+    if (!AutoHoldsLongerFramesLocked() || multiplier != 2 || dynamic_interval_slots_ <= 0.0) {
+        auto_lead_cap_ = {};
+        return;
+    }
+    AutoLeadCap& held = auto_lead_cap_;
+    if (held.cap == 0) {
+        held.cap = 4 * multiplier;
+    }
+    // Less a tenth of a refresh: the noise of a game that keeps 2x.
+    const auto wanted = static_cast<std::uint32_t>(
+        std::clamp(std::ceil(4.0 * (dynamic_interval_slots_ - 0.1)), 4.0 * multiplier, 16.0));
+    if (wanted == held.cap) {
+        held.since.reset();
+        return;
+    }
+    const bool more = wanted > held.cap;
+    if (!held.since || more != (held.next > held.cap)) {
+        held.since = now;
+        held.next = wanted;
+        return;
+    }
+    held.next = more ? std::min(held.next, wanted) : std::max(held.next, wanted);
+    if (now - *held.since >= kLeadCapSettle) {
+        held.cap = held.next;
+        held.since.reset();
+    }
+}
+
+std::uint32_t FrameGenPresenter::BaseLeadCapLocked(std::uint32_t multiplier) const {
+    if (DynamicLocked()) {
+        // As measured.
+        return dynamic_interval_slots_ > 0.0
+                   ? 4 * std::max(multiplier, static_cast<std::uint32_t>(
+                                                  std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
+                   : 4 * multiplier;
+    }
+    return multiplier == 2 && AutoHoldsLongerFramesLocked() ? std::max(4 * multiplier, auto_lead_cap_.cap)
+                                                            : 4 * multiplier;
+}
+
 std::uint32_t FrameGenPresenter::LeadCapLocked(std::uint32_t multiplier) const {
-    const std::uint32_t base_mult =
-        (DynamicLocked() && dynamic_interval_slots_ > 0.0)
-            ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
-            : multiplier;
-    const std::uint32_t base_cap = 4 * base_mult;
+    const std::uint32_t base_cap = BaseLeadCapLocked(multiplier);
     if (!RingCeilingLocked() || multiplier > 4 || !jit_) {
         return base_cap;
     }
@@ -1646,7 +1692,7 @@ bool FrameGenPresenter::RingJudgedLocked(const LeadRing& ring, Clock::time_point
 }
 
 void FrameGenPresenter::ExpireRingCeilingLocked(std::uint32_t multiplier, Clock::time_point now) {
-    if (multiplier > 4 || !DynamicLocked()) {
+    if (multiplier > 4 || !(DynamicLocked() || AutoHoldsLongerFramesLocked())) {
         return;
     }
     LeadRing& ring = lead_ring_[multiplier];
@@ -1662,8 +1708,18 @@ void FrameGenPresenter::ExpireRingCeilingLocked(std::uint32_t multiplier, Clock:
     // the same run slowed to 2.3, whose ring holds two refreshes more.
     const double more = 1.0 / static_cast<double>(slots - (jit_interpolate_ ? 1 : 2));
     if (dynamic_interval_slots_ < ring.interval + more) {
+        ring.slower_since.reset();
         return;
     }
+    if (!DynamicLocked()) {
+        if (!ring.slower_since) {
+            ring.slower_since = now;
+        }
+        if (now - *ring.slower_since < kLeadCapSettle) {
+            return;
+        }
+    }
+    ring.slower_since.reset();
     const std::uint32_t ceiling = ring.ceiling;
     ring.ceiling = 0;
     ring.trial.reset();
@@ -1804,6 +1860,7 @@ void FrameGenPresenter::NoteRingShortLocked(const JitWrite& write, Clock::time_p
     ring.ceiling = target;
     ring.changed_at = now;
     ring.interval = dynamic_interval_slots_;
+    ring.slower_since.reset();
     ++totals_.lead_ring_downs;
     ClampLeadLocked(target);
     if (as_probe) {
@@ -2064,6 +2121,11 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     // (e.g., 8-11 ms on high-res stereo vs ~1.3 ms for Balanced shader flow),
     // switch immediately via non-blocking rolling handoff instead of waiting
     // for multi-window failure cascades.
+    // That is for flow far over the budget, which only a smaller image cures.
+    // A little over (Star Citizen, 2026-12-21: 5.0 ms against 4.2, judged on
+    // the first second after hardware flow was set up, and shader flow for
+    // the 25 minutes after) is judged once it has settled, and hardware is
+    // tried again after the back-off any other fallback has.
     if (hw_measure_lag_ms_.size() >= 8 && hw_ofa_ms_.size() >= 8) {
         std::vector<double> lag_sorted(hw_measure_lag_ms_.begin(), hw_measure_lag_ms_.end());
         std::vector<double> ofa_sorted(hw_ofa_ms_.begin(), hw_ofa_ms_.end());
@@ -2075,14 +2137,30 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
         const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 11.111;
         const double lag_budget_ms = std::min(depth_readable_ ? 3.5 : 4.2, 0.40 * period_ms);
         const double ofa_budget_ms = std::min(depth_readable_ ? 3.0 : 3.5, 0.32 * period_ms);
-        if (med_lag > lag_budget_ms && med_ofa > ofa_budget_ms) {
-            interpolate_flow_budget_pixels_ = std::max<std::uint64_t>(1, active_pixels());
+        const bool over = med_lag > lag_budget_ms && med_ofa > ofa_budget_ms;
+        const bool far_over = over && med_lag > policy.budget_far * lag_budget_ms;
+        const bool settled = hw_measure_lag_ms_.size() >= policy.budget_samples &&
+                             hw_ofa_ms_.size() >= policy.budget_samples && now - start.start >= policy.budget_settle;
+        if (far_over || (over && settled)) {
+            const bool failed_probe = interpolate_flow_probing_;
             interpolate_flow_probing_ = false;
             ++interpolate_flow_fallbacks_;
-            interpolate_flow_probe_due_ = {};
-            SwitchInterpolateFlowLocked(false, now,
-                                        "auto latency budget: hardware flow " + Number(med_lag, 1) + " ms (OFA " +
-                                            Number(med_ofa, 1) + " ms) > " + Number(lag_budget_ms, 1) + " ms");
+            if (far_over) {
+                interpolate_flow_budget_pixels_ = std::max<std::uint64_t>(1, active_pixels());
+                interpolate_flow_probe_due_ = {};
+            } else {
+                if (failed_probe) {
+                    interpolate_flow_backoff_ = std::min(interpolate_flow_backoff_ * 2, policy.hold_max);
+                }
+                interpolate_flow_probe_due_ = now + interpolate_flow_backoff_;
+            }
+            SwitchInterpolateFlowLocked(
+                false, now,
+                "auto latency budget: hardware flow " + Number(med_lag, 1) + " ms (OFA " + Number(med_ofa, 1) +
+                    " ms) > " + Number(lag_budget_ms, 1) + " ms" +
+                    (far_over ? std::string()
+                              : "; shader hold " +
+                                    Number(std::chrono::duration<double>(interpolate_flow_backoff_).count(), 0) + " s"));
             return false;
         }
     }
@@ -3881,7 +3959,10 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     // Nor while the runtime's display times do not advance with the time:
     // frames pass straight through then, and judged against one refresh each
     // they would step the multiplier up for nothing.
-    if (!(automatic || dynamic) || period <= 0 || !RunnableLocked() || clock_displaced_) {
+    // Nor while the first-use budget holds frames to passthrough: against one
+    // refresh each, a game too heavy for the budget is late on every frame,
+    // and Auto would come back from the hold at 4x.
+    if (!(automatic || dynamic) || period <= 0 || !RunnableLocked() || clock_displaced_ || source_budget_.Held()) {
         auto_.OnFrameUnjudged(now, true);
         dynamic_below_since_.reset(); // standing by, the game's rate is measured afresh
         if (clock_displaced_ && dynamic && dynamic_standby_) {
@@ -3965,6 +4046,7 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     input.game_grid = GameGridLocked();
     input.pause_limit = PauseLimitLocked();
     input.threaded = compositor_running_;
+    input.fills_gaps = compositor_running_ && jit_;
     input.memory_pressure = memory_pressure;
     input.memory_ceiling = auto_memory_ceiling_;
     input.runtime_halving = runtime_halving_;
@@ -5421,7 +5503,10 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
             auto_.OnChange(now);
             trace_.Record("q.budget", 0, 0, source_budget_.Limit().count());
             if (logger_) {
-                logger_->Info("Frame Generation first-use budget: sustained recovery, retrying.");
+                logger_->Info(source_budget_.TimedRetry()
+                                  ? "Frame Generation first-use budget: the game runs no slower than when it was "
+                                    "exceeded; trying again."
+                                  : "Frame Generation first-use budget: sustained recovery, retrying.");
             }
         }
         if (!frame || !frame->engaged) {
@@ -9136,7 +9221,8 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // short for (DCS on Virtual Desktop, Pierpaolo 2026-10-20:
         // TestLeadCeilingActsThroughHitches).
         std::uint32_t cap = LeadCapLocked(multiplier);
-        const bool at_ceiling = cap < 4 * multiplier && lead_slots_ >= cap;
+        const std::uint32_t base_cap = BaseLeadCapLocked(multiplier);
+        const bool at_ceiling = cap < base_cap && lead_slots_ >= cap;
         const bool judged = at_ceiling && RingJudgedLocked(lead_ring_[multiplier], now);
         bool repeated = false; // late in a second event within event_window
         if (at_ceiling && late) {
@@ -9212,7 +9298,7 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                     }
                     cap = LeadCapLocked(multiplier);
                 } else if (repeated && now - ring.changed_at >= ring.retry) {
-                    ring.ceiling = cap + 1 >= 4 * multiplier ? 0 : cap + 1;
+                    ring.ceiling = cap + 1 >= base_cap ? 0 : cap + 1;
                     ring.raised = true;
                     ring.late_event.reset();
                     ring.changed_at = now;
@@ -9936,7 +10022,9 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     // after the previous one's: it must end about a real frame interval
     // earlier than it is shown.
     const bool interpolate_jit = interpolate && jit_;
-    ExpireRingCeilingLocked(multiplier, Clock::now());
+    const Clock::time_point cap_now = Clock::now();
+    ExpireRingCeilingLocked(multiplier, cap_now);
+    UpdateAutoLeadCapLocked(multiplier, cap_now);
     const std::uint32_t cap = LeadCapLocked(multiplier);
     if (lead_slots_ == 0) {
         // Until measured, assume the frame takes one application frame.
@@ -10544,7 +10632,7 @@ void FrameGenPresenter::SummaryLocked(Clock::time_point now) {
         // or step down of the policy's is judged, as with it on), so it
         // compares with ringMoves of a flight with it on.
         const std::uint32_t cap_multiplier = std::max(2u, EffectiveMultiplierLocked());
-        const std::uint32_t cap4 = 4 * cap_multiplier;
+        const std::uint32_t cap4 = BaseLeadCapLocked(cap_multiplier);
         const std::uint32_t ring_cap = LeadCapLocked(cap_multiplier);
         const std::string ring_text =
             ", ringShort=" + std::to_string(delta(&Totals::ring_short)) + "/" +
@@ -12498,7 +12586,7 @@ FrameGenStatus FrameGenPresenter::Status() const {
     {
         const std::uint32_t multiplier = std::max(2u, EffectiveMultiplierLocked());
         const std::uint32_t cap = LeadCapLocked(multiplier);
-        status.lead_ceiling = cap < 4 * multiplier ? cap : 0;
+        status.lead_ceiling = cap < BaseLeadCapLocked(multiplier) ? cap : 0;
     }
     status.lead_ceiling_on = RingCeilingLocked();
     status.ring_short = totals_.ring_short;

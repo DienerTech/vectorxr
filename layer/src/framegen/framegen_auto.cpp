@@ -152,7 +152,7 @@ void FrameGenAutoController::SetDynamicPolicy(const FrameGenDynamicPolicy& polic
 
 void FrameGenAutoController::OnFrameUnjudged(TimePoint now, bool idle) {
     last_app_end_ = now;
-    cadence_.clear();
+    ClearCadence();
     if (idle) {
         below_since_.reset();
     }
@@ -160,7 +160,7 @@ void FrameGenAutoController::OnFrameUnjudged(TimePoint now, bool idle) {
 
 void FrameGenAutoController::OnChange(TimePoint now) {
     changed_at_ = now;
-    cadence_.clear();
+    ClearCadence();
 }
 
 void FrameGenAutoController::OnSwapchainChange(TimePoint at) {
@@ -193,6 +193,7 @@ void FrameGenAutoController::Reenable() {
     halving_hold_ = dynamic_.hold;
     no_projection_ = false;
     below_since_.reset();
+    fill_below_since_.reset();
     disturbed_at_ = {};
     disturbance_ = Cause::kSustained;
     disturbance_text_.clear();
@@ -208,7 +209,7 @@ void FrameGenAutoController::Reenable() {
 
 void FrameGenAutoController::ResetSession() {
     multiplier_ = 1;
-    cadence_.clear();
+    ClearCadence();
     last_app_end_.reset();
     changed_at_ = {};
     probe_not_before_ = {};
@@ -250,7 +251,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         probing_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         log.push_back("Frame Generation automatic multiplier " + MultiplierText(before) + " -> " +
                       MultiplierText(multiplier_) +
                       ": process video memory is near its budget; it stays at most this until video memory "
@@ -279,7 +280,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         halving_hold_ = std::min(halving_hold_ * 2, dynamic_.hold_max);
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         log.push_back("Frame Generation automatic multiplier " + MultiplierText(before) + " -> full rate: " +
                       framegen_auto::kHalvingStandDown + "; frames pass straight through, retrying in " +
                       Number(std::chrono::duration<double>(hold).count(), 0) + " s.");
@@ -306,7 +307,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         decision.left_no_projection = true;
         no_projection_ = true;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         late_at_ceiling_since_.reset();
         below_since_.reset();
         return decision;
@@ -315,7 +316,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         no_projection_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
         return decision;
     }
@@ -343,7 +344,7 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         veto_logged_ = false;
         changed_at_ = now;
         last_app_end_ = now;
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
         late_at_ceiling_since_.reset();
         log.push_back("Frame Generation automatic multiplier " +
@@ -403,6 +404,8 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
             (after_pause ? decision.left_pause : decision.left_swapchain) = true;
         } else {
             cadence_.push_back({now, late, late && frame.started_late});
+            ++judged_frames_;
+            judged_time_ += took;
         }
     }
     last_app_end_ = now;
@@ -515,18 +518,42 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
     // well above the 1/(multiplier * kLateFactor) threshold (24 fps at 90 Hz)
     // and closer to 3x (30 fps) than 4x (22.5 fps). Require the 1 s rolling rate
     // to actually fall below refresh / (multiplier * kLateFactor) before escalating 3x -> 4x.
-    bool marginal_high_mult_beat = false;
-    if (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3 && frame.app_frames &&
+    // Where every refresh between real frames is generated for its own time
+    // (fill_hold), the same holds from 2x and for probes: a game at 40 fps
+    // takes two refreshes for most frames and three for the rest, every
+    // refresh shows a new image either way, and 3x would only hold it to 30.
+    const bool fill = rules_.fill_hold && frame.threaded && frame.fills_gaps && multiplier_ >= 2;
+    bool keeps_rate = false;
+    bool short_of_margin = false;
+    double engaged_rate = 0.0; // for the log
+    if ((fill || (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3)) && frame.app_frames &&
         cadence_period > 0) {
-        const double rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
+        engaged_rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
         const double refresh = 1e9 / static_cast<double>(cadence_period);
         const double min_hold_rate = refresh / (static_cast<double>(multiplier_) * kLateFactor);
-        if (rate >= min_hold_rate) {
-            marginal_high_mult_beat = true;
+        keeps_rate = engaged_rate >= min_hold_rate;
+        // A probe about to be kept: only for a game that averaged a little
+        // more over it (fill_margin).
+        const double took = std::chrono::duration<double>(judged_time_).count();
+        const double average = took > 0.0 ? static_cast<double>(judged_frames_) / took : 0.0;
+        if (fill && probing_ && judged && now - changed_at_ >= policy_.probe_confirm &&
+            average < min_hold_rate * rules_.fill_margin) {
+            short_of_margin = true;
+            below_text = "the game averaged " + Number(average, 1) + " fps over " +
+                         Number(std::chrono::duration<double>(now - changed_at_).count(), 0) + " s, less than " +
+                         Number(min_hold_rate * rules_.fill_margin, 1);
         }
     }
-    const bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !marginal_high_mult_beat;
-    if (late_share || below) {
+    bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !keeps_rate;
+    if (!fill || !late_share) {
+        fill_below_since_.reset();
+    } else {
+        if (!fill_below_since_) {
+            fill_below_since_ = now;
+        }
+        late_share = now - *fill_below_since_ >= rules_.fill_below;
+    }
+    if (late_share || below || short_of_margin) {
         if (late_share) {
             late_percent_ = recent_late * 100 / recent;
         }
@@ -644,16 +671,18 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         if (probing_) {
             probe_started_at_ = now;
         }
-        cadence_.clear();
+        ClearCadence();
         below_since_.reset();
         veto_logged_ = false;
         const bool stepped_up = multiplier_ > before && !gave_up_inline;
         // Why it stepped up: for a hitch or a mode switch where one ended
         // within the second judged (FrameGenAutoRules::transient_window),
-        // for sustained lateness otherwise.
+        // for sustained lateness otherwise. No hitch decides a whole probe's
+        // average.
         Cause cause = Cause::kSustained;
         std::string cause_text = "sustained";
-        if (stepped_up && disturbed_at_ != TimePoint{} && now - disturbed_at_ <= rules_.transient_window) {
+        if (stepped_up && (late_share || !short_of_margin) && disturbed_at_ != TimePoint{} &&
+            now - disturbed_at_ <= rules_.transient_window) {
             cause = disturbance_;
             cause_text = std::string(cause == Cause::kTransient ? "transient, " : "mode switch, ") +
                          disturbance_text_ + " " +
@@ -707,7 +736,9 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
                 (before == 1 ? std::string("full rate") : MultiplierText(before)) + " -> " +
                 (multiplier_ == 1 ? std::string("full rate") : MultiplierText(multiplier_)) +
                 (up ? " (" + std::string(probe_failed ? "the probe failed: " : "") +
-                          (late_share ? std::to_string(late_percent_) + "% of frames late" : below_text) +
+                          (late_share ? std::to_string(late_percent_) + "% of frames late" +
+                                            (fill ? ", the game at " + Number(engaged_rate, 1) + " fps" : std::string())
+                                      : below_text) +
                           "; cause: " + cause_text +
                           (recheck ? ", checked again in " +
                                          Number(std::chrono::duration<double>(rules_.transient_recheck).count(),

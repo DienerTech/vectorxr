@@ -90,7 +90,7 @@ struct CropGateInput {
     bool configured{false}; // suite on, crop resolved on for the application, settings not neutral
     // Quadviews on for the application with quad views the crop leaves
     // alone: the runtime's own, or none the layer composes (it does that for
-    // Direct3D 11 games only).
+    // Direct3D 11 and Direct3D 12 games only).
     bool quadviews{false};
     bool conflicting_layer{false};
     // XrViewConfigurationProperties::fovMutable for primary stereo; empty
@@ -144,9 +144,10 @@ CropSwapchainFit JudgeCropQuadPeripheral(std::uint32_t width, std::uint32_t heig
 bool IsFovCropLayerName(std::string_view layer_name);
 
 // mbucchia's Quad-Views-Foveated (XR_APILAYER_MBUCCHIA_quad_views_foveated)
-// beside Performance Crop. It works on Direct3D 11 applications only: for
-// any other it bypasses itself at xrCreateInstance and changes nothing.
-// Where it works:
+// beside Performance Crop. Up to 1.1.3 it works on Direct3D 11 applications
+// only, from 2.0 on Direct3D 12 and Vulkan ones too: for any other it
+// bypasses itself at xrCreateInstance and changes nothing
+// (QuadViewsFoveatedWorksOn). Where it works:
 // - above VectorXR it may give the game quad views of its own (it keeps the
 //   game's XR_VARJO_quad_views request to itself, so VectorXR cannot tell)
 //   and compose them into the stereo views VectorXR sees: the crop stays off;
@@ -157,13 +158,18 @@ bool IsFovCropLayerName(std::string_view layer_name);
 //   a second field-of-view change, so the crop stays off then.
 struct QuadViewsFoveatedCropInput {
     std::string_view position{"absent"}; // "absent", "above" or "below" VectorXR
-    // The application enabled XR_KHR_D3D11_enable (VectorXR sends it on as
-    // it is, so a layer below sees the same).
-    bool app_enabled_d3d11{true};
+    // It works on this application (QuadViewsFoveatedWorksOn).
+    bool works_on_application{true};
     // Its settings may override the field of view; true when that could not
     // be read (QuadViewsFoveatedSettingsOverrideFov).
     bool fov_override{true};
 };
+
+// Whether it works on an application, from the graphics extensions the
+// application enabled (VectorXR sends them on, so a layer below sees them
+// too) and the major version of its DLL; 0 when that is not known, taken for
+// the versions that work on more.
+bool QuadViewsFoveatedWorksOn(int major_version, bool app_enabled_d3d11, bool app_enabled_d3d12_or_vulkan);
 
 // Why Quad-Views-Foveated keeps Performance Crop off for this instance, as
 // the log and the status say it; empty when it does not.

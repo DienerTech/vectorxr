@@ -234,14 +234,19 @@ bool IsFovCropLayerName(std::string_view layer_name) {
     return lower.find("xr_apilayer_mledour_fov_crop") != std::string::npos;
 }
 
+bool QuadViewsFoveatedWorksOn(int major_version, bool app_enabled_d3d11, bool app_enabled_d3d12_or_vulkan) {
+    const bool direct3d11_only = major_version == 1;
+    return app_enabled_d3d11 || (app_enabled_d3d12_or_vulkan && !direct3d11_only);
+}
+
 std::string QuadViewsFoveatedCropConflict(const QuadViewsFoveatedCropInput& input) {
-    if (!input.app_enabled_d3d11) {
+    if (!input.works_on_application) {
         // It bypasses itself: nothing of this application's is changed.
         return "";
     }
     if (input.position == "above") {
-        return "Quad-Views-Foveated is loaded above VectorXR and works on this Direct3D 11 game: it changes the "
-               "views and their fields of view itself";
+        return "Quad-Views-Foveated is loaded above VectorXR and works on this game: it changes the views and their "
+               "fields of view itself";
     }
     if (input.position == "below" && input.fov_override) {
         return "Quad-Views-Foveated is loaded below VectorXR and its settings change the field of view itself "

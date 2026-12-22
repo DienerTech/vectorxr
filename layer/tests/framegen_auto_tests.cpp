@@ -79,6 +79,7 @@ struct Sim {
     bool renderable = true;
     bool started_late = false;
     bool threaded_when_engaged = true; // the presenter thread runs while engaged
+    bool fills_gaps = true;            // just in time, as every backend with a presenter thread runs
     bool memory_pressure = false;
     std::uint32_t memory_ceiling = framegen_auto::kMaxMultiplier;
     bool runtime_halving = false;
@@ -125,6 +126,7 @@ struct Sim {
         frame.game_grid = game_grid;
         frame.pause_limit = pause_limit;
         frame.threaded = multiplier >= 2 && threaded_when_engaged;
+        frame.fills_gaps = frame.threaded && fills_gaps;
         frame.memory_pressure = memory_pressure;
         frame.memory_ceiling = memory_ceiling;
         frame.runtime_halving = runtime_halving;
@@ -218,6 +220,7 @@ FrameGenAutoRules RulesOff() {
     rules.engage_below = false;
     rules.reach = false;
     rules.cause_backoff = false;
+    rules.fill_hold = false;
     return rules;
 }
 
@@ -585,6 +588,9 @@ void TestHitchStepsBackSoon() {
         FrameGenAutoController::Policy policy;
         policy.initial_backoff = 80s; // as failed probes leave it
         Sim sim(rules, policy);
+        // A fixed number of generated frames: a hitch still steps up there
+        // (just in time it does not: TestHoldsRateItKeeps).
+        sim.fills_gaps = false;
         sim.Changed();
         sim.Run(8.0, Work(1.6));
         sim.Run(3.0, Work(0.5));
@@ -621,6 +627,175 @@ void TestHitchStepsBackSoon() {
     }
 }
 
+// --- Holding a multiplier the game keeps up with ---
+
+// Engaged at `from` or above each frame takes that many refreshes; below it,
+// ticks[i % size]: what a game does between two multipliers' rates.
+Sim::Game TicksBelow(std::uint32_t from, std::vector<double> ticks) {
+    return [from, ticks](std::uint32_t multiplier, std::uint64_t index) {
+        return multiplier >= from ? Refreshes(multiplier) : Refreshes(ticks[index % ticks.size()]);
+    };
+}
+
+// Just in time every refresh shows a new image whatever a real frame takes,
+// so Auto steps up for the game's rate, not for late frames: at 2x a game at
+// 38.6 fps (a third of its frames late) stays, and is not held to 30. With
+// the rule off, or with a fixed number of generated frames, it steps up as
+// before. A game that cannot keep 36 fps still goes to 3x, a second later.
+void TestHoldsRateItKeeps() {
+    for (const int variant : {0, 1, 2}) {
+        g_test = std::string("holds a rate it keeps") + (variant == 1   ? ", rule off"
+                                                         : variant == 2 ? ", fixed number of generated frames"
+                                                                        : "");
+        FrameGenAutoRules rules;
+        rules.fill_hold = variant != 1;
+        Sim sim(rules);
+        sim.lowest = 2;
+        sim.fills_gaps = variant != 2;
+        sim.Changed();
+        sim.Run(60.0, TicksBelow(3, {2, 2, 3}));
+        if (variant == 0) {
+            Check(sim.highest == 2 && sim.Multiplier() == 2, "stays at 2x for a minute" + sim.Trace());
+        } else {
+            Check(sim.highest == 3 && sim.Lines("2x -> 3x (").size() >= 2, "goes up to 3x again and again" + sim.Trace());
+        }
+    }
+
+    g_test = "leaves a rate it does not keep";
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        sim.Run(4.0, Work(0.5));
+        const double heavy = sim.Seconds();
+        sim.Run(8.0, Work(2.6));
+        const double at = sim.FirstAt(3) - heavy;
+        // The rate's second and fill_below's.
+        Check(sim.Multiplier() == 3 && at > 1.0 && at < 2.1,
+              "30 fps at 2x steps up to 3x (" + std::to_string(at) + " s)" + sim.Trace());
+        const auto up = sim.Lines("2x -> 3x (");
+        Check(up.size() == 1 && up[0].find("% of frames late, the game at 3") != std::string::npos,
+              "the log gives the game's rate" + sim.Said());
+    }
+
+    // Hovering just above the limit (37.1 fps, 43% late): held at 2x it
+    // stays; from 3x its probes fail on the margin, each backing off, rather
+    // than holding for a while and stepping up again.
+    g_test = "margin of a probe";
+    const std::vector<double> hovering = {2, 3, 2, 3, 2, 3, 2};
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        sim.Run(60.0, TicksBelow(3, hovering));
+        Check(sim.highest == 2, "held at 2x it stays" + sim.Trace());
+    }
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        sim.Run(8.0, Work(2.6));
+        Check(sim.Multiplier() == 3, "a heavy scene takes it to 3x" + sim.Trace());
+        sim.Run(120.0, TicksBelow(3, hovering));
+        Check(sim.Lines("stays at 2x: the probe held").empty() && sim.Lines("the probe failed").size() >= 2 &&
+                  sim.Probes() <= 5,
+              "its probes fail and back off" + sim.Trace());
+        Check(sim.Lines("the probe failed: the game averaged 37.").size() == sim.Lines("the probe failed").size(),
+              "on their average" + sim.Said());
+    }
+
+    // A probe is judged as the multiplier it tries will be: a short dip ends
+    // none (Star Citizen, 2026-12-21: 13 s at 42.5 fps, then a dip to 37.6),
+    // a second below the rate does.
+    struct Dip {
+        const char* name;
+        std::uint32_t from; // probed from here
+        std::vector<double> steady;
+        double dip;       // refreshes a frame
+        int dip_frames;
+        double heavy;     // what takes Auto up to `from`
+    };
+    for (const Dip& scenario : {Dip{"2x, a dip under 36 fps", 3, {2, 2, 2, 2, 2, 2, 2, 3}, 3, 22, 2.6},
+                                Dip{"2x, a dip to 37 fps", 3, {2, 2, 2, 2, 2, 2, 2, 3}, 3, 14, 2.6},
+                                Dip{"3x, a dip under 24 fps", 4, {3, 3, 3, 3, 3, 4}, 4, 16, 3.6}}) {
+        g_test = std::string("a dip in a probe to ") + scenario.name;
+        Sim sim;
+        sim.lowest = scenario.from - 1;
+        sim.Changed();
+        sim.Run(8.0, Work(scenario.heavy));
+        Check(sim.Multiplier() == scenario.from, "a heavy scene takes it up" + sim.Trace());
+        std::optional<TimePoint> probed;
+        int dipped = 0;
+        double lowest_rate = 1000.0;
+        sim.Run(60.0, [&](std::uint32_t multiplier, std::uint64_t index) {
+            if (multiplier >= scenario.from) return Refreshes(multiplier);
+            if (!probed) probed = sim.now;
+            if (sim.now - *probed > 8s && dipped < scenario.dip_frames) {
+                ++dipped;
+                return Refreshes(scenario.dip);
+            }
+            return Refreshes(scenario.steady[index % scenario.steady.size()]);
+        }, [&] {
+            if (probed && sim.now - *probed > 2s) {
+                std::deque<TimePoint> stamps = sim.app_frames;
+                lowest_rate = std::min(lowest_rate, framegen_auto::RatePerSecond(stamps, sim.now));
+            }
+            return false;
+        });
+        const std::string kept = "stays at " + std::to_string(scenario.from - 1) + "x: the probe held";
+        Check(dipped == scenario.dip_frames && sim.Probes() == 1 && sim.Lines(kept).size() == 1 &&
+                  sim.Multiplier() == scenario.from - 1,
+              "the first probe holds (lowest rate " + std::to_string(lowest_rate) + " fps)" + sim.Trace());
+        // The scene did reach below what a probe used to be ended for.
+        Check(lowest_rate < 1e9 / kRefreshNs / ((scenario.from - 1) * framegen_auto::kLateFactor) * 1.05,
+              "the dip is one (" + std::to_string(lowest_rate) + " fps)");
+    }
+    g_test = "a probe the game cannot hold";
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        // 32 fps at 2x.
+        sim.Run(60.0, TicksBelow(3, {3, 3, 3, 3, 2}));
+        std::vector<double> lasted;
+        for (std::size_t i = 1; i + 1 < sim.changes.size(); ++i) {
+            if (sim.changes[i].to == 2) lasted.push_back(sim.changes[i + 1].at - sim.changes[i].at);
+        }
+        Check(lasted.size() >= 2 && sim.Lines("stays at 2x: the probe held").empty(), "its probes fail" + sim.Trace());
+        for (const double seconds : lasted) {
+            // Judged from 0.75 s on, below for a second.
+            Check(seconds >= 1.7 && seconds < 2.1, "lasted " + std::to_string(seconds) + " s" + sim.Trace());
+        }
+    }
+
+    // One hitch, and frames late after it, steps nothing up.
+    g_test = "one hitch at 2x";
+    {
+        Sim sim;
+        sim.lowest = 2;
+        sim.Changed();
+        sim.Run(8.0, Work(0.5));
+        Hitch(sim);
+        sim.Run(8.0, Work(0.5));
+        Check(sim.highest == 2, "stays at 2x" + sim.Trace());
+    }
+
+    // From 3x, with the rule or without it: 27 fps is above what 3x stands
+    // for (24), 22.5 is not.
+    for (const bool rule : {true, false}) {
+        g_test = std::string("3x to 4x") + (rule ? "" : ", rule off");
+        FrameGenAutoRules rules;
+        rules.fill_hold = rule;
+        Sim sim(rules);
+        sim.lowest = 3;
+        sim.Changed();
+        sim.Run(30.0, TicksBelow(4, {3, 3, 4}));
+        Check(sim.highest == 3, "27 fps stays at 3x" + sim.Trace());
+        sim.Run(8.0, Work(3.6));
+        Check(sim.Multiplier() == 4, "22.5 fps steps up to 4x" + sim.Trace());
+    }
+}
+
 // A frame late around a swapchain being made counts toward the late share
 // without the cadence filter: the step it causes is a mode switch's, checked
 // again soon.
@@ -631,6 +806,7 @@ void TestModeSwitchCause() {
     FrameGenAutoController::Policy policy;
     policy.initial_backoff = 80s;
     Sim sim(rules, policy);
+    sim.fills_gaps = false; // as TestHitchStepsBackSoon
     sim.Changed();
     sim.Run(8.0, Work(1.6));
     sim.Run(3.0, Work(0.5));
@@ -879,6 +1055,7 @@ int main() {
     TestFailedProbeReturnsPromptly();
     TestProbeSurvivesTransition();
     TestHitchStepsBackSoon();
+    TestHoldsRateItKeeps();
     TestModeSwitchCause();
     TestCadenceFilter();
     TestRateWaitsForSwapchains();

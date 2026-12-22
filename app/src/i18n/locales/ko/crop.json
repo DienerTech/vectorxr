@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "다른 시야 레이어.",
-      "body": "{label} OpenXR-Layer-crop-fov가 로드되어 있는 동안 Performance Crop은 꺼진 상태로 유지됩니다. Quad-Views-Foveated가 있으면 Direct3D 11 게임에서 해당 레이어가 레이어 순서에서 VectorXR보다 위에 있거나 그 설정이 시야를 변경할 때 꺼진 상태로 유지됩니다. OpenXR Toolkit을 사용할 때는 시야 재정의를 꺼 두세요. 두 시야 변경은 겹쳐집니다. 레이어 순서에서 OpenXR Toolkit이 VectorXR보다 아래에 있으면 포비티드 렌더링과 업스케일링이 자르지 않은 이미지에 적용되어 렌더 크기가 두 번 줄어듭니다. VectorXR보다 위에 두거나 해당 기능을 끄세요."
+      "body": "{label} OpenXR-Layer-crop-fov가 로드되어 있는 동안 Performance Crop은 꺼진 상태로 유지됩니다. Quad-Views-Foveated가 있으면 Direct3D 11 게임(버전 2.0부터는 Direct3D 12 및 Vulkan 게임도 포함)에서 해당 레이어가 레이어 순서에서 VectorXR보다 위에 있거나 그 설정이 시야를 변경할 때 꺼진 상태로 유지됩니다. OpenXR Toolkit을 사용할 때는 시야 재정의를 꺼 두세요. 두 시야 변경은 겹쳐집니다. 레이어 순서에서 OpenXR Toolkit이 VectorXR보다 아래에 있으면 포비티드 렌더링과 업스케일링이 자르지 않은 이미지에 적용되어 렌더 크기가 두 번 줄어듭니다. VectorXR보다 위에 두거나 해당 기능을 끄세요."
     }
   },
   "status": {

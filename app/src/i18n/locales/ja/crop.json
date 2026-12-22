@@ -31,7 +31,7 @@
     },
     "conflicts": {
       "label": "ほかの視野レイヤー。",
-      "body": "{label} OpenXR-Layer-crop-fov が読み込まれている間、Performance Crop はオフのままです。Quad-Views-Foveated がある場合は、Direct3D 11 のゲームで、そのレイヤーがレイヤーの順序で VectorXR より上にあるとき、またはその設定が視野を変更するときにオフのままです。OpenXR Toolkit を使う場合は、その視野オーバーライドをオフにしてください。2 つの視野変更は重なります。レイヤーの順序で OpenXR Toolkit が VectorXR より下にあると、そのフォービエイテッド レンダリングとアップスケーリングはクロップされていない画像に対して働き、レンダー サイズが二重に縮小されます。VectorXR より上に置くか、これらの機能をオフにしてください。"
+      "body": "{label} OpenXR-Layer-crop-fov が読み込まれている間、Performance Crop はオフのままです。Quad-Views-Foveated がある場合は、Direct3D 11 のゲーム（バージョン 2.0 以降では Direct3D 12 と Vulkan のゲームも）で、そのレイヤーがレイヤーの順序で VectorXR より上にあるとき、またはその設定が視野を変更するときにオフのままです。OpenXR Toolkit を使う場合は、その視野オーバーライドをオフにしてください。2 つの視野変更は重なります。レイヤーの順序で OpenXR Toolkit が VectorXR より下にあると、そのフォービエイテッド レンダリングとアップスケーリングはクロップされていない画像に対して働き、レンダー サイズが二重に縮小されます。VectorXR より上に置くか、これらの機能をオフにしてください。"
     }
   },
   "status": {

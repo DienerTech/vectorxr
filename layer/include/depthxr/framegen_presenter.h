@@ -345,6 +345,12 @@ struct FrameGenInterpolateFlowPolicy {
     std::uint64_t min_generated{30};
     std::uint64_t min_hardware_samples{8};
     std::uint32_t bad_windows{2};
+    // The latency budget: past budget_far times it hardware flow is left at
+    // once, until the image shrinks. Less far over, only on this many
+    // samples, this long into a window, and for shader_hold as above.
+    double budget_far{1.75};
+    std::size_t budget_samples{16};
+    std::chrono::milliseconds budget_settle{2000};
 };
 
 // A profile's experimental pacing settings, as the research switches they
@@ -2109,10 +2115,14 @@ class FrameGenPresenter {
         // lowering goes below it until explore_max after `needed_at`.
         std::uint32_t needed{0};
         std::chrono::steady_clock::time_point needed_at{};
-        // Dynamic: its refreshes per real frame when it was lowered. A game
-        // that slows a refresh in (ring - 2) since (ring - 1 interpolating)
-        // has the ring hold a lead more: the ceiling goes.
+        // Refreshes per real frame when it was lowered. A game that slows a
+        // refresh in (ring - 2) since (ring - 1 interpolating) has the ring
+        // hold a lead more: under Dynamic, and under Auto holding its
+        // multiplier through longer frames, the ceiling goes. Auto's once
+        // the game has been that much slower since `slower_since` for
+        // kLeadCapSettle: a hitch is no slower game.
         double interval{0.0};
+        std::optional<std::chrono::steady_clock::time_point> slower_since;
         // Turned off: the ceiling it would have set (ringWould counts
         // lowerings, not every ring-short pair at a lead it would have left).
         std::uint32_t would{0};
@@ -2140,8 +2150,29 @@ class FrameGenPresenter {
     // The lead the ring holds at any capture timing at `multiplier`
     // (FrameGenRingLeadFloor, at a refresh per real frame for Dynamic).
     std::uint32_t RingLeadFloorLocked(std::uint32_t multiplier) const;
-    // The lead's cap at `multiplier` refreshes per real frame: 4 per real
-    // frame, or the ring's ceiling below that (never below the ring's floor).
+    // Auto holds its multiplier through real frames that take longer
+    // (FrameGenAutoRules::fill_hold), each refresh generated for its time.
+    bool AutoHoldsLongerFramesLocked() const {
+        return jit_ && settings_.multiplier == FrameGenMultiplier::kAuto && auto_.Rules().fill_hold;
+    }
+    // Auto's cap at 2x while the game takes longer than two refreshes a
+    // frame: 4 refreshes per real frame as measured. It moves once the
+    // measure has asked for more, or for less, for kLeadCapSettle, by the
+    // least asked for in that time: followed frame by frame, the cap came
+    // down 60 times a minute in a game at 40 to 45 fps (Star Citizen,
+    // 2026-12-21), and with each the lead above it and its history.
+    static constexpr std::chrono::milliseconds kLeadCapSettle{1000};
+    struct AutoLeadCap {
+        std::uint32_t cap{0}; // 0: 4 * multiplier
+        std::uint32_t next{0};
+        std::optional<std::chrono::steady_clock::time_point> since;
+    } auto_lead_cap_;
+    void UpdateAutoLeadCapLocked(std::uint32_t multiplier, std::chrono::steady_clock::time_point now);
+    // The lead's cap at `multiplier` before the ring's ceiling: 4 refreshes
+    // per real frame.
+    std::uint32_t BaseLeadCapLocked(std::uint32_t multiplier) const;
+    // The lead's cap at `multiplier`: that, or the ring's ceiling below it
+    // (never below the ring's floor).
     std::uint32_t LeadCapLocked(std::uint32_t multiplier) const;
     // A lowering of `ring` still judged at `now`: within judge of it, or
     // while a late event that began within judge awaits a second.
@@ -2149,8 +2180,9 @@ class FrameGenPresenter {
     // Drops every multiplier's ceiling, its waits and what was proved: a new
     // run, or a switch of the multiplier or of Dynamic.
     void ResetRingCeilingLocked();
-    // Dynamic: drops the ceiling at `multiplier` once the game has slowed
-    // enough since its lowering for the ring to hold a lead more.
+    // Dynamic, and Auto holding its multiplier through longer frames: drops
+    // the ceiling at `multiplier` once the game has slowed enough since its
+    // lowering for the ring to hold a lead more.
     void ExpireRingCeilingLocked(std::uint32_t multiplier, std::chrono::steady_clock::time_point now);
     // Brings the lead (and its floors) down to `cap`, its history and any
     // probe dropped: a lead above its cap is told the cap, and no frame would

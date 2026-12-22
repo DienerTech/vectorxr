@@ -325,10 +325,10 @@ VectorXR's Quadviews provider is not required for this path.
 ![VectorXR Quadviews tab](screenshots/quadviews.jpg)
 
 Quadviews drives foveated-style rendering, concentrating detail where you are looking. It is
-marked **Experimental** and currently targets **D3D11 quadview-capable apps**. Enabling the
+marked **Experimental** and currently targets **D3D11 and D3D12 quadview-capable apps**. Enabling the
 VectorXR module does not make an ordinary stereo game render four views: the game must request
-OpenXR quad-view rendering first. DCS is the primary tested title. Other D3D11 games may work
-only if they implement the same functionality; compatibility is not implied by D3D11 alone.
+OpenXR quad-view rendering first. DCS is the primary tested title. Other D3D11 and D3D12 games may work
+only if they implement the same functionality; the graphics API alone does not imply compatibility.
 Likely, but unconfirmed, candidates include **Pavlov VR**, **VAIL VR**, **The 7th Guest VR**,
 and **Kayak VR: Mirage**.
 
@@ -412,7 +412,7 @@ in-headset view labels the rendered regions and tracking pipeline with color:
 - White cross: head-forward center; magenta ring: configured horizontal/vertical offset.
 - Cyan ring: raw eye gaze; yellow cross: gaze after deadzone and smoothing.
 
-The diagnostic view is available only for VectorXR's synthesized D3D11 Quadviews. It is not
+The diagnostic view is available only for VectorXR's synthesized D3D11 and D3D12 Quadviews. It is not
 currently supported on Varjo headsets, where the Varjo runtime owns native composition. In a D3D11
 game such as DCS with Frame Generation on, Frame Generation composes the quad views itself and draws
 the same visualization into every frame it shows, real and generated. In the rare session where
@@ -430,7 +430,7 @@ view. See [Why VectorXR](../README.md#why-vectorxr).
 **Can Quadviews improve any OpenXR game?**
 
 No. The game must request quad-view rendering. DCS is the main tested example. VectorXR's
-synthesized path also requires D3D11; a D3D11 renderer by itself is not enough.
+synthesized path also requires D3D11 or D3D12; the renderer by itself is not enough.
 
 **Which quadviews provider should I enable?**
 
@@ -467,7 +467,7 @@ API-layer, runtime, and in-game VR changes also require a full game restart.
 
 **Why is Show visualization unavailable?**
 
-Live app control requires an active VectorXR synthesized D3D11 Quadviews session. Start a compatible
+Live app control requires an active VectorXR synthesized Quadviews session (D3D11 or D3D12). Start a compatible
 quad-view application with the VectorXR profile enabled. A game that starts its session with ordinary
 stereo views (Quadviews off in the game's own settings) has no quad views to visualize, so the button
 stays disabled and the in-headset shortcut does nothing. Native Varjo composition does not expose
@@ -751,8 +751,9 @@ The page's collapsible **Setup guide** repeats this checklist; it starts open un
 Generation profile is enabled. **In-headset controls** lists running VR applications with
 their live Frame Generation status, in the On-Screen Display's words: **On** (with the mode,
 frame rate, and game-to-headset frame rates), **Standby** (frames pass straight through and
-nothing is generated: the game holds the refresh rate on its own, or Dynamic has stood down for a
-while, for example while the runtime holds frames to half rate), **Starting**, **Paused**, **Unavailable** (with the reason),
+nothing is generated: the game holds the refresh rate on its own, Dynamic has stood down for a
+while, for example while the runtime holds frames to half rate, or, as **Standby / Latency**,
+generated frames were getting too old), **Starting**, **Paused**, **Unavailable** (with the reason),
 or **Off**. **Needs the updated VectorXR layer** means the running layer predates Frame
 Generation.
 
@@ -885,6 +886,15 @@ through and the status reads **Standby**. When it cannot, Auto steps up to 2x, 3
 steps back down when it can, checking now and then whether a lower rate holds. Output images,
 once allocated, are kept for the session, so changing rate never stalls the game.
 
+Auto keeps a rate while the game runs above 80% of it: at 90 Hz, 36 fps at 2x and 24 fps at 3x.
+Every refresh still shows a new image there, and stepping up would only hold the game lower. It
+steps up once the game stays below that for about a second, so a single hitch does not. A try at a
+lower rate ends the same way, and is kept if the game averaged 5% above that limit over its 15
+seconds (37.8 fps at 2x). This is for just-in-time writing (`justInTime=1` in the session summaries), which all three graphics
+APIs use; otherwise Auto steps from 2x to 3x once more than 30% of the last second's frames took
+over 1.25 times their refreshes. For comparing, `VECTORXR_FRAMEGEN_AUTO_FILL_HOLD=0` brings that
+rule back everywhere.
+
 With Auto selected, **Lowest rate** chooses where Auto starts. **Off** (default) is as above.
 **2x** keeps Frame Generation on: the game is held at half the refresh rate even where it could
 hold the full rate, and Auto still steps to 3x or 4x when it needs to. Use it when a game runs
@@ -944,7 +954,9 @@ needs a game restart; turning it off applies at once.
 - **Fall back to Shader when hardware flow can't keep up** (on by default) appears under
   **Motion source** while **Mode** is **Interpolate** and **Motion source** is **NVIDIA
   hardware**, at any frame rate. On, Interpolate switches to Shader when hardware results
-  repeatedly arrive late and retries hardware after a while. Off keeps hardware flow while the
+  repeatedly arrive late or take too long, and retries hardware after a minute, then less often.
+  When hardware flow takes far too long for the image size, it stays on Shader until the game
+  renders a smaller image. Off keeps hardware flow while the
   accelerator is available, for comparing hardware behavior; unavailable hardware still uses
   Shader. In a profile's settings it is `interpolateFlow`: `auto` (on) or `hardware` (off).
   Extrapolate uses the Motion source directly. The OSD shows the motion source actually in use.
@@ -990,6 +1002,20 @@ Advanced settings. The first enabled custom profile that matches the running gam
 - **Runtime frame rate:** keep the headset at its full refresh rate. Do not halve the frame rate
   with Pimax Play's **Lock Frame Rate to Half Refresh Rate** or a frame limit in SteamVR's
   **Throttling Behavior**; Frame Generation lowers the game's rate itself.
+
+#### When generated frames get too old
+
+With a fixed rate or Auto, Frame Generation checks how old each real frame is when it is first
+shown. When more than a fifth of them are over the limit for two seconds, it passes the game's
+own frames through and the status reads **Standby / Latency**. The limit is 120 ms, or longer
+where the rate itself puts real frames further apart, such as 4x. Dynamic and quad views sessions
+have no such limit.
+
+It starts again within a second or two once the game runs well above the rate it had. In a scene
+that stays as heavy, it tries again after 10 seconds, and waits twice as long after each try that
+does not last, up to 160 seconds. Turning Frame Generation off and on with the A/B toggle, or
+changing its frame rate, tries again at once. If it keeps happening, lower the game's settings or
+render resolution.
 
 #### When the runtime holds frames to half rate
 
@@ -1156,6 +1182,10 @@ status.
 composes quad views, the crop applies to the peripheral eyes while keeping the focus views inside the
 cropped boundary; composition, Frame Generation, and their video memory all follow the smaller cropped
 size.
+
+**Beside Quad-Views-Foveated.** The crop stays off in games that layer works on when it is above VectorXR
+in the layer order, or when its settings change the field of view, so two field-of-view changes never add
+up. Version 1.x works on Direct3D 11 games only; 2.0 also works on Direct3D 12 and Vulkan games.
 
 **Fill the cropped area** (optional, per profile, applies live). Instead of black borders, VectorXR
 can composite a fill layer around the cropped opening:

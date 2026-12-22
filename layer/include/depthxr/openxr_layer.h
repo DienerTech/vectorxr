@@ -130,6 +130,10 @@ class OpenXrLayer {
     struct InstanceCreateDiagnostics {
         // "absent", "above" or "below" VectorXR.
         std::string quad_views_foveated{"absent"};
+        // Its DLL's major version (0: not known), and whether it works on
+        // this application at all (QuadViewsFoveatedWorksOn).
+        int quad_views_foveated_major{0};
+        bool quad_views_foveated_works{true};
         // Its settings may override a stereo application's field of view
         // (fov_tangent_x / fov_tangent_y); true unless they were read and
         // set none (QuadViewsFoveatedCropInput::fov_override).
@@ -2596,7 +2600,8 @@ class OpenXrLayer {
     std::string DescribeActiveLayerConflictsLocked() const;
     void ResetPerformanceCropLocked(const std::string& fov_crop_layer, const std::string& openxr_toolkit,
                                     const std::string& quad_views_foveated = "absent",
-                                    bool app_enabled_d3d11 = true, bool quad_views_foveated_fov_override = true);
+                                    bool quad_views_foveated_works = true,
+                                    bool quad_views_foveated_fov_override = true);
     // The other API layer that keeps the crop off, as the log and the status
     // name it; empty without one.
     std::string PerformanceCropConflictLocked() const;

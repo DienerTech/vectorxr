@@ -3,6 +3,7 @@
 #include "depthxr/api_layer_manifests.h"
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <system_error>
 
@@ -193,6 +194,22 @@ std::vector<ImplicitApiLayer> EnumerateImplicitApiLayers() {
     AddImplicitLayers(HKEY_LOCAL_MACHINE, layers);
     AddImplicitLayers(HKEY_CURRENT_USER, layers);
     return layers;
+}
+
+int ModuleMajorVersion(void* module) {
+    if (!module) return 0;
+    const HMODULE handle = static_cast<HMODULE>(module);
+    const HRSRC found = FindResourceW(handle, MAKEINTRESOURCEW(VS_VERSION_INFO),
+                                        reinterpret_cast<LPCWSTR>(RT_VERSION));
+    const HGLOBAL loaded = found ? LoadResource(handle, found) : nullptr;
+    const auto* bytes = static_cast<const unsigned char*>(loaded ? LockResource(loaded) : nullptr);
+    // VS_VERSIONINFO: three WORDs and its name, L"VS_VERSION_INFO" with the
+    // terminator, then the fixed part on a DWORD boundary.
+    constexpr std::size_t kFixed = (3 * sizeof(WORD) + sizeof(L"VS_VERSION_INFO") + 3) / 4 * 4;
+    if (!bytes || SizeofResource(handle, found) < kFixed + sizeof(VS_FIXEDFILEINFO)) return 0;
+    VS_FIXEDFILEINFO fixed{};
+    std::memcpy(&fixed, bytes + kFixed, sizeof(fixed));
+    return fixed.dwSignature == VS_FFI_SIGNATURE ? static_cast<int>(HIWORD(fixed.dwFileVersionMS)) : 0;
 }
 
 std::vector<std::string> ExplicitApiLayerNames(std::string_view enable_api_layers) {
