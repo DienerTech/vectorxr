@@ -837,10 +837,14 @@ class D3D12FrameGen final : public FrameGenGpu {
         compose_cs_enabled_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_COMPOSE_CS") != "off";
         // World motion for world content (VECTORXR_FRAMEGEN_WORLD=0: measured
         // flow as before).
-        // These four may come from framegen-research.txt too (ReadResearchSwitch).
+        // These five may come from framegen-research.txt too (ReadResearchSwitch).
         if (const std::optional<std::string> world = ReadResearchSwitch("VECTORXR_FRAMEGEN_WORLD")) {
             world_motion_ = *world != "0";
         }
+        // What the previous frame's depth can hide content behind
+        // (FrameGenViewRequest::world_hides; VECTORXR_FRAMEGEN_DEPTH_HIDERS=all:
+        // world content too, as through 0.22.0).
+        world_hides_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_HIDERS") == "all";
         // An eye whose depth the game leaves clear takes the other eye's
         // (FrameGenDepthEyes; VECTORXR_FRAMEGEN_DEPTH_EYES=0 turns it off).
         if (const std::optional<std::string> eyes = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_EYES")) {
@@ -8325,6 +8329,7 @@ class D3D12FrameGen final : public FrameGenGpu {
         // The previous frame's depth was used (its trust scores were kept),
         // so it is still in the other depth image.
         effective.depth_previous = effective.depth && effective.trust_history;
+        effective.world_hides = world_hides_;
         // World content moves with the world's fitted motion.
         effective.world_motion = world_motion_ && effective.depth && effective.synthesize;
         if (effective.world_motion && !EnsureWorld(view, error)) {
@@ -8703,6 +8708,7 @@ class D3D12FrameGen final : public FrameGenGpu {
     // them back through an unordered access view, 32-bit floats otherwise.
     DXGI_FORMAT trust_format_{DXGI_FORMAT_R16_FLOAT};
     bool world_motion_{true};                       // FrameGenViewRequest::world_motion where depth is in use
+    bool world_hides_{false};                       // FrameGenViewRequest::world_hides
     bool occlusion_{true};                          // FrameGenTuning::occlusion allowed
     bool cross_fade_{false};                        // FrameGenTuning::cross_fade forced (research)
     FrameGenLayers layers_;                         // FrameGenTuning::layers forced (research)

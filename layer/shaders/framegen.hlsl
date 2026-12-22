@@ -461,6 +461,13 @@ bool ImplicitNear(Texture2D<uint> mask, float2 uv) {
 // depth puts a point (and by FG_OCCLUDER_METERS) stood in front of it.
 #define FG_OCCLUDER_SHARE 0.92
 #define FG_OCCLUDER_METERS 0.01
+// World content (FG_WORLD_DEPTH and beyond) hides nothing in the luma pass:
+// it moves with the vehicle, so where the previous frame's depth shows it
+// says nothing about the same place now. A nose coming up or a roll puts
+// nearer ground there than the ground seen now, and distant terrain was
+// marked unseen though nothing hid it (MSFS: it melted, its motion not
+// measured). options.x of FG_PASS_LUMA not 0 (research): it hides too.
+#define FG_OCCLUDER_WORLD 30.0
 
 // Whether the previous frame saw the content at newest-view `uv` (linear
 // depth `depth`, which mapped it to `previous_uv`), by its depth
@@ -468,13 +475,13 @@ bool ImplicitNear(Texture2D<uint> mask, float2 uv) {
 // something stood in front of it (newly revealed by head or object
 // movement). Matching such texels finds aliases (black panel against black
 // rim), not motion. Depth the other eye disproved (negative: scenery behind
-// glass) never hides anything.
-bool SeenBefore(Texture2D<float4> depth_previous, float2 uv, float depth, float2 previous_uv) {
+// glass) never hides anything, nor does content at `farthest` or beyond.
+bool SeenBefore(Texture2D<float4> depth_previous, float2 uv, float depth, float2 previous_uv, float farthest) {
     uint width, height;
     depth_previous.GetDimensions(width, height);
     const int2 texel = clamp(int2(previous_uv * float2(width, height)), int2(0, 0), int2(width, height) - 1);
     const float observed = depth_previous.Load(int3(texel, 0)).r;
-    if (!(observed > 0.0) || observed >= FG_FAR_DEPTH) {
+    if (!(observed > 0.0) || observed >= farthest) {
         return true;
     }
     if (!(depth > 0.0) || depth >= FG_FAR_DEPTH) {
@@ -514,8 +521,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     const float depth = (g.options.y & FG_FLAG_DEPTH) != 0u ? g_depth.Load(int3(id.xy, 0)).r : 0.0;
     float2 previous_uv;
     const bool inside = MapToPrevious(uv, depth, previous_uv);
+    const float farthest = g.options.x != 0u ? FG_FAR_DEPTH : FG_OCCLUDER_WORLD;
     const bool seen = inside && ((g.options.y & FG_FLAG_DEPTH_PREVIOUS) == 0u ||
-                                 SeenBefore(g_depth_previous, uv, depth, previous_uv));
+                                 SeenBefore(g_depth_previous, uv, depth, previous_uv, farthest));
     g_luma_previous[id.xy] = seen ? Luma(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb) : -1.0;
 }
 #endif
@@ -6297,7 +6305,7 @@ EngineCandidate EngineConvert(int2 q, float z) {
     if (EngineSeenTest() && depth > 0.0) {
         float2 previous_uv;
         candidate.unseen = !MapToPrevious(uv - candidate.v, depth, previous_uv) ||
-                           !SeenBefore(g_other, uv - candidate.v, depth, previous_uv);
+                           !SeenBefore(g_other, uv - candidate.v, depth, previous_uv, FG_FAR_DEPTH);
     }
     return candidate;
 }

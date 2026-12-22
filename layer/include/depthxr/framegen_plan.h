@@ -880,6 +880,11 @@ struct FrameGenViewRequest {
     // Set by backends: the previous frame's depth was used and kept
     // (kDepthPrevious), so content it did not see can be told apart.
     bool depth_previous{false};
+    // Set by backends (research, VECTORXR_FRAMEGEN_DEPTH_HIDERS=all): world
+    // content (beyond 30 m) in the previous frame's depth hides what lies
+    // behind it too, as through 0.22.0. It moves with the vehicle, so in a
+    // turn distant terrain counts as unseen though nothing hid it.
+    bool world_hides{false};
     // Set by backends: the optical flow hardware already matched this frame
     // and the previous one as rendered (kFlowPackRaw at capture), so the plan
     // packs nothing and kFlowUnpack takes the head movement out.
