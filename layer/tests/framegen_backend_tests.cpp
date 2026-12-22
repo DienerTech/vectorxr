@@ -451,6 +451,7 @@ void EngineLeadScenarios(Harness& harness);
 void EngineMapScenarios(Harness& harness);
 void EngineVisibilityScenarios(Harness& harness);
 void WorldDeltaScenarios(Harness& harness);
+void DepthHiderScenarios(Harness& harness);
 
 int RunScenarios(Harness& harness) {
     std::string error;
@@ -2773,6 +2774,13 @@ int RunScenarios(Harness& harness) {
     // turned exactly by it (WorldDeltaScenarios).
     if (harness.create_depth_data && harness.upload_sized && harness.readback_sized) {
         WorldDeltaScenarios(harness);
+    }
+
+    // 3x. With depth, what the previous frame did not see (Direct3D 12):
+    // distant ground is not hidden by where the ground was before the
+    // aircraft turned (DepthHiderScenarios).
+    if (harness.create_depth_data && harness.upload_sized && harness.readback_sized) {
+        DepthHiderScenarios(harness);
     }
 
     // 4. Head rotation only: compensation must leave a static panorama where
@@ -15922,6 +15930,212 @@ void WorldDeltaScenarios(Harness& harness) {
               calibration.rotation_correlation[1] < 0.0 && calibration.translation_correlation > 0.9 &&
               calibration.fitted_scale > 0.8 && calibration.fitted_scale < 1.25,
           "world delta: the fits follow the movement's model, its rotation as given");
+}
+
+// --- What the previous frame's depth hides (FG_PASS_LUMA's SeenBefore), on
+// WARP ---------------------------------------------------------------------
+//
+// A pilot 40 m over flat ground, looking 20 degrees down, a cockpit panel
+// 0.5 m ahead. The ground and the sky are textured by direction, so a turn of
+// the aircraft moves them exactly; the ground's depth is the plane's. Two
+// scenes: the nose coming up 2.5 degrees a frame, the head still (each place
+// in the view held nearer ground a frame before, and nothing hid anything),
+// and the aircraft still, the head moving 20 mm a frame to the right (the
+// panel uncovers ground). Two eyes 64 mm apart, reversed depth (1 / z =
+// 100 * raw, the sky 0).
+constexpr std::uint32_t kHiderSize = 256;
+constexpr int kHiderFrames = 6;
+constexpr int kHiderMeasured = 3; // frame 1 is the first with depth, 2 the first with the depth before it
+struct HiderScene {
+    double pitch{0.0}; // degrees a frame, nose up
+    double head{0.0};  // meters a frame to the right
+};
+
+struct HiderHit {
+    double depth{0.0}; // 0: the sky
+    bool panel{false};
+    std::uint32_t color{0};
+};
+HiderHit HiderCast(const HiderScene& scene, double t, int eye, double u, double v) {
+    const double x = -kTan + 2.0 * kTan * u, y = kTan - 2.0 * kTan * v;
+    const double side = (eye ? 0.032 : -0.032) + scene.head * t;
+    HiderHit hit;
+    if (std::abs(side + 0.5 * x) < 0.1 && 0.5 * y > -0.35 && 0.5 * y < 0.05) {
+        hit.depth = 0.5;
+        hit.panel = true;
+        hit.color = Patch(static_cast<float>((side + 0.5 * x) * 600.0 + 100.0), static_cast<float>(0.5 * y * 600.0 + 100.0));
+        return hit;
+    }
+    constexpr double kDegrees = 3.14159265358979 / 180.0;
+    const double down = (20.0 - scene.pitch * t) * kDegrees;
+    // The ray (x, y, -1) turned down by `down`.
+    const double up = y * std::cos(down) - std::sin(down), ahead = std::cos(down) + y * std::sin(down);
+    const float azimuth = static_cast<float>(std::atan2(x, ahead) / kDegrees);
+    const float elevation = static_cast<float>(std::atan2(up, std::hypot(x, ahead)) / kDegrees);
+    const float n = 0.6f * Noise(azimuth / 4.0f + 90.0f, elevation / 4.0f + 90.0f) +
+                    0.4f * Noise(azimuth / 2.0f + 200.0f, elevation / 2.0f + 200.0f);
+    if (up < -0.02) {
+        hit.depth = 40.0 / -up;
+        hit.color = Pack(0.15f + 0.6f * n, 0.2f + 0.6f * n, 0.1f + 0.5f * n);
+    } else {
+        hit.color = Pack(0.45f + 0.2f * n, 0.55f + 0.2f * n, 0.75f + 0.2f * n);
+    }
+    return hit;
+}
+
+Pixels HiderColor(const HiderScene& scene, double t, int eye) {
+    Pixels pixels(std::size_t{kHiderSize} * kHiderSize);
+    for (std::uint32_t y = 0; y < kHiderSize; ++y) {
+        for (std::uint32_t x = 0; x < kHiderSize; ++x) {
+            pixels[std::size_t{y} * kHiderSize + x] =
+                HiderCast(scene, t, eye, (x + 0.5) / kHiderSize, (y + 0.5) / kHiderSize).color;
+        }
+    }
+    return pixels;
+}
+
+// The frames half way between frames k - 1 and k, k from kHiderMeasured, on
+// a backend made with VECTORXR_FRAMEGEN_DEPTH_HIDERS=`hiders`.
+std::vector<std::array<Pixels, 2>> RunHiderFrames(Harness& harness, const HiderScene& scene, const char* hiders) {
+    _putenv_s("VECTORXR_FRAMEGEN_DEPTH_HIDERS", hiders);
+    std::string error;
+    auto gpu = CreateFrameGenGpu(harness.binding, error);
+    _putenv_s("VECTORXR_FRAMEGEN_DEPTH_HIDERS", "");
+    Check(gpu != nullptr, "depth hiders backend: " + error);
+    gpu->SetCopyAfterRelease(true); // the tests' images are their own
+    gpu->LockDepthForTest(FrameGenDepthReading::kAsSubmitted, false, 1.0f);
+    const std::int64_t output_format = gpu->OutputFormats(FrameGenOutputKind::kSrgb8).front();
+    std::array<XrSwapchain, 2> sources{}, depths{}, results{};
+    for (int e = 0; e < 2; ++e) {
+        sources[e] = reinterpret_cast<XrSwapchain>(std::uintptr_t{0x9b0u + e});
+        depths[e] = reinterpret_cast<XrSwapchain>(std::uintptr_t{0x9c0u + e});
+        results[e] = reinterpret_cast<XrSwapchain>(std::uintptr_t{0x9d0u + e});
+        g_swapchains[sources[e]].clear();
+        g_swapchains[depths[e]].clear();
+        for (int k = 0; k < kHiderFrames; ++k) {
+            void* image = harness.create(kHiderSize, kHiderSize);
+            harness.upload_sized(image, kHiderSize, kHiderSize, HiderColor(scene, k, e));
+            g_swapchains[sources[e]].push_back(image);
+            std::vector<float> depth(std::size_t{kHiderSize} * kHiderSize);
+            for (std::uint32_t y = 0; y < kHiderSize; ++y) {
+                for (std::uint32_t x = 0; x < kHiderSize; ++x) {
+                    const double z = HiderCast(scene, k, e, (x + 0.5) / kHiderSize, (y + 0.5) / kHiderSize).depth;
+                    depth[std::size_t{y} * kHiderSize + x] = z > 0.0 ? static_cast<float>(0.01 / z) : 0.0f;
+                }
+            }
+            g_swapchains[depths[e]].push_back(harness.create_depth_data(kHiderSize, kHiderSize, depth));
+        }
+        g_swapchains[results[e]] = {harness.create(kHiderSize, kHiderSize)};
+        for (const XrSwapchain chain : {sources[e], depths[e], results[e]}) {
+            Check(gpu->Track(chain, EnumerateImages, error), "depth hiders: track: " + error);
+        }
+    }
+    FrameGenDepthEncoding encoding;
+    encoding.near_z = std::numeric_limits<float>::infinity();
+    encoding.far_z = 0.01f;
+    FrameGenTuning tuning;
+    tuning.mode = FrameGenSynthesisMode::kInterpolate;
+    tuning.fractions[0] = 0.5f;
+    tuning.generated = 1;
+    const XrRect2Di rect{{0, 0}, {static_cast<int>(kHiderSize), static_cast<int>(kHiderSize)}};
+    auto geometry = [&](int k, int e) {
+        EnginePose pose;
+        pose.orientation = EngineYaw(0.0);
+        pose.position = {(e ? 0.032 : -0.032) + scene.head * k, 0.0, 0.0};
+        return EngineGeometry(pose);
+    };
+    std::vector<std::array<Pixels, 2>> outputs;
+    for (int k = 0; k < kHiderFrames; ++k) {
+        std::vector<FrameGenViewSubmission> views(2);
+        for (int e = 0; e < 2; ++e) {
+            FrameGenViewSubmission& view = views[e];
+            view.source = {sources[e], static_cast<std::uint32_t>(k), 0, rect, harness.format};
+            view.outputs = {{results[e], 0, 0, rect, output_format}};
+            view.request.extent = {kHiderSize, kHiderSize};
+            view.request.output = FrameGenOutputKind::kSrgb8;
+            view.request.synthesize = k > 0;
+            view.request.temporal = true;
+            view.request.depth = true;
+            view.request.newest = geometry(k, e);
+            view.request.previous = geometry(std::max(k - 1, 0), e);
+            view.request.shift = {static_cast<float>(-scene.head), 0.0f, 0.0f};
+            if (k > 0) {
+                Check(gpu->Capture(e, view.source, view.request, tuning.quality, error), "depth hiders: color: " + error);
+                Check(gpu->CaptureDepth(e, {depths[e], static_cast<std::uint32_t>(k), 0, rect, 0}, encoding, view.request,
+                                        error),
+                      "depth hiders: depth: " + error);
+            }
+        }
+        FrameGenExecuteResult result;
+        Check(gpu->Execute(views, tuning, result, error), "depth hiders: execute: " + error);
+        if (k < kHiderMeasured) continue;
+        Check(result.depth.size() == 2 && result.depth[0] && result.depth[1], "depth hiders: depth is in use");
+        outputs.push_back({harness.readback_sized(g_swapchains[results[0]][0]),
+                           harness.readback_sized(g_swapchains[results[1]][0])});
+    }
+    Check(gpu->WaitIdle(), "depth hiders: idle");
+    gpu->Reset();
+    for (int e = 0; e < 2; ++e) {
+        g_swapchains.erase(sources[e]);
+        g_swapchains.erase(depths[e]);
+        g_swapchains.erase(results[e]);
+    }
+    return outputs;
+}
+
+// The nose coming up: the ground is generated where it is, by its measured
+// motion; with world content hiding what is behind it (the rule through
+// 0.22.0) it is not. The head moving past the panel: what near content hid is
+// still told apart, so both rules give the same frames.
+void DepthHiderScenarios(Harness& harness) {
+    const HiderScene climbing{2.5, 0.0}, leaning{0.0, 0.02};
+    const auto shown = RunHiderFrames(harness, climbing, "");
+    const auto before = RunHiderFrames(harness, climbing, "all");
+    // The mean error and the share of bad pixels (over 10% of full scale) on
+    // ground both real frames show, away from the panel and the border.
+    auto judge = [&](const std::vector<std::array<Pixels, 2>>& outputs) {
+        std::array<double, 2> judged{};
+        std::size_t pixels = 0;
+        for (std::size_t j = 0; j < outputs.size(); ++j) {
+            const double t = kHiderMeasured + static_cast<double>(j) - 0.5;
+            for (int e = 0; e < 2; ++e) {
+                const Pixels truth = HiderColor(climbing, t, e);
+                for (std::uint32_t y = 16; y < kHiderSize - 16; ++y) {
+                    for (std::uint32_t x = 16; x < kHiderSize - 16; ++x) {
+                        bool ground = true;
+                        for (int n = 0; n < 9 && ground; ++n) {
+                            const HiderHit hit = HiderCast(climbing, t, e, (x + 0.5 + 12.0 * (n % 3 - 1)) / kHiderSize,
+                                                           (y + 0.5 + 12.0 * (n / 3 - 1)) / kHiderSize);
+                            ground = !hit.panel && hit.depth >= 30.0;
+                        }
+                        if (!ground) continue;
+                        const std::uint32_t p = outputs[j][e][std::size_t{y} * kHiderSize + x];
+                        const std::uint32_t q = truth[std::size_t{y} * kHiderSize + x];
+                        double difference = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            difference += std::abs(static_cast<int>((p >> (8 * c)) & 255) - static_cast<int>((q >> (8 * c)) & 255));
+                        }
+                        difference /= 3.0 * 255.0;
+                        judged[0] += difference;
+                        judged[1] += difference > 0.1 ? 1.0 : 0.0;
+                        ++pixels;
+                    }
+                }
+            }
+        }
+        Check(pixels > 10000, "depth hiders: the ground is in view (" + std::to_string(pixels) + " pixels)");
+        for (double& value : judged) value /= static_cast<double>(std::max<std::size_t>(pixels, 1));
+        return judged;
+    };
+    const std::array<double, 2> now = judge(shown), then = judge(before);
+    std::cout << "D3D12 depth hiders: the nose coming up: ground error " << now[0] << " (" << 100.0 * now[1]
+              << "% bad), with world content hiding too " << then[0] << " (" << 100.0 * then[1] << "% bad)" << std::endl;
+    Check(now[1] < 0.02 && now[0] * 2.0 < then[0] && now[1] * 4.0 < then[1],
+          "depth hiders: distant ground is not generated where it is while the nose comes up (" + std::to_string(now[0]) +
+              ", " + std::to_string(100.0 * now[1]) + "% bad; with world content hiding too " + std::to_string(then[0]) + ", " +
+              std::to_string(100.0 * then[1]) + "% bad)");
+    Check(RunHiderFrames(harness, leaning, "") == RunHiderFrames(harness, leaning, "all"),
+          "depth hiders: what the panel hid changes with the rule for world content");
 }
 
 // The replay's loader on a synthetic capture with motion vectors, made as

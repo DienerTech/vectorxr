@@ -2951,6 +2951,25 @@ void TestFrameGenPlan() {
     Expect(scale.pass == FrameGenPass::kDepthScale && scale.outputs[0].kind == FrameGenTextureKind::kDepthScales &&
                scale.constants.size[2] == depthxr::FrameGenPyramid(request.extent)[1].width,
            "The stereo scale probe should run per trust tile over the half-resolution depth");
+    // The luma pass: with the previous frame's depth, only content nearer
+    // than the world hides what it did not see; world content too where the
+    // backend asks (research), and nothing without that depth.
+    {
+        const auto luma_of = [&](bool depth_previous, bool world_hides) {
+            auto hiding = request;
+            hiding.depth_previous = depth_previous;
+            hiding.world_hides = world_hides;
+            for (const auto& dispatch : depthxr::BuildFrameGenViewPlan(hiding, tuning).dispatches) {
+                if (dispatch.pass == FrameGenPass::kLuma) return dispatch.constants;
+            }
+            return depthxr::FrameGenConstants{};
+        };
+        const auto shown = luma_of(true, false), hidden = luma_of(true, true), without = luma_of(false, true);
+        Expect((shown.options[1] & depthxr::kFrameGenFlagDepthPrevious) != 0 && shown.options[0] == 0 &&
+                   (hidden.options[1] & depthxr::kFrameGenFlagDepthPrevious) != 0 && hidden.options[0] == 1 &&
+                   (without.options[1] & depthxr::kFrameGenFlagDepthPrevious) == 0 && without.options[0] == 0,
+               "World content in the previous frame's depth should hide nothing unless asked");
+    }
     // Depth matching (research): the flag reaches synthesis only with depth,
     // and never the stale-flow frame, which has no depth bound.
     tuning.depth_match = true;

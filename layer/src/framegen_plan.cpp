@@ -1362,6 +1362,7 @@ FrameGenViewPlan BuildFrameGenViewPlan(const FrameGenViewRequest& request, const
     luma.inputs = {Texture(FrameGenTextureKind::kHistoryNewest), Texture(FrameGenTextureKind::kHistoryPrevious), depth,
                    depth_previous ? Texture(FrameGenTextureKind::kDepthPrevious) : FrameGenTexture{}, {}};
     luma.outputs = {Texture(FrameGenTextureKind::kLumaNewest, 1), Texture(FrameGenTextureKind::kLumaPrevious, 1)};
+    luma.constants.options[0] = depth_previous && request.world_hides ? 1u : 0u;
     luma.constants.options[1] |= depth_previous ? kFrameGenFlagDepthPrevious : 0u;
     luma.constants.options[3] = 1;
     plan.dispatches.push_back(luma);
