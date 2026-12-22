@@ -6900,7 +6900,10 @@ int RunProfile(Harness& harness) {
 // aligned) by Catmull-Rom in linear light instead of bilinearly.
 // FG_REPLAY_DEPTH_SCALE=s gives the backend each frame's depth times s (the
 // evaluation keeps the captured depth); FG_REPLAY_DEPTH=locked takes the
-// dumped depth up as it is, the depth check locked. With FG_REPLAY_PREDICT=1,
+// dumped depth up as it is, the depth check locked. Interpolating, a frame is
+// analyzed before each pair, as in a session; FG_REPLAY_LEAD_IN=0 leaves it
+// out, as through 0.22.0 (what the previous frame did not see is then never
+// told apart). With FG_REPLAY_PREDICT=1,
 // VECTORXR_FRAMEGEN_SYNTH_EYE puts extrapolated frames' eyes where that
 // predictor says (FrameGenPredictEye, as a session). New measures
 // (ReplayMeasures; off with FG_REPLAY_MEASURES=0) print lines of their own:
@@ -8966,7 +8969,9 @@ int RunReplay(Harness& harness) {
     const bool predicted = predict && (interpolate || live_fractions || !jit.empty() || env("FG_REPLAY_AHEAD") != "2");
     std::printf("Replay setup: %s%s, the %s flow%s; eye %s; truth resampled %s%s; captured as %s with the %s flow; "
                 "shaded per 2x2 in tiles of %u px from tangent %.2f\n",
-                interpolate ? "Interpolate" : "Extrapolate", jit.empty() ? "" : " just in time",
+                interpolate ? (env("FG_REPLAY_LEAD_IN") == "0" ? "Interpolate (no frame before each pair)" : "Interpolate")
+                            : "Extrapolate",
+                jit.empty() ? "" : " just in time",
                 hardware_as_captured ? "capture's" : hardware ? "hardware's" : "shader cores'",
                 hardware_as_captured || hardware ? "" : " (FG_REPLAY_HARDWARE=capture: the capture's)",
                 no_shift                                    ? "unmoved"
@@ -9353,6 +9358,20 @@ int RunReplay(Harness& harness) {
             fits.push_back(fit);
         }
         world_delta.Add(fits);
+    };
+    // Interpolating frame k from the pair k - 1 and k + 1: the frame before
+    // the pair, as a session always has one. The pair's first frame then
+    // counts as one whose depth was used, so what it did not see is told
+    // apart in the second (FrameGenViewRequest::depth_previous), and its flow
+    // starts from one before. Frame k - 3 keeps the pair's spacing; without
+    // one, frame k - 1 itself. FG_REPLAY_LEAD_IN=0: the pair alone, as
+    // through 0.22.0 (that test then never runs interpolating).
+    const bool leading_in = env("FG_REPLAY_LEAD_IN") != "0";
+    auto lead_in = [&](std::size_t k, float fraction, FrameGenExecuteResult& result, bool analyze) -> std::optional<std::size_t> {
+        if (!leading_in) return std::nullopt;
+        const std::size_t before = k >= 3 ? k - 3 : k - 1;
+        execute(before, std::nullopt, FrameGenSynthesisMode::kInterpolate, fraction, {}, result, analyze);
+        return before;
     };
     // Where the eye was at frame `to`, from frame `from`'s eye, in frame
     // `from`'s view space, divided by `time`.
@@ -9897,7 +9916,8 @@ int RunReplay(Harness& harness) {
                 const auto shifts =
                     predict ? eye_motion(k - 1, k + 1, k + 1, 1.0f) : eye_motion(k, k + 1, k + 1, 1.0f - fraction);
                 gpu->ResetHistory();
-                execute(k - 1, std::nullopt, FrameGenSynthesisMode::kInterpolate, fraction, {}, result, true);
+                const std::optional<std::size_t> before = lead_in(k, fraction, result, true);
+                execute(k - 1, before, FrameGenSynthesisMode::kInterpolate, fraction, {}, result, true);
                 if (!flow_directory.empty()) supplied_frame = k;
                 execute(k + 1, k - 1, FrameGenSynthesisMode::kInterpolate, fraction, shifts, result, true);
                 const std::uint64_t id = result.frame;
@@ -9969,7 +9989,8 @@ int RunReplay(Harness& harness) {
                 const float ratio = std::clamp(frames[k + 1].tuning.interval_ratio, 0.25f, 4.0f);
                 const float fraction = 1.0f / (1.0f + ratio);
                 gpu->ResetHistory();
-                execute(k - 1, std::nullopt, FrameGenSynthesisMode::kInterpolate, fraction, {}, result);
+                const std::optional<std::size_t> before = lead_in(k, fraction, result, false);
+                execute(k - 1, before, FrameGenSynthesisMode::kInterpolate, fraction, {}, result);
                 const auto shifts = predict ? eye_shifts(k + 1, k - 1, 1.0f) : eye_shifts(k + 1, k, 1.0f - fraction);
                 if (!flow_directory.empty()) supplied_frame = k;
                 execute(k + 1, k - 1, FrameGenSynthesisMode::kInterpolate, fraction, shifts, result);
