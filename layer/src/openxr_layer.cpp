@@ -2512,20 +2512,20 @@ XrResult OpenXrLayer::OnInstanceCreated(const XrInstanceCreateInfo* create_info,
         }
         logger_.Info(ext_stream.str());
         logger_.Info("OpenXR API layers below VectorXR: [" + diagnostics.layers_below + "]");
-        const std::string foveated_name =
-            "Quad-Views-Foveated" + (diagnostics.quad_views_foveated_major > 0
-                                         ? " " + std::to_string(diagnostics.quad_views_foveated_major) + ".x"
-                                         : std::string(" (version not known)"));
+        const std::string foveated_loaded =
+            "Quad-Views-Foveated is loaded " + diagnostics.quad_views_foveated + " VectorXR (version " +
+            (diagnostics.quad_views_foveated_major > 0 ? std::to_string(diagnostics.quad_views_foveated_major) + ".x"
+                                                       : std::string("not known")) +
+            ")";
         if (diagnostics.quad_views_foveated != "absent" && !diagnostics.quad_views_foveated_works) {
-            logger_.Info(foveated_name + " is loaded " + diagnostics.quad_views_foveated +
-                         " VectorXR and bypasses itself for this application (1.x works on Direct3D 11 applications "
-                         "only, 2.0 and later on Direct3D 12 and Vulkan ones too): Performance Crop is not kept off "
-                         "for it.");
+            logger_.Info(foveated_loaded +
+                         " and bypasses itself for this application (1.x works on Direct3D 11 applications only, 2.0 "
+                         "and later on Direct3D 12 and Vulkan ones too): Performance Crop is not kept off for it.");
         } else if (diagnostics.quad_views_foveated == "above") {
-            logger_.Info(foveated_name + " is loaded above VectorXR: for this application it does the quad views "
-                                         "itself and VectorXR sees a stereo application. Performance Crop stays off.");
+            logger_.Info(foveated_loaded + ": for this application it does the quad views itself and VectorXR sees a "
+                                           "stereo application. Performance Crop stays off.");
         } else if (diagnostics.quad_views_foveated == "below") {
-            logger_.Info(foveated_name + " is loaded below VectorXR: it sees the views VectorXR sends on. " +
+            logger_.Info(foveated_loaded + ": it sees the views VectorXR sends on. " +
                          (diagnostics.quad_views_foveated_fov_override
                               ? "Its settings change the field of view (fov_tangent_x / fov_tangent_y), or could "
                                 "not be read: Performance Crop stays off."
