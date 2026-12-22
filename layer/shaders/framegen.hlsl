@@ -4711,6 +4711,13 @@ bool MotionMap() {
     return (g.options.y & FG_FLAG_DEPTH_SPLAT) != 0u;
 }
 
+// The eye-shift map of an extrapolated frame: what the eye's movement
+// uncovers has to come from the newest frame. Interpolating, the previous
+// frame mostly shows it, and is read near the edge texel the gap points at.
+bool ShiftAhead() {
+    return (g.options.y & (FG_FLAG_EXTRAPOLATE | FG_FLAG_DEPTH_SPLAT)) == FG_FLAG_EXTRAPOLATE;
+}
+
 #if defined(FG_SHIFT_ENGINE)
 // Stage 7: the engine motion map (FG_PASS_SHIFT_*_ENGINE); options.x: input 3
 // holds the real frame's world motion, the map is merged (the eye's offset in
@@ -5020,6 +5027,51 @@ bool MapLanding(uint2 id, out float2 landing, out uint key) {
 }
 #endif
 
+#if (defined(FG_PASS_SHIFT_SPLAT) || defined(FG_PASS_SHIFT_RESOLVE)) && !defined(FG_SHIFT_ENGINE)
+// How far (texels) near content must move off a texel beside it to uncover it.
+#define FG_EDGE_UNCOVERS 0.5
+// Nearer content: at most this share of the texel's own depth.
+#define FG_EDGE_NEARER 0.8
+// How far (texels) a near edge's colour reaches past its depth: anti-aliasing,
+// and depth rendered smaller than the picture (MSFS 2024).
+#define FG_EDGE_REACH 2
+
+// Whether the eye's movement takes nearer content away from beside this
+// texel (FG_EDGE_REACH). Depth is read at one point of a texel two pixels wide,
+// and the edge is blended over (anti-aliasing), so its colour is partly the
+// nearer content's: left where it is, it stays behind as a dark outline of
+// the edge's old place. Such a texel claims nothing; FG_PASS_SHIFT_FILL then
+// covers it from the background past the edge. Extrapolating only.
+bool LeftBehind(uint2 id) {
+    if (!ShiftAhead()) {
+        return false;
+    }
+    const float2 size = float2(g.size.xy);
+    const float raw = g_depth.Load(int3(id, 0)).r;
+    const float own = raw > 0.0 && raw < FG_FAR_DEPTH ? raw : FG_FAR_DEPTH;
+    bool result = false;
+    [unroll]
+    for (int i = 0; i < 4 * FG_EDGE_REACH; ++i) {
+        const int side = i & 3;
+        const int2 toward = int2(side == 0 ? 1 : side == 1 ? -1 : 0, side == 2 ? 1 : side == 3 ? -1 : 0);
+        const int2 texel = int2(id) + toward * (1 + (i >> 2));
+        if (any(texel < 0) || any(texel >= int2(g.size.xy))) {
+            continue;
+        }
+        const float depth = g_depth.Load(int3(texel, 0)).r;
+        [branch]
+        if (depth > 0.0 && depth < FG_EDGE_NEARER * own) {
+            const float2 uv = (float2(texel) + 0.5) / size;
+            float2 near_uv, own_uv;
+            MapToPrevious(uv, depth, near_uv);
+            MapToPrevious(uv, own, own_uv);
+            result = result || dot((near_uv - own_uv) * size, float2(toward)) > FG_EDGE_UNCOVERS;
+        }
+    }
+    return result;
+}
+#endif
+
 #if defined(FG_PASS_SHIFT_SPLAT)
 FG_BIND(4) FG_FORMAT("r32ui") RWTexture2D<uint> g_keys : register(u0);
 
@@ -5028,6 +5080,11 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= g.size.xy)) {
         return;
     }
+#if !defined(FG_SHIFT_ENGINE)
+    if (LeftBehind(id.xy)) {
+        return;
+    }
+#endif
     float2 landing;
     uint key;
     if (MapLanding(id.xy, landing, key)) {
@@ -5069,13 +5126,18 @@ bool InFront(float a, float b) {
 // whichever thread runs first. A source covers the 2x2 texels around where
 // it lands with one offset, so a surface moves smoothly; but where that
 // offset would read something nearer in the newest frame (the edge of what
-// stood in front of the source), the texel reads the source itself: sky
-// took the colour of the cockpit wall it had been next to.
+// stood in front of the source) or its blended edge (LeftBehind), the texel
+// reads the source itself: sky took the colour of the cockpit wall it had
+// been next to.
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID) {
     float2 landing;
     uint key;
-    if (all(id.xy < g.size.xy) && MapLanding(id.xy, landing, key)) {
+    bool claims = all(id.xy < g.size.xy);
+#if !defined(FG_SHIFT_ENGINE)
+    claims = claims && !LeftBehind(id.xy);
+#endif
+    if (claims && MapLanding(id.xy, landing, key)) {
         const float2 back = float2(id.xy) + 0.5 - landing;
         const float own = g_depth.Load(int3(id.xy, 0)).r;
         const int2 first = int2(floor(landing - 0.5));
@@ -5086,8 +5148,15 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
                 g_keys.Load(int3(texel, 0)) == Key(key, landing, texel)) {
                 float2 offset = back;
                 const int2 read = int2(floor(float2(texel) + 0.5 + back));
-                if (any(read != int2(id.xy)) &&
-                    (any(read < 0) || any(read >= int2(g.size.xy)) || InFront(g_depth.Load(int3(read, 0)).r, own))) {
+                bool other = false; // the offset reads another surface's colour
+                [branch]
+                if (any(read != int2(id.xy))) {
+                    other = any(read < 0) || any(read >= int2(g.size.xy)) || InFront(g_depth.Load(int3(read, 0)).r, own);
+#if !defined(FG_SHIFT_ENGINE)
+                    other = other || LeftBehind(uint2(read));
+#endif
+                }
+                if (other) {
                     offset = float2(int2(id.xy) - texel);
                 }
                 InterlockedMin(g_shift[texel], f32tof16(offset.x) | (f32tof16(offset.y) << 16));
@@ -5108,6 +5177,12 @@ FG_BIND(4) FG_FORMAT("r32ui") RWTexture2D<uint> g_shift : register(u0);
 #define FG_FILL_REACH 10
 #define FG_FILL_REFINE 6
 #define FG_FILL_INSET 6
+// How much nearer or farther than the edge (inverse depth) the texels past it
+// may lie (ShiftAhead; else the same depth): ground seen at a shallow angle
+// changes depth from texel to texel, and stopped at the edge the gap took the
+// near content's blended colour.
+#define FG_FILL_NEARER 1.03
+#define FG_FILL_FARTHER 0.67
 
 // The first texel some content reached from `start` along `direction`, at
 // doubling distances then halving back toward the gap; `key` 0 if none.
@@ -5192,7 +5267,16 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     [unroll]
     for (int inset = 1; inset <= FG_FILL_INSET; ++inset) {
         const int2 texel = int2(round(float2(use_ahead ? ahead : behind) + away * float(inset)));
-        if (any(texel < 0) || any(texel >= int2(g.size.xy)) || (g_keys.Load(int3(texel, 0)) & ~63u) != surface) {
+        if (any(texel < 0) || any(texel >= int2(g.size.xy))) {
+            break;
+        }
+        const uint value = g_keys.Load(int3(texel, 0));
+        bool same = (value & ~63u) == surface;
+        if (ShiftAhead() && value != 0u) {
+            const float ratio = asfloat(value & ~63u) / asfloat(surface);
+            same = same || (ratio <= FG_FILL_NEARER && ratio >= FG_FILL_FARTHER);
+        }
+        if (!same) {
             break;
         }
         source = texel;

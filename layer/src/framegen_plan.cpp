@@ -262,7 +262,9 @@ void AppendShiftMap(FrameGenViewPlan& plan, const FrameGenConstants& base, const
     mapping.rot0 = {1.0f, 0.0f, 0.0f, -eye[0]};
     mapping.rot1 = {0.0f, 1.0f, 0.0f, -eye[1]};
     mapping.rot2 = {0.0f, 0.0f, 1.0f, -eye[2]};
-    mapping.options = {0, kFrameGenFlagDepth, 0, 0};
+    // Extrapolating, the map also keeps a near edge's blended pixels out of
+    // what it uncovers (ShiftAhead).
+    mapping.options = {0, kFrameGenFlagDepth | (base.options[1] & kFrameGenFlagExtrapolate), 0, 0};
     auto pass = [&](FrameGenPass kind, std::array<FrameGenTexture, 6> inputs, FrameGenTexture output,
                     FrameGenTexture second = {}) {
         FrameGenDispatch dispatch = Dispatch(kind, plan.levels[1], plan.levels[1], mapping);

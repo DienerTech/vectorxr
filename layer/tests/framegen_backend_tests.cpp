@@ -15963,13 +15963,16 @@ void WorldDeltaScenarios(Harness& harness) {
 // in the view held nearer ground a frame before, and nothing hid anything),
 // and the aircraft still, the head moving 20 mm a frame to the right (the
 // panel uncovers ground). Two eyes 64 mm apart, reversed depth (1 / z =
-// 100 * raw, the sky 0).
+// 100 * raw, the sky 0). `ahead`: frames half an interval past the newest one
+// instead of half way between two, the panel dark with its edges blended over
+// a pixel (anti-aliasing) in front of bright ground and sky.
 constexpr std::uint32_t kHiderSize = 256;
 constexpr int kHiderFrames = 6;
 constexpr int kHiderMeasured = 3; // frame 1 is the first with depth, 2 the first with the depth before it
 struct HiderScene {
     double pitch{0.0}; // degrees a frame, nose up
     double head{0.0};  // meters a frame to the right
+    bool ahead{false};
 };
 
 struct HiderHit {
@@ -15984,7 +15987,9 @@ HiderHit HiderCast(const HiderScene& scene, double t, int eye, double u, double 
     if (std::abs(side + 0.5 * x) < 0.1 && 0.5 * y > -0.35 && 0.5 * y < 0.05) {
         hit.depth = 0.5;
         hit.panel = true;
-        hit.color = Patch(static_cast<float>((side + 0.5 * x) * 600.0 + 100.0), static_cast<float>(0.5 * y * 600.0 + 100.0));
+        hit.color = scene.ahead ? Pack(0.06f, 0.06f, 0.07f)
+                                : Patch(static_cast<float>((side + 0.5 * x) * 600.0 + 100.0),
+                                        static_cast<float>(0.5 * y * 600.0 + 100.0));
         return hit;
     }
     constexpr double kDegrees = 3.14159265358979 / 180.0;
@@ -15997,7 +16002,8 @@ HiderHit HiderCast(const HiderScene& scene, double t, int eye, double u, double 
                     0.4f * Noise(azimuth / 2.0f + 200.0f, elevation / 2.0f + 200.0f);
     if (up < -0.02) {
         hit.depth = 40.0 / -up;
-        hit.color = Pack(0.15f + 0.6f * n, 0.2f + 0.6f * n, 0.1f + 0.5f * n);
+        hit.color = scene.ahead ? Pack(0.5f + 0.2f * n, 0.6f + 0.2f * n, 0.4f + 0.2f * n)
+                                : Pack(0.15f + 0.6f * n, 0.2f + 0.6f * n, 0.1f + 0.5f * n);
     } else {
         hit.color = Pack(0.45f + 0.2f * n, 0.55f + 0.2f * n, 0.75f + 0.2f * n);
     }
@@ -16008,15 +16014,26 @@ Pixels HiderColor(const HiderScene& scene, double t, int eye) {
     Pixels pixels(std::size_t{kHiderSize} * kHiderSize);
     for (std::uint32_t y = 0; y < kHiderSize; ++y) {
         for (std::uint32_t x = 0; x < kHiderSize; ++x) {
-            pixels[std::size_t{y} * kHiderSize + x] =
-                HiderCast(scene, t, eye, (x + 0.5) / kHiderSize, (y + 0.5) / kHiderSize).color;
+            std::uint32_t& pixel = pixels[std::size_t{y} * kHiderSize + x];
+            pixel = HiderCast(scene, t, eye, (x + 0.5) / kHiderSize, (y + 0.5) / kHiderSize).color;
+            if (scene.ahead) { // 4 x 4 samples
+                std::array<std::uint32_t, 4> sum{};
+                for (int s = 0; s < 16; ++s) {
+                    const std::uint32_t color = HiderCast(scene, t, eye, (x + 0.125 + 0.25 * (s % 4)) / kHiderSize,
+                                                          (y + 0.125 + 0.25 * (s / 4)) / kHiderSize).color;
+                    for (int c = 0; c < 4; ++c) sum[c] += (color >> (8 * c)) & 255;
+                }
+                pixel = 0;
+                for (int c = 0; c < 4; ++c) pixel |= ((sum[c] + 8) / 16) << (8 * c);
+            }
         }
     }
     return pixels;
 }
 
-// The frames half way between frames k - 1 and k, k from kHiderMeasured, on
-// a backend made with VECTORXR_FRAMEGEN_DEPTH_HIDERS=`hiders`.
+// The frames half way between frames k - 1 and k (`ahead`: half an interval
+// past frame k), k from kHiderMeasured, on a backend made with
+// VECTORXR_FRAMEGEN_DEPTH_HIDERS=`hiders`.
 std::vector<std::array<Pixels, 2>> RunHiderFrames(Harness& harness, const HiderScene& scene, const char* hiders) {
     _putenv_s("VECTORXR_FRAMEGEN_DEPTH_HIDERS", hiders);
     std::string error;
@@ -16055,7 +16072,7 @@ std::vector<std::array<Pixels, 2>> RunHiderFrames(Harness& harness, const HiderS
     encoding.near_z = std::numeric_limits<float>::infinity();
     encoding.far_z = 0.01f;
     FrameGenTuning tuning;
-    tuning.mode = FrameGenSynthesisMode::kInterpolate;
+    tuning.mode = scene.ahead ? FrameGenSynthesisMode::kExtrapolate : FrameGenSynthesisMode::kInterpolate;
     tuning.fractions[0] = 0.5f;
     tuning.generated = 1;
     const XrRect2Di rect{{0, 0}, {static_cast<int>(kHiderSize), static_cast<int>(kHiderSize)}};
@@ -16079,7 +16096,7 @@ std::vector<std::array<Pixels, 2>> RunHiderFrames(Harness& harness, const HiderS
             view.request.depth = true;
             view.request.newest = geometry(k, e);
             view.request.previous = geometry(std::max(k - 1, 0), e);
-            view.request.shift = {static_cast<float>(-scene.head), 0.0f, 0.0f};
+            view.request.shift = {static_cast<float>(scene.ahead ? scene.head : -scene.head), 0.0f, 0.0f};
             if (k > 0) {
                 Check(gpu->Capture(e, view.source, view.request, tuning.quality, error), "depth hiders: color: " + error);
                 Check(gpu->CaptureDepth(e, {depths[e], static_cast<std::uint32_t>(k), 0, rect, 0}, encoding, view.request,
@@ -16107,9 +16124,11 @@ std::vector<std::array<Pixels, 2>> RunHiderFrames(Harness& harness, const HiderS
 // The nose coming up: the ground is generated where it is, by its measured
 // motion; with world content hiding what is behind it (the rule through
 // 0.22.0) it is not. The head moving past the panel: what near content hid is
-// still told apart, so both rules give the same frames.
+// still told apart, so both rules give the same frames. The head moving past
+// the dark panel, frames past the newest one: where the panel was, the bright
+// ground and sky behind show, not an outline of its blended edge left behind.
 void DepthHiderScenarios(Harness& harness) {
-    const HiderScene climbing{2.5, 0.0}, leaning{0.0, 0.02};
+    const HiderScene climbing{2.5, 0.0}, leaning{0.0, 0.02}, passing{0.0, 0.04, true};
     const auto shown = RunHiderFrames(harness, climbing, "");
     const auto before = RunHiderFrames(harness, climbing, "all");
     // The mean error and the share of bad pixels (over 10% of full scale) on
@@ -16157,6 +16176,45 @@ void DepthHiderScenarios(Harness& harness) {
               std::to_string(100.0 * then[1]) + "% bad)");
     Check(RunHiderFrames(harness, leaning, "") == RunHiderFrames(harness, leaning, "all"),
           "depth hiders: what the panel hid changes with the rule for world content");
+    // Bright pixels the panel covered or touched in the newest frame, two
+    // pixels clear of where it is now; dark: over 8% of full scale below the
+    // truth (the panel is 50% and more below it). Left as they were through
+    // 0.22's RC1, 32% stay dark.
+    const auto passed = RunHiderFrames(harness, passing, "");
+    std::size_t uncovered = 0, dark = 0;
+    for (std::size_t j = 0; j < passed.size(); ++j) {
+        const double k = kHiderMeasured + static_cast<double>(j), t = k + 0.5;
+        for (int e = 0; e < 2; ++e) {
+            const Pixels truth = HiderColor(passing, t, e);
+            auto panel = [&](double when, std::uint32_t x, std::uint32_t y, double reach) {
+                bool any = false;
+                for (int n = 0; n < 9; ++n) {
+                    any = any || HiderCast(passing, when, e, (x + 0.5 + reach * (n % 3 - 1)) / kHiderSize,
+                                           (y + 0.5 + reach * (n / 3 - 1)) / kHiderSize).panel;
+                }
+                return any;
+            };
+            for (std::uint32_t y = 16; y < kHiderSize - 16; ++y) {
+                for (std::uint32_t x = 16; x < kHiderSize - 16; ++x) {
+                    if (!panel(k, x, y, 1.0) || panel(t, x, y, 2.0)) continue;
+                    const std::uint32_t p = passed[j][e][std::size_t{y} * kHiderSize + x];
+                    const std::uint32_t q = truth[std::size_t{y} * kHiderSize + x];
+                    double below = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        below += static_cast<int>((q >> (8 * c)) & 255) - static_cast<int>((p >> (8 * c)) & 255);
+                    }
+                    dark += below / (3.0 * 255.0) > 0.08 ? 1 : 0;
+                    ++uncovered;
+                }
+            }
+        }
+    }
+    const double left = 100.0 * static_cast<double>(dark) / static_cast<double>(std::max<std::size_t>(uncovered, 1));
+    std::cout << "D3D12 depth hiders: the head passing a dark panel: " << left << "% of " << uncovered
+              << " uncovered pixels still dark" << std::endl;
+    Check(uncovered > 2000 && left < 5.0,
+          "depth hiders: a near edge leaves a dark outline where it was (" + std::to_string(left) + "% of " +
+              std::to_string(uncovered) + " uncovered pixels)");
 }
 
 // The replay's loader on a synthetic capture with motion vectors, made as
