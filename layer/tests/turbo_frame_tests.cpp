@@ -5953,7 +5953,9 @@ void TestAutoFallbackOnRetiredLateAsyncWaitSwallowsQueuedBegin() {
     // Two late-succeeding async waits trigger Probing Auto fallback (threshold=2)
     // right after the second wait retires and arms the handoff shield.
     for (int late = 0; late < 2; ++late) {
-        Expect(runtime.WaitForWaitExited(4 + late), "Pre-late worker wait did not finish");
+        // Each round uses two waits: the late one, and the one its submit starts.
+        // That second one must be over before the runtime is blocked again.
+        Expect(runtime.WaitForWaitExited(4 + 2 * late), "Pre-late worker wait did not finish");
         Expect(AppWait(&state) == XR_SUCCESS && XR_SUCCEEDED(AppBegin()), "Pre-late app frame failed");
         runtime.BlockWait();
         Expect(depthxr::TurboFrameTestPeer::ForwardEndFrame(TestSession(), &end_info) == XR_SUCCESS,
