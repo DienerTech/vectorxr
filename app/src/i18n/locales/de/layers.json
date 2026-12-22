@@ -23,7 +23,15 @@
     "quadviewsOffLabel": "Quadviews aus:",
     "toolkitQuad": "OpenXR Toolkit steht über VectorXR ({slices}). Es unterstützt keine Quad Views, daher lässt VectorXR Quadviews für jedes Spiel ausgeschaltet, in dem OpenXR Toolkit läuft. Deaktivieren Sie OpenXR Toolkit oder schalten Sie es für diese Spiele aus, um Quadviews zu verwenden.",
     "frameGenOffLabel": "Frame Generation aus:",
-    "toolkitFrameGen": "OpenXR Toolkit liegt unter VectorXR ({slices}). Dort kann es die zusätzlichen Bilder von Frame Generation nicht verarbeiten, daher lässt VectorXR Frame Generation in jedem Spiel aus, in dem OpenXR Toolkit läuft. Verschiebe OpenXR Toolkit über VectorXR oder schalte es für diese Spiele aus, um Frame Generation zu nutzen."
+    "toolkitFrameGen": "OpenXR Toolkit liegt unter VectorXR ({slices}). Dort kann es die zusätzlichen Bilder von Frame Generation nicht verarbeiten, daher lässt VectorXR Frame Generation in jedem Spiel aus, in dem OpenXR Toolkit läuft. Verschiebe OpenXR Toolkit über VectorXR oder schalte es für diese Spiele aus, um Frame Generation zu nutzen.",
+    "ofxrLabel": "Ebenenkonflikt:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) ist neben VectorXR aktiviert. Zwei konkurrierende Frame Generation- oder OpenXR-Bridge-Ebenen können Abstürze (XR_ERROR_CALL_ORDER_INVALID) verursachen. Deaktiviere eine davon vor dem VR-Start.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS ist aktiviert, während VectorXR Frame Generation oder Quadviews genutzt wird. Nutze jeweils nur einen Anbieter für Frame Generation oder Quadviews.",
+    "quadviewsDuplicateLabel": "Quadviews-Konflikt:",
+    "quadviewsDuplicate": "Quad-Views-Foveated ist aktiviert, während VectorXR Quadviews genutzt wird. Nutze jeweils nur einen Quadviews-Anbieter.",
+    "fovCropLabel": "Performance Crop aus:",
+    "fovCrop": "OpenXR-Layer-crop-fov ist aktiviert, während VectorXR Performance Crop genutzt wird. VectorXR lässt Performance Crop ausgeschaltet, solange sie geladen ist."
   },
   "status": {
     "unlocked": "Computerweite Schreibvorgänge für OpenXR-Layer sind für diese App-Sitzung entsperrt.",
@@ -72,7 +80,9 @@
     "manifestMissing": "Der registrierte Manifestpfad ist nicht vorhanden.",
     "libraryMissing": "Die Layer-DLL konnte nicht aufgelöst werden oder ist nicht vorhanden.",
     "needsReview": "Dieser Layer weist einen Zustand auf, der überprüft werden sollte.",
-    "details": "Details"
+    "details": "Details",
+    "conflict": "Konflikt",
+    "conflictTooltip": "Diese Ebene kann mit VectorXR oder aktiven Funktionen in Konflikt stehen. Siehe Warnungen oben."
   },
   "signature": {
     "signed": "Signiert",

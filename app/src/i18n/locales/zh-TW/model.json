@@ -18,7 +18,9 @@
     "pivotxr": "Pivot",
     "quadviews": "Quadviews",
     "turbo": "Turbo",
-    "framegen": "Frame Generation"
+    "framegen": "Frame Generation",
+    "crop": "Performance Crop",
+    "image": "銳利化與色彩"
   },
   "defaults": {
     "newProfile": "新設定檔",

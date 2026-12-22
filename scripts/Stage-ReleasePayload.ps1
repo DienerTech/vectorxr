@@ -45,4 +45,16 @@ foreach ($soundFile in @("activate.wav", "deactivate.wav", "origin-set.wav", "or
     Copy-Item -LiteralPath (Join-Path $layerSounds $soundFile) -Destination (Join-Path $payloadSoundsDir $soundFile) -Force
 }
 
+$layerWarningsDir = Join-Path $layerSounds "warnings"
+if (Test-Path $layerWarningsDir) {
+    $warningWavs = Get-ChildItem -LiteralPath $layerWarningsDir -Filter "*.wav" -File -ErrorAction SilentlyContinue
+    if ($warningWavs) {
+        $payloadWarningsDir = Join-Path $payloadSoundsDir "warnings"
+        New-Item -ItemType Directory -Path $payloadWarningsDir -Force | Out-Null
+        foreach ($wav in $warningWavs) {
+            Copy-Item -LiteralPath $wav.FullName -Destination (Join-Path $payloadWarningsDir $wav.Name) -Force
+        }
+    }
+}
+
 Write-Host "Staged VectorXR layer payload in $payloadDir"

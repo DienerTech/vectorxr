@@ -1,0 +1,113 @@
+{
+  "title": "Sharpening & Color",
+  "intro": "Sharpens the game's image and adjusts its brightness, contrast, saturation and color balance before it reaches the headset. Set it for every game or per game.",
+  "liveNote": "Changes take effect in a running game as soon as you save; no restart needed.",
+  "notes": {
+    "title": "Good to know",
+    "summary": "Supported games, cost, and Frame Generation",
+    "support": {
+      "label": "Supported games.",
+      "body": "{label} Works in D3D11 and D3D12 games. Vulkan games are not supported yet."
+    },
+    "cost": {
+      "label": "Small cost.",
+      "body": "{label} Uses a little GPU time and video memory for each eye while any setting is not neutral. With every setting neutral, nothing runs."
+    },
+    "framegen": {
+      "label": "With Frame Generation.",
+      "body": "{label} The image is sharpened and color-adjusted before Frame Generation gets it, so real and generated frames match and the picture stays the same when Frame Generation pauses or stands by. Where Frame Generation composes Quadviews' views itself, it applies the same sharpening and color to the eyes it composes."
+    },
+    "osd": {
+      "label": "On-screen display.",
+      "body": "{label} The on-screen display is not affected."
+    },
+    "screenshots": {
+      "label": "Screenshots.",
+      "body": "{label} Screenshots save the processed image."
+    }
+  },
+  "status": {
+    "heading": "Running games",
+    "unavailable": "Runtime status is temporarily unavailable.",
+    "noSession": "No VR application running"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Active",
+    "pending": "Waiting for the first frame",
+    "framegen": "Applied by Frame Generation",
+    "framegenNoSharpening": "Color applied by Frame Generation · no sharpening",
+    "unsupported": "Not supported with this game's graphics API",
+    "failed": "Failed · the game's own image is shown",
+    "off": "Off",
+    "needsLayer": "Needs the updated VectorXR layer",
+    "unknown": "Status unavailable"
+  },
+  "defaultProfile": {
+    "heading": "Default Profile",
+    "appliesTo": "Applies to games without an enabled custom profile",
+    "toggleOn": "Default Profile On",
+    "toggleOff": "Default Profile Off",
+    "offNote": "Off for games without a custom profile. Custom profiles below still turn it on for their games."
+  },
+  "customProfiles": {
+    "heading": "Custom Profiles",
+    "description": "Set sharpening and color per game. The first enabled matching profile wins.",
+    "add": "Add Profile",
+    "empty": "No custom profiles yet. Add a profile to set sharpening and color for a game.",
+    "duplicateApplication": "{application} is already targeted by Profile {profile}. The first active profile wins."
+  },
+  "summary": {
+    "none": "No effect",
+    "sharpening": "Sharpening {value}",
+    "color": "Color adjusted",
+    "both": "Sharpening {value} · color adjusted"
+  },
+  "fields": {
+    "neutralNote": "Everything is neutral: the image is left untouched and nothing runs.",
+    "scaleNote": "Each setting runs from 0 to 100.",
+    "resetAll": "Reset all",
+    "resetAllTitle": "Returns every setting to neutral",
+    "resetSetting": "Reset {setting}",
+    "valueLabel": "{setting}, 0 to 100",
+    "sharpening": {
+      "heading": "Sharpening"
+    },
+    "sharpness": {
+      "label": "Sharpness",
+      "help": "Contrast-adaptive sharpening. 0 is off, 100 is the strongest.",
+      "off": "Off"
+    },
+    "frameGenNote": "Works with Frame Generation too, also where it composes Quadviews' views itself.",
+    "sharpeningUnavailable": "Sharpening isn't applied in {application} right now: {reason}",
+    "sharpeningUnavailableNoReason": "Sharpening isn't applied in {application} right now.",
+    "color": {
+      "heading": "Color"
+    },
+    "brightness": {
+      "label": "Brightness",
+      "help": "50 is unchanged. Lower darkens the image, higher brightens it."
+    },
+    "contrast": {
+      "label": "Contrast",
+      "help": "50 is unchanged. 0 halves the contrast, 100 doubles it."
+    },
+    "saturation": {
+      "label": "Saturation",
+      "help": "50 is unchanged. 0 is greyscale, 100 doubles the color."
+    },
+    "balance": {
+      "heading": "Color balance",
+      "help": "The strength of each color channel. 50 is unchanged; 0 is half, 100 is one and a half times."
+    },
+    "gainRed": {
+      "label": "Red"
+    },
+    "gainGreen": {
+      "label": "Green"
+    },
+    "gainBlue": {
+      "label": "Blue"
+    }
+  }
+}

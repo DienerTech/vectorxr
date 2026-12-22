@@ -13,9 +13,11 @@ import StickySaveBar from './components/StickySaveBar.vue'
 import AboutTab from './components/tabs/AboutTab.vue'
 import SupportersTab from './components/tabs/SupportersTab.vue'
 import CoreTab from './components/tabs/CoreTab.vue'
+import CropTab from './components/tabs/CropTab.vue'
 import OsdTab from './components/tabs/OsdTab.vue'
 import DepthXrTab from './components/tabs/DepthXrTab.vue'
 import FrameGenTab from './components/tabs/FrameGenTab.vue'
+import ImageTab from './components/tabs/ImageTab.vue'
 import GuidesTab from './components/tabs/GuidesTab.vue'
 import HomeTab from './components/tabs/HomeTab.vue'
 import OpenXrLayersTab from './components/tabs/OpenXrLayersTab.vue'
@@ -28,6 +30,7 @@ import { exportConfigFile, loadDebugSources, loadLogSnapshot, loadOpenXrLayers, 
 import { createDebugPackage, saveDebugPackage } from './lib/debugPackage'
 import { errorText } from './lib/errors'
 import { buildHealthSummary, type HealthSummary } from './lib/health'
+import { detectOpenXrLayerConflicts } from './lib/layerConflicts'
 import { t, withLocale } from './i18n/index.ts'
 import { applyLanguagePreference } from './i18n/load.ts'
 import { loadLanguagePreference, storeLanguagePreference, type LanguagePreference } from './i18n/preference.ts'
@@ -36,7 +39,7 @@ import { clearNetworkPaths, type ClearedImportPath } from './lib/importPaths'
 import { bindingListLabel, moduleStateForApplication, normalizeConfig, type ModuleId, type VectorXRConfig } from './lib/model'
 import { patchNotes } from './lib/patchNotes'
 import { applyThemePreference, loadThemePreference, observeSystemThemeChanges, type ThemePreference } from './lib/theme'
-import { configureTray, loadTrayEnabled, onTrayAction, storeTrayEnabled, trayStatus, updateTrayStatus, type TrayAction } from './lib/tray'
+import { configureTray, loadLaunchWithWindows, loadTrayEnabled, onTrayAction, saveLaunchWithWindows, storeTrayEnabled, trayStatus, updateTrayStatus, type TrayAction } from './lib/tray'
 import { validateConfig } from './lib/validation'
 import { useConfigStore } from './stores/configStore'
 import { useUpdateStore } from './stores/updateStore'
@@ -71,6 +74,8 @@ const themePreference = ref<ThemePreference>(loadThemePreference())
 // main.ts applied it (or the installer's language) before the first render.
 const languagePreference = ref<LanguagePreference>(loadLanguagePreference() ?? 'system')
 const trayEnabled = ref<boolean>(loadTrayEnabled())
+const launchWithWindows = ref<boolean>(false)
+const conflictBannerDismissed = ref<boolean>(false)
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importPreviewOpen = ref(false)
 const importedConfig = ref<VectorXRConfig | null>(null)
@@ -136,6 +141,30 @@ function enhancementStatus(moduleId: ModuleId | 'mirror') {
   return enhancementActive(moduleId) ? t('common.active') : t('common.inactive')
 }
 
+const layerConflicts = computed(() =>
+  openXrLayersLoading.value ? [] : detectOpenXrLayerConflicts(openXrLayerSnapshot.value, store.state.config),
+)
+const conflictLayerNames = computed(() => [...new Set(layerConflicts.value.map((c) => c.layerName))])
+const hasHighSeverityConflict = computed(() => layerConflicts.value.some((c) => c.severity === 'high'))
+const cropInUse = computed(() => enhancementActive('crop'))
+
+watch(
+  () => layerConflicts.value.map((c) => c.id).sort().join('|'),
+  () => { conflictBannerDismissed.value = false },
+)
+
+async function setLaunchWithWindowsEnabled(enabled: boolean) {
+  try {
+    const saved = await saveLaunchWithWindows(enabled)
+    launchWithWindows.value = saved
+    if (saved && !trayEnabled.value) {
+      trayEnabled.value = true
+    }
+  } catch (error) {
+    store.state.status = errorText(error, t('app.status.launchWithWindowsFailed'))
+  }
+}
+
 const tabs = computed(() => [
   {
     id: 'home' as const,
@@ -187,7 +216,10 @@ const tabs = computed(() => [
     id: 'layers' as const,
     label: t('app.tabs.layers.label'),
     subtitle: t('app.tabs.layers.subtitle'),
-    status: t('app.tabs.layers.status'),
+    status: layerConflicts.value.length > 0
+      ? t('app.tabs.layers.conflictCount', { count: conflictLayerNames.value.length })
+      : t('app.tabs.layers.status'),
+    statusWarning: layerConflicts.value.length > 0,
   },
   {
     id: 'guides' as const,
@@ -227,6 +259,20 @@ const tabs = computed(() => [
     subtitle: t('app.tabs.framegen.subtitle'),
     status: enhancementStatus('framegen'),
     enhancementActive: enhancementActive('framegen'),
+  },
+  {
+    id: 'crop' as const,
+    label: t('app.tabs.crop.label'),
+    subtitle: t('app.tabs.crop.subtitle'),
+    status: enhancementStatus('crop'),
+    enhancementActive: enhancementActive('crop'),
+  },
+  {
+    id: 'image' as const,
+    label: t('app.tabs.image.label'),
+    subtitle: t('app.tabs.image.subtitle'),
+    status: enhancementStatus('image'),
+    enhancementActive: enhancementActive('image'),
   },
   {
     id: 'pivotxr' as const,
@@ -320,6 +366,12 @@ onMounted(() => {
   // Best-effort and fully non-blocking: detached from startup, failures are swallowed
   // inside the store, so the indicator simply stays hidden and nothing else is affected.
   void updateStore.check(latestPatch.version)
+  void loadLaunchWithWindows().then((enabled) => {
+    launchWithWindows.value = enabled
+    if (enabled && !trayEnabled.value) {
+      trayEnabled.value = true
+    }
+  }).catch(() => {})
 })
 
 onUnmounted(() => {
@@ -333,6 +385,9 @@ watch(
   trayEnabled,
   (enabled) => {
     storeTrayEnabled(enabled)
+    if (!enabled && launchWithWindows.value) {
+      void saveLaunchWithWindows(false).then((saved) => { launchWithWindows.value = saved }).catch(() => {})
+    }
     configureTray(enabled)
       .then(() => updateTrayStatus(currentTrayStatus.value))
       .catch((error) => { store.state.status = errorText(error, t('app.status.trayFailed')) })
@@ -597,6 +652,34 @@ async function confirmResetConfig() {
       />
 
       <div class="flex min-w-0 flex-1 flex-col px-4 py-3 md:px-6">
+      <div
+        v-if="layerConflicts.length > 0 && !conflictBannerDismissed"
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[0.95rem] border px-3.5 py-2 text-sm"
+        :class="hasHighSeverityConflict ? 'chip-danger' : 'chip-warning'"
+        style="border-color: var(--app-border)"
+      >
+        <p class="min-w-0 flex-1 leading-5">
+          <span class="font-semibold">{{ t('app.layerConflictBanner.title') }}</span>
+          {{ ' ' + conflictLayerNames.join(', ') }}
+        </p>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            v-if="store.state.activeTab !== 'layers'"
+            class="button-secondary rounded-[0.6rem] px-3 py-1 text-xs font-medium"
+            type="button"
+            @click="store.setActiveTab('layers')"
+          >
+            {{ t('app.layerConflictBanner.openLayers') }}
+          </button>
+          <button
+            class="button-secondary rounded-[0.6rem] px-2.5 py-1 text-xs font-medium"
+            type="button"
+            @click="conflictBannerDismissed = true"
+          >
+            {{ t('app.layerConflictBanner.dismiss') }}
+          </button>
+        </div>
+      </div>
       <section class="min-h-0 flex-1 overflow-y-auto pb-1">
         <HomeTab
           v-if="store.state.activeTab === 'home'"
@@ -615,6 +698,7 @@ async function confirmResetConfig() {
           :theme-preference="themePreference"
           :language-preference="languagePreference"
           :tray-enabled="trayEnabled"
+          :launch-with-windows="launchWithWindows"
           :settings-actions-disabled="store.state.loading || store.state.saving"
           @view-logs="openLogs"
           @export-debug="debugExportOpen = true"
@@ -624,6 +708,7 @@ async function confirmResetConfig() {
           @update:theme-preference="themePreference = $event"
           @update:language-preference="languagePreference = $event"
           @update:tray-enabled="trayEnabled = $event"
+          @update:launch-with-windows="setLaunchWithWindowsEnabled($event)"
         />
         <OsdTab v-else-if="store.state.activeTab === 'osd'" :config="store.state.config" :saved-config="store.state.originalConfig" />
         <ScreenshotsTab v-else-if="store.state.activeTab === 'screenshots'" :config="store.state.config" />
@@ -661,6 +746,8 @@ async function confirmResetConfig() {
           :turbo-in-use="turboInUse"
           :quadviews-in-use="quadviewsInUse"
           :frame-gen-in-use="frameGenInUse"
+          :crop-in-use="cropInUse"
+          :conflicts="layerConflicts"
           @refresh="refreshOpenXrLayers(true)"
           @machine-writes-unlocked="openXrMachineWritesUnlocked = $event"
           @snapshot-updated="openXrLayerSnapshot = $event; refreshOpenXrLayers(true)"
@@ -714,6 +801,22 @@ async function confirmResetConfig() {
           @remove-frame-gen-profile="store.removeFrameGenProfile"
           @sync-frame-gen-profile-name="store.syncFrameGenProfileName"
           @navigate="store.setActiveTab"
+        />
+        <CropTab
+          v-else-if="store.state.activeTab === 'crop'"
+          :config="store.state.config"
+          :applications="store.state.config.applications"
+          @add-crop-profile="store.addCropProfile"
+          @remove-crop-profile="store.removeCropProfile"
+          @sync-crop-profile-name="store.syncCropProfileName"
+        />
+        <ImageTab
+          v-else-if="store.state.activeTab === 'image'"
+          :config="store.state.config"
+          :applications="store.state.config.applications"
+          @add-image-profile="store.addImageProfile"
+          @remove-image-profile="store.removeImageProfile"
+          @sync-image-profile-name="store.syncImageProfileName"
         />
         <QuadViewsTab
           v-else

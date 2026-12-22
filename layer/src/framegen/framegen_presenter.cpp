@@ -31,6 +31,7 @@ constexpr std::uint32_t kMaxMultiplier = framegen_auto::kMaxMultiplier;
 // Times a session the video memory ceiling may rise again (see UpdateAutoLocked).
 constexpr std::uint32_t kMemoryRecoveries = 2;
 constexpr std::chrono::seconds kPhaseLifetime{2};
+constexpr std::chrono::seconds kPhaseMaxAge{5};
 // Auto counts a frame late once it takes this much longer than its refreshes.
 constexpr double kAutoLateFactor = framegen_auto::kLateFactor;
 // The presenter thread waits this long for frames in flight when it stops.
@@ -38,6 +39,8 @@ constexpr std::chrono::seconds kThreadedDrain{2};
 // Dynamic: a stand-down this soon after engaging doubles the next hold; this
 // long engaged without one, the hold starts over at the policy's.
 constexpr std::chrono::seconds kDynamicShortEngagement{60};
+// VECTORXR_FRAMEGEN_LEAD=share: the frames at a lead its late share is judged over.
+constexpr std::size_t kLeadShareFrames = 100;
 constexpr std::chrono::minutes kDynamicLongEngagement{5};
 // GPU-aware pacing turns itself off for the session after this many game
 // waits in a row timed out (a backend whose captures never report done).
@@ -51,13 +54,20 @@ constexpr std::chrono::milliseconds kPauseCeiling{1000};
 // this share of the refresh rate of stay_above (what it runs at standing by
 // is not much faster: the generated frames' own cost is about that).
 constexpr double kProbeReach = framegen_auto::kProbeReach;
-// A runtime whose xrEndFrame calls made at once take at least this share of
-// a refresh (smoothed, after kEndPacedSamples of them) holds frames there
-// until its slot; frames then go kEndMarginMs before the slot (RuntimeEnd),
-// more when the slot comes earlier than that, never within kEndMarginCeiling
-// of a whole refresh (made at once again).
+// A runtime whose xrWaitFrame returns immediately (< kEndWaitImmediateShare of
+// a refresh) and whose unheld paced xrEndFrame calls take at least
+// kEndPacedShare of a refresh (rolling median over kEndPacedWindow after
+// discarding kEndWarmupSamples startup calls) holds frames there until its
+// slot; frames then go kEndMarginMs before the slot (RuntimeEnd), more when
+// the slot comes earlier than that, never within kEndMarginCeiling of a whole
+// refresh (made at once again).
 constexpr double kEndPacedShare = 0.5;
+constexpr double kEndWaitImmediateShare = 0.10;
+constexpr std::uint32_t kEndWarmupSamples = 4;
+constexpr std::size_t kEndPacedWindow = 12;
 constexpr std::uint32_t kEndPacedSamples = 8;
+constexpr std::uint32_t kEndProbeInterval = 60;
+constexpr std::uint32_t kEndFixedWorkSamples = 4;
 constexpr double kEndMarginMs = 2.0;
 constexpr double kEndMarginCeiling = 0.9;
 // Pauses logged one by one per session; later ones only in summaries.
@@ -84,8 +94,8 @@ constexpr std::uint32_t kLoggedQuadWriteFailures = 3;
 // What the On-Screen Display and the desktop app say while the runtime
 // holds the frames Frame Generation presents to half its refresh rate or
 // less (FrameGenStatus::runtime_halving), and why Dynamic stands down then.
-constexpr const char* kHalvingDetail = "Runtime holds frames to half rate: check its smoothing";
-constexpr const char* kHalvingReason = "the runtime holds frames to half rate: check its smoothing";
+constexpr const char* kHalvingDetail = "Runtime holds frames to half rate: check its smoothing or frame rate cap";
+constexpr const char* kHalvingReason = "the runtime holds frames to half rate: check its smoothing or frame rate cap";
 constexpr const char* kHalvingStandDown = framegen_auto::kHalvingStandDown;
 // ...and while the runtime's display times do not advance with the time
 // (FrameGenStatus::runtime_clock_displaced).
@@ -195,6 +205,13 @@ FrameGenViewGeometry Geometry(const XrCompositionLayerProjectionView& view) {
     return geometry;
 }
 
+FrameGenViewGeometry ViewGeometry(const XrCompositionLayerProjection& projection,
+                                  std::span<const FrameGenViewGeometry> rendered_views,
+                                  std::uint32_t index) {
+    return rendered_views.size() == projection.viewCount ? rendered_views[index]
+                                                         : Geometry(projection.views[index]);
+}
+
 // A head moves well under 2 m/s (meters per second); eyes that moved faster
 // between two real frames are a tracking glitch.
 constexpr double kMaxEyeSpeed = 2.0;
@@ -213,6 +230,10 @@ constexpr double kEyeProbeSlowMs = 3.0;
 constexpr std::uint32_t kEyeProbeSlowStop = 8;
 constexpr std::size_t kEyeProbeReals = 6;
 constexpr std::size_t kEyeProbePending = 64;
+// The pose probe: real frames kept until their refresh is waited for, and
+// how long past it one is still asked about.
+constexpr std::size_t kPoseProbePending = 8;
+constexpr XrDuration kPoseProbeLate = 250'000'000;
 
 // `v` rotated by the unit quaternion `q`, and by its inverse.
 std::array<double, 3> Rotate(const XrQuaternionf& q, const std::array<double, 3>& v) {
@@ -519,10 +540,15 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     xr_ = dispatch;
     logger_ = logger;
     queue_mutex_ = queue_mutex;
-    if (logger_ && logger_->IsDebugEnabled()) {
+    ResetResearchFileSwitches();
+    const std::uint64_t research_reads = ResearchFileReads();
+    trace_queue_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_QUEUE_TIMING") == "1";
+    const bool force_trace = ReadResearchSwitch("VECTORXR_FRAMEGEN_TRACE") == "1";
+    if (logger_ && (logger_->IsDebugEnabled() || force_trace || trace_queue_)) {
         trace_.Start(*logger_);
     }
     started_ = true;
+    session_ending_.store(false, std::memory_order_release);
     user_enabled_ = true;
     gpu_stalled_ = false; // the last session's stalled work went with its swapchains
     started_at_ = Clock::now();
@@ -541,6 +567,11 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     interpolate_flow_backoff_ = interpolate_flow_policy_.shader_hold;
     interpolate_flow_switches_ = interpolate_flow_probes_ = interpolate_flow_fallbacks_ = 0;
     interpolate_flow_delay_started_.reset();
+    hw_measure_lag_ms_.clear();
+    hw_ofa_ms_.clear();
+    interpolate_flow_budget_pixels_ = 0;
+    gpu_backlog_ = {};
+    ResetE4StateLocked();
     // The first summary's window starts with the session: without a start,
     // its rates were over no time and read 0.0 (in 14 of 14 sessions).
     last_summary_ = started_at_;
@@ -556,12 +587,22 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // (0) or one or two game frames before it, or always (from the start).
     gpu_gate_enabled_ = true;
     gpu_gate_armed_ = false;
-    // Engine motion vectors (research, stage 0): their census while the
-    // space-warp probe takes the game's structures over. The research
-    // switches may come from framegen-research.txt too (ReadResearchSwitch),
-    // the backend's among them: this session's are told from here.
-    ResetResearchFileSwitches();
-    const std::uint64_t research_reads = ResearchFileReads();
+    continuous_dynamic_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_CONTINUOUS_DYNAMIC") == "1";
+    source_budget_.Configure(FrameGenSourceBudget::kDefaultLimit);
+    source_budget_override_ = false;
+    if (const auto budget = ReadResearchSwitch("VECTORXR_FRAMEGEN_FIRST_USE_MS")) {
+        if (*budget == "0" || *budget == "off") {
+            source_budget_.Configure(std::chrono::milliseconds(0));
+            source_budget_override_ = true;
+        } else {
+            char* end = nullptr;
+            const long limit = std::strtol(budget->c_str(), &end, 10);
+            if (end && !*end && limit >= 20 && limit <= 500) {
+                source_budget_.Configure(std::chrono::milliseconds(limit));
+                source_budget_override_ = true;
+            }
+        }
+    }
     if (ReadResearchSwitch("VECTORXR_FRAMEGEN_INTERPOLATE_HARDWARE") == "1") {
         interpolate_flow_env_ = FrameGenInterpolateFlow::kHardware;
     }
@@ -619,9 +660,12 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // VECTORXR_FRAMEGEN_HALVING_PUSH=<seconds>, 0 to 120: Dynamic keeps
     // presenting that long into an engagement that finds the runtime holding
     // frames to half rate, before standing down for it (UpdateDynamicLocked).
-    // Off (0) by default until flown.
-    halving_push_ = std::chrono::seconds(std::clamp<long long>(
-        std::strtoll(ReadResearchSwitch("VECTORXR_FRAMEGEN_HALVING_PUSH").value_or("0").c_str(), nullptr, 10), 0, 120));
+    // Set, it decides (0 is off); not set, a profile's recoverFromHalfRate
+    // does (kFrameGenHalvingPushSetting; off by default until flown).
+    const std::optional<std::string> halving_push = ReadResearchSwitch("VECTORXR_FRAMEGEN_HALVING_PUSH");
+    halving_push_switch_ = halving_push.has_value();
+    halving_push_ = std::chrono::seconds(
+        std::clamp<long long>(std::strtoll(halving_push.value_or("0").c_str(), nullptr, 10), 0, 120));
     if (logger_ && halving_push_.count()) {
         logger_->Info("Frame Generation research: Dynamic keeps presenting " +
                       std::to_string(halving_push_.count() / 1000) +
@@ -729,6 +773,27 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // Research (log only), for the session: the Vulkan bridge's depth probe
     // (VECTORXR_FRAMEGEN_DEPTH_BRIDGE_PROBE=1; the layer hands it on).
     depth_bridge_probe_ = ReadResearchSwitch("VECTORXR_FRAMEGEN_DEPTH_BRIDGE_PROBE") == "1";
+    // Each real frame's rendered pose against the runtime's answer for the
+    // refresh it is shown in (log and trace only), for the session: while
+    // over-prediction dampening is on or the trace is written (debug
+    // logging), since it costs a locate for each real frame.
+    // VECTORXR_FRAMEGEN_POSE_PROBE=0 turns it off, =1 on whatever those say.
+    {
+        const std::optional<std::string> probe = ReadResearchSwitch("VECTORXR_FRAMEGEN_POSE_PROBE");
+        pose_probe_ = probe != "0";
+        pose_probe_forced_ = probe == "1";
+    }
+    pose_probe_stopped_ = false;
+    pose_probe_slow_calls_ = 0;
+    pose_probe_pending_.clear();
+    pose_probe_waiting_.store(false, std::memory_order_release);
+    pose_probe_last_sequence_ = 0;
+    pose_probe_last_space_ = XR_NULL_HANDLE;
+    pose_probe_last_time_ = 0;
+    pose_probe_meter_ = {};
+    pose_probe_window_ = {};
+    ClearPoseTimesLocked();
+    logged_dampening_ = logged_dampening_above_ = false;
     eye_probe_stopped_ = false;
     eye_probe_slow_calls_ = 0;
     eye_probe_pending_.clear();
@@ -779,9 +844,25 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     // (FrameGenLeadPolicy::hitch_events), for comparisons in flight; off by
     // default until flown.
     const std::optional<std::string> lead_setting = ReadResearchSwitch("VECTORXR_FRAMEGEN_LEAD");
+    // Set to anything, it decides the late share too: a profile's
+    // leadForLateFrames applies only while it is not set (LeadLateShareLocked).
+    lead_switch_ = lead_setting.has_value();
     const bool event_lead = lead_setting == "events";
     if (event_lead) {
         lead_policy_.hitch_events = true;
+    }
+    // VECTORXR_FRAMEGEN_LEAD=share[:<percent>] (research, off by default):
+    // the lead also steps up once more than that share (default 2%) of the
+    // last 100 frames at it were late (FrameGenLeadPolicy::late_share).
+    if (lead_setting && lead_setting->rfind("share", 0) == 0) {
+        const std::string& setting = *lead_setting;
+        const double percent =
+            setting.size() > 6 && setting[5] == ':' ? std::strtod(setting.c_str() + 6, nullptr) : 2.0;
+        lead_policy_.late_share = std::clamp(percent, 0.1, 20.0) / 100.0;
+        if (logger_) {
+            logger_->Info("Frame Generation research: the lead steps up once more than " + Number(percent, 1) +
+                          "% of the last 100 frames at it were late (VECTORXR_FRAMEGEN_LEAD=share).");
+        }
     }
     // VECTORXR_FRAMEGEN_LEAD_CEILING=ring (or on) or off: the lead's ceiling
     // follows the history ring or not (FrameGenLeadPolicy::ring_ceiling,
@@ -817,6 +898,9 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
     }
     std::string error;
     gpu_ = factory ? factory(binding_chain, error) : nullptr;
+    if (trace_queue_ && gpu_) {
+        gpu_->SetQueueTrace(&trace_);
+    }
     // The session's research switches from the file, the backend's among
     // them (read as it was made): each logged once per session, an earlier
     // session's in the process or not, a session without a backend's too.
@@ -1027,8 +1111,12 @@ void FrameGenPresenter::Stop() {
         return;
     }
     if (!abandoned_ && !StopCompositorLocked(lock, TeardownWait())) {
+        session_ending_.store(true, std::memory_order_release);
+        session_generation_.fetch_add(1, std::memory_order_acq_rel);
         AbandonPresenterLocked();
     }
+    session_ending_.store(true, std::memory_order_release);
+    session_generation_.fetch_add(1, std::memory_order_acq_rel);
     // From here no release thread starts a capture.
     started_ = false;
     // The census worker shares nothing with the presenter thread: stopped
@@ -1063,11 +1151,17 @@ void FrameGenPresenter::Stop() {
                        std::to_string(TeardownWait().count()) + " ms of the session's end; its backend is kept.");
     }
     lock.unlock();
+    std::uint64_t compose_sharpen_cs = 0;
+    std::uint64_t compose_sharpen_ps = 0;
     {
         // Finish outstanding GPU work before the runtime frees the output
         // images it writes. Teardown runs between frames, so no EndFrame
         // touches the outputs concurrently.
         std::scoped_lock gpu_lock(gpu_mutex_);
+        if (gpu_) {
+            compose_sharpen_cs = gpu_->ComposeSharpenCsDispatches();
+            compose_sharpen_ps = gpu_->ComposeSharpenPsDraws();
+        }
         if (gpu_ && !waiters_returned) {
             gpu_stalled_ = true;
         } else if (gpu_) {
@@ -1089,11 +1183,14 @@ void FrameGenPresenter::Stop() {
             (void)gpu_.release(); // the wait still reads it
         }
     }
-    if (logger_ && (generated_ || repeated_ || failures_ || demoted_ || abandoned_frames_)) {
+    if (logger_ && (generated_ || repeated_ || failures_ || demoted_ || abandoned_frames_ || compose_sharpen_cs ||
+                    compose_sharpen_ps)) {
         logger_->Info("Frame Generation session summary: generated=" + std::to_string(generated_) + ", repeated=" +
                       std::to_string(repeated_) + ", failures=" + std::to_string(failures_) + ", demoted=" +
                       std::to_string(demoted_) + ", abandoned=" + std::to_string(abandoned_frames_) +
-                      ", captured=" + std::to_string(captured_) + ".");
+                      ", captured=" + std::to_string(captured_) +
+                      ", composeSharpenCs=" + std::to_string(compose_sharpen_cs) +
+                      ", composeSharpenPs=" + std::to_string(compose_sharpen_ps) + ".");
     }
     state_ = FrameGenState::kOff;
     reason_.clear();
@@ -1109,6 +1206,8 @@ void FrameGenPresenter::Stop() {
     halving_last_.reset();
     halving_samples_.clear();
     halving_since_ = {};
+    halving_end_total_since_wait_ = {};
+    halving_end_call_since_wait_ = {};
     runtime_halving_ = false;
     halving_confirmed_at_.reset();
     logged_runtime_halving_ = false;
@@ -1150,6 +1249,10 @@ void FrameGenPresenter::Stop() {
     // A session's frame times say nothing about the next one's.
     last_returned_time_ = 0;
     last_real_ = {};
+    ClearPoseTimesLocked();
+    pose_probe_pending_.clear();
+    pose_probe_waiting_.store(false, std::memory_order_release);
+    pose_probe_meter_.Break();
     extrapolated_ = {};
     consecutive_failures_ = consecutive_demotions_ = 0;
     jit_output_failed_ = false;
@@ -1174,10 +1277,11 @@ void FrameGenPresenter::Stop() {
     runtime_waits_ = runtime_begins_ = runtime_ends_ = 0;
     presenter_frame_open_ = false;
     logged_order_guard_ = logged_watchdog_ = false;
-    runtime_end_block_ms_ = runtime_end_margin_ms_ = 0.0;
-    runtime_end_block_samples_ = 0;
-    runtime_end_return_.reset();
-    logged_runtime_end_hold_ = false;
+    ResetRuntimeEndHoldLocked();
+    ResetRunningStartWindowLocked();
+    last_runtime_wait_ms_.reset();
+    last_runtime_wait_immediate_ = false;
+    runtime_wait_blocking_streak_ = 0;
     summary_evidence_.reset();
     display_offset_periods_ = 0.0;
     display_offset_samples_ = 0;
@@ -1212,6 +1316,12 @@ void FrameGenPresenter::Stop() {
     guard_failing_ = {};
     guard_capture_done_ms_.clear();
     gpu_gate_armed_ = false;
+    gpu_backlog_ = {};
+    hw_measure_lag_ms_.clear();
+    hw_ofa_ms_.clear();
+    interpolate_flow_budget_pixels_ = 0;
+    source_budget_.Configure(FrameGenSourceBudget::kDefaultLimit);
+    ResetE4StateLocked();
     summary_evidence_.reset();
     gpu_timeouts_in_row_ = 0;
     gpu_reached_mark_ = 0;
@@ -1300,6 +1410,11 @@ void FrameGenPresenter::SetTraceEnabled(bool enabled) {
     }
 }
 
+void FrameGenPresenter::SetOutputColor(const FrameGenColor& color) {
+    std::scoped_lock lock(mutex_);
+    output_color_ = color;
+}
+
 void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
     // Stage 5's live comparison: the research switches again, read before
     // the lock (the research file is read at each call).
@@ -1350,6 +1465,12 @@ void FrameGenPresenter::Configure(const FrameGenResolvedSettings& settings) {
         // which it uses again after a switch.
         logged_interpolate_on_shaders_ = false;
         logged_interpolate_on_hardware_ = false;
+    }
+    if (started_ && (settings_.multiplier != multiplier || dynamic != was_dynamic || restart)) {
+        source_budget_.Configure(source_budget_.Limit());
+        source_budget_.Start(Clock::now());
+        gpu_backlog_ = {};
+        ResetE4StateLocked();
     }
     if (started_ && (settings_.multiplier != multiplier || dynamic != was_dynamic)) {
         // Switched while running: frames held to the old multiplier say
@@ -1453,13 +1574,24 @@ void FrameGenPresenter::SetLeadPolicy(const FrameGenLeadPolicy& policy) {
 
 void FrameGenPresenter::ClearLeadHistoryLocked() {
     lead_history_.clear();
+    lead_share_history_.clear();
     lead_event_start_.reset();
     lead_events_.clear();
+}
+
+void FrameGenPresenter::ResetE4StateLocked() {
+    e4_slack_.clear();
+    phase_delay_ms_ = 0.0;
+    cadence_held_streak_ = 0;
+    e4_failed_lead_ = 0;
+    e4_failed_until_ = {};
+    e4_failed_backoff_ = std::chrono::milliseconds(1500);
 }
 
 void FrameGenPresenter::ResetLeadLocked() {
     lead_slots_ = 0;
     ClearLeadHistoryLocked();
+    ResetE4StateLocked();
     lead_calm_since_ = {};
     lead_probe_.reset();
     lead_floor_ = 0;
@@ -1486,13 +1618,18 @@ std::uint32_t FrameGenPresenter::RingLeadFloorLocked(std::uint32_t multiplier) c
 }
 
 std::uint32_t FrameGenPresenter::LeadCapLocked(std::uint32_t multiplier) const {
+    const std::uint32_t base_mult =
+        (DynamicLocked() && dynamic_interval_slots_ > 0.0)
+            ? std::max(multiplier, static_cast<std::uint32_t>(std::clamp(std::ceil(dynamic_interval_slots_), 2.0, 4.0)))
+            : multiplier;
+    const std::uint32_t base_cap = 4 * base_mult;
     if (!RingCeilingLocked() || multiplier > 4 || !jit_) {
-        return 4 * multiplier;
+        return base_cap;
     }
     const std::uint32_t ceiling = lead_ring_[multiplier].ceiling;
     // A ceiling is never below the lead the ring holds at any capture time,
     // in the mode the run is in now.
-    return ceiling ? std::min(4 * multiplier, std::max(ceiling, RingLeadFloorLocked(multiplier))) : 4 * multiplier;
+    return ceiling ? std::min(base_cap, std::max(ceiling, RingLeadFloorLocked(multiplier))) : base_cap;
 }
 
 bool FrameGenPresenter::RingJudgedLocked(const LeadRing& ring, Clock::time_point now) const {
@@ -1715,6 +1852,21 @@ void FrameGenPresenter::SetHalvingWindow(std::chrono::milliseconds window) {
 void FrameGenPresenter::SetHalvingPush(std::chrono::milliseconds push) {
     std::scoped_lock lock(mutex_);
     halving_push_ = push;
+    halving_push_switch_ = true;
+}
+
+std::chrono::milliseconds FrameGenPresenter::HalvingPushLocked() const {
+    if (halving_push_switch_) {
+        return halving_push_;
+    }
+    return std::chrono::milliseconds{0};
+}
+
+double FrameGenPresenter::LeadLateShareLocked() const {
+    if (lead_policy_.late_share > 0.0 || lead_switch_) {
+        return lead_policy_.late_share;
+    }
+    return 0.0;
 }
 
 void FrameGenPresenter::SetRuntimeName(std::string name) {
@@ -1788,6 +1940,11 @@ void FrameGenPresenter::SwitchInterpolateFlowLocked(bool hardware, Clock::time_p
         // The next real frame uses this source. Existing analyzed frames
         // retain their source and are presented normally; no GPU reset.
         analysis_lag_ms_ = 0.0;
+        hw_measure_lag_ms_.clear();
+        hw_ofa_ms_.clear();
+        if (!hardware) {
+            ResetLeadFloorLocked(now);
+        }
         if (logger_) {
             logger_->Info(std::string("Frame Generation Interpolate flow switch: ") + before + " -> " +
                           (hardware ? "hardware" : "shader") + " (" + reason + ").");
@@ -1808,6 +1965,9 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
         interpolate_flow_probing_ = false;
         interpolate_flow_probe_due_ = {};
         interpolate_flow_backoff_ = interpolate_flow_policy_.shader_hold;
+        hw_measure_lag_ms_.clear();
+        hw_ofa_ms_.clear();
+        interpolate_flow_budget_pixels_ = 0;
         return hardware_selected;
     }
     const FrameGenInterpolateFlow selected =
@@ -1831,6 +1991,9 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
         interpolate_flow_probing_ = false;
         interpolate_flow_backoff_ = interpolate_flow_policy_.shader_hold;
         interpolate_flow_probe_due_ = {};
+        interpolate_flow_budget_pixels_ = 0;
+        hw_measure_lag_ms_.clear();
+        hw_ofa_ms_.clear();
         const bool hardware = hardware_selected && selected != FrameGenInterpolateFlow::kShader && available;
         SwitchInterpolateFlowLocked(hardware, now,
                                     !hardware_selected ? "shader motion estimation selected"
@@ -1853,7 +2016,28 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     // start judging an automatic window: the backend answers after Execute.
     if (!interpolate_flow_available_) return interpolate_flow_hardware_;
     const auto& policy = interpolate_flow_policy_;
+    const auto active_pixels = [&]() -> std::uint64_t {
+        std::uint64_t total = 0;
+        for (const FrameGenExtent& ext : view_extents_) {
+            total += static_cast<std::uint64_t>(ext.width) * static_cast<std::uint64_t>(ext.height);
+        }
+        return total;
+    };
     if (!interpolate_flow_hardware_) {
+        if (interpolate_flow_budget_pixels_ > 0) {
+            // Latency-budget switch: hold Balanced Shader Flow without
+            // thrashing back into slow hardware probes unless active view
+            // pixel area shrinks by >15%.
+            const std::uint64_t px = active_pixels();
+            if (px > 0 && px * 100 <= interpolate_flow_budget_pixels_ * 85) {
+                interpolate_flow_budget_pixels_ = 0;
+                interpolate_flow_probing_ = true;
+                interpolate_flow_probe_started_ = now;
+                ++interpolate_flow_probes_;
+                SwitchInterpolateFlowLocked(true, now, "auto hardware re-evaluation after resolution reduction");
+            }
+            return interpolate_flow_hardware_;
+        }
         if (interpolate_flow_probe_due_ != Clock::time_point{} && now >= interpolate_flow_probe_due_) {
             interpolate_flow_probing_ = true;
             interpolate_flow_probe_started_ = now;
@@ -1869,9 +2053,38 @@ bool FrameGenPresenter::UpdateInterpolateFlowLocked(Clock::time_point now, Frame
     if (totals_.pauses != start.totals.pauses || totals_.non_renderable != start.totals.non_renderable ||
         totals_.unrendered != start.totals.unrendered || totals_.restarts != start.totals.restarts) {
         interpolate_flow_bad_windows_ = 0;
+        hw_measure_lag_ms_.clear();
+        hw_ofa_ms_.clear();
         if (interpolate_flow_probing_) interpolate_flow_probe_started_ = now;
         ResetInterpolateFlowWindowLocked(now);
         return true;
+    }
+    // Latency-aware optical flow selection: if measured hardware OFA
+    // capture-to-motion latency consistently exceeds the tight latency budget
+    // (e.g., 8-11 ms on high-res stereo vs ~1.3 ms for Balanced shader flow),
+    // switch immediately via non-blocking rolling handoff instead of waiting
+    // for multi-window failure cascades.
+    if (hw_measure_lag_ms_.size() >= 8 && hw_ofa_ms_.size() >= 8) {
+        std::vector<double> lag_sorted(hw_measure_lag_ms_.begin(), hw_measure_lag_ms_.end());
+        std::vector<double> ofa_sorted(hw_ofa_ms_.begin(), hw_ofa_ms_.end());
+        std::sort(lag_sorted.begin(), lag_sorted.end());
+        std::sort(ofa_sorted.begin(), ofa_sorted.end());
+        const double med_lag = lag_sorted[lag_sorted.size() / 2];
+        const double med_ofa = ofa_sorted[ofa_sorted.size() / 2];
+        const XrDuration grid = GameGridLocked();
+        const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 11.111;
+        const double lag_budget_ms = std::min(depth_readable_ ? 3.5 : 4.2, 0.40 * period_ms);
+        const double ofa_budget_ms = std::min(depth_readable_ ? 3.0 : 3.5, 0.32 * period_ms);
+        if (med_lag > lag_budget_ms && med_ofa > ofa_budget_ms) {
+            interpolate_flow_budget_pixels_ = std::max<std::uint64_t>(1, active_pixels());
+            interpolate_flow_probing_ = false;
+            ++interpolate_flow_fallbacks_;
+            interpolate_flow_probe_due_ = {};
+            SwitchInterpolateFlowLocked(false, now,
+                                        "auto latency budget: hardware flow " + Number(med_lag, 1) + " ms (OFA " +
+                                            Number(med_ofa, 1) + " ms) > " + Number(lag_budget_ms, 1) + " ms");
+            return false;
+        }
     }
     const auto length = interpolate_flow_probing_ ? policy.probe : policy.window;
     if (now - start.start < length) return true;
@@ -1996,12 +2209,15 @@ bool FrameGenPresenter::Toggle() {
     return user_enabled_;
 }
 
-bool FrameGenPresenter::ResetFrames() {
+bool FrameGenPresenter::ResetFrames(bool clear_clock_floor) {
     std::unique_lock lock(mutex_);
     // The session is starting or stopping: the presenter thread must not
     // touch the runtime frame loop past this point. One still inside a
     // runtime call is left stopping (the runtime may hold it until the
     // session ends: the layer ends it, then stops the thread again).
+    if (PresenterOwnsRuntimeLocked()) {
+        return false;
+    }
     if (!abandoned_ && !StopCompositorLocked(lock, TeardownWait())) {
         return false;
     }
@@ -2009,13 +2225,29 @@ bool FrameGenPresenter::ResetFrames() {
     dropped_unbegun_ = 0;
     // A new session starts with no runtime frame in flight.
     runtime_waits_ = runtime_begins_ = runtime_ends_ = 0;
-    runtime_end_block_ms_ = runtime_end_margin_ms_ = 0.0;
-    runtime_end_block_samples_ = 0;
-    runtime_end_return_.reset();
-    logged_runtime_end_hold_ = false;
+    ResetRuntimeEndHoldLocked();
+    ResetRunningStartWindowLocked();
+    last_runtime_wait_ms_.reset();
+    last_runtime_wait_immediate_ = false;
+    runtime_wait_blocking_streak_ = 0;
+    halving_end_total_since_wait_ = {};
+    halving_end_call_since_wait_ = {};
+    if (clear_clock_floor) {
+        last_returned_time_ = 0;
+        last_target_time_ = 0;
+    }
+    phase_wall_ = {};
+    phase_xr_ = 0;
+    phase_echoed_ = false;
     summary_evidence_.reset();
     presenter_frame_open_ = false;
     frames_.clear();
+    // A new session's display times are its own: no frame told before is
+    // located at another time, and the strength ramps in again.
+    ClearPoseTimesLocked();
+    pose_probe_pending_.clear();
+    pose_probe_waiting_.store(false, std::memory_order_release);
+    pose_probe_meter_.Break();
     healthy_streak_ = 0;
     interpolate_flow_selected_.reset();
     interpolate_flow_window_.reset();
@@ -2056,14 +2288,55 @@ void FrameGenPresenter::AbandonPresenterLocked() {
     // It ends when its call returns (compositor_stop_ stays set); until then
     // it holds what its call uses, so nothing of the session is let go.
     compositor_stop_ = true;
+    compositor_running_ = false;
     compositor_.detach();
     abandoned_ = true;
+    WakeSlots();
+    idle_cv_.notify_all();
     if (logger_) {
         logger_->Error("Frame Generation leaves its presenter thread behind: it never left the runtime (" +
                        PresenterActivity() +
                        "). Its GPU work, output images and the runtime's session are kept for the process's exit, "
                        "and Frame Generation stays off for the rest of the process.");
     }
+}
+
+void FrameGenPresenter::ClearDisplayTimeFloor() {
+    std::scoped_lock lock(mutex_);
+    last_returned_time_ = 0;
+    last_target_time_ = 0;
+}
+
+void FrameGenPresenter::MarkSessionEnding() {
+    session_ending_.store(true, std::memory_order_release);
+    session_generation_.fetch_add(1, std::memory_order_acq_rel);
+    std::scoped_lock lock(mutex_);
+    compositor_stop_ = true;
+    WakeSlots();
+}
+
+void FrameGenPresenter::MarkSessionActive() {
+    std::scoped_lock lock(mutex_);
+    if (!compositor_running_ && !PresenterOwnsRuntimeLocked()) {
+        session_ending_.store(false, std::memory_order_release);
+    }
+}
+
+bool FrameGenPresenter::PresenterOwnsRuntimeLocked() const {
+    return abandoned_.load(std::memory_order_acquire) &&
+           compositor_thread_active_.load(std::memory_order_acquire);
+}
+
+XrResult FrameGenPresenter::ReturnAbandonedWaitLocked(XrFrameState* state) {
+    state->predictedDisplayPeriod = std::max<XrDuration>(last_period_, 11'111'111);
+    const XrTime fallback_time =
+        std::max<XrTime>(last_returned_time_, slot_time_) + state->predictedDisplayPeriod;
+    state->predictedDisplayTime = fallback_time;
+    last_returned_time_ = fallback_time;
+    state->shouldRender = XR_FALSE;
+    ++dropped_unbegun_;
+    ++dropped_unended_;
+    return XR_SUCCESS;
 }
 
 bool FrameGenPresenter::PresenterAbandoned() const {
@@ -2281,6 +2554,15 @@ bool FrameGenPresenter::ForgetSpace(XrSpace space) {
     }
     if (last_real_.space == space) {
         InvalidateContinuityLocked();
+    }
+    // The pose probe never asks about a space that went.
+    const std::size_t probes = pose_probe_pending_.size();
+    std::erase_if(pose_probe_pending_, [&](const PoseProbeFrame& frame) { return frame.space == space; });
+    pose_probe_window_.missed += probes - pose_probe_pending_.size();
+    pose_probe_waiting_.store(!pose_probe_pending_.empty(), std::memory_order_release);
+    if (pose_probe_last_space_ == space) {
+        pose_probe_meter_.Break();
+        pose_probe_last_space_ = XR_NULL_HANDLE;
     }
     return submit_held;
 }
@@ -3417,9 +3699,9 @@ std::string FrameGenPresenter::QuadSummaryLocked(const Totals& start) const {
 }
 
 bool FrameGenPresenter::RunnableLocked() const {
-    return started_ && gpu_ && !unsupported_composition_ && user_enabled_ && configured_enabled_ && state_ != FrameGenState::kPaused &&
-           state_ != FrameGenState::kUnavailable && healthy_streak_ >= engage_streak_frames_ &&
-           Clock::now() - started_at_ >= engage_min_age_;
+    return started_ && !abandoned_.load(std::memory_order_acquire) && gpu_ && !unsupported_composition_ && user_enabled_ &&
+           configured_enabled_ && state_ != FrameGenState::kPaused && state_ != FrameGenState::kUnavailable &&
+           healthy_streak_ >= engage_streak_frames_ && Clock::now() - started_at_ >= engage_min_age_;
 }
 
 bool FrameGenPresenter::WantsEngagementLocked() const {
@@ -3447,10 +3729,13 @@ bool FrameGenPresenter::StayThreadedLocked() const {
 }
 
 bool FrameGenPresenter::ThreadedEligibleLocked() const {
-    return gpu_ && gpu_->SupportsThreadedPresentation() && !threaded_disabled_;
+    return !abandoned_.load(std::memory_order_acquire) && gpu_ && gpu_->SupportsThreadedPresentation() && !threaded_disabled_;
 }
 
 std::uint32_t FrameGenPresenter::EffectiveMultiplierLocked() const {
+    if (source_budget_.Held()) {
+        return 1;
+    }
     switch (settings_.multiplier) {
     case FrameGenMultiplier::k2:
         return 2;
@@ -3558,6 +3843,18 @@ bool FrameGenPresenter::DynamicLocked() const {
     // the second ends: written just in time, any number of them fit.
     return settings_.multiplier == FrameGenMultiplier::kDynamic && ThreadedEligibleLocked() &&
            (settings_.synthesis_mode == FrameGenSynthesisMode::kExtrapolate || gpu_->SupportsJustInTime());
+}
+
+bool FrameGenPresenter::ContinuousDynamicLocked() const {
+    return jit_ && DynamicLocked() && settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate &&
+           continuous_dynamic_;
+}
+
+XrDuration FrameGenPresenter::ContinuousSnapNs(XrDuration period) {
+    if (period <= 0) {
+        return 0;
+    }
+    return std::min<XrDuration>(period / 8, 1'500'000);
 }
 
 std::uint32_t FrameGenPresenter::DynamicSlotsLocked() const {
@@ -3679,7 +3976,11 @@ void FrameGenPresenter::UpdateAutoLocked(Clock::time_point now, const std::optio
     input.own_ms = std::span<const double>(auto_busy_.data(), std::min(auto_busy_count_, auto_busy_.size()));
     input.pending_ms = std::span<const double>(auto_capture_pending_ms_.data(),
                                                std::min(auto_capture_pending_count_, auto_capture_pending_ms_.size()));
+    const std::uint32_t prev_mult = auto_.Multiplier();
     const FrameGenAutoController::Decision decision = auto_.OnFrame(input);
+    if (auto_.Multiplier() != prev_mult) {
+        ResetLeadFloorLocked(now);
+    }
     totals_.auto_left_no_projection += decision.left_no_projection ? 1 : 0;
     totals_.auto_left_pause += decision.left_pause ? 1 : 0;
     totals_.auto_left_swapchain += decision.left_swapchain ? 1 : 0;
@@ -3792,14 +4093,15 @@ void FrameGenPresenter::UpdateDynamicLocked(Clock::time_point now, XrDuration pe
         // and the retries met the same hold until the session ended. At
         // session start, presenting from the first frames, it never dropped.
         // The benefit guard waits meanwhile: halved, every window fails it.
-        if (halving_push_.count() > 0 && now - dynamic_engaged_at_ < halving_push_) {
+        const std::chrono::milliseconds push = HalvingPushLocked();
+        if (push.count() > 0 && now - dynamic_engaged_at_ < push) {
             if (!halving_push_logged_) {
                 halving_push_logged_ = true;
                 ++halving_pushes_;
                 if (logger_) {
                     logger_->Info("Frame Generation (dynamic): the runtime holds frames to half rate; it keeps "
                                   "presenting at full rate for up to " +
-                                  Number(std::chrono::duration<double>(halving_push_).count(), 0) +
+                                  Number(std::chrono::duration<double>(push).count(), 0) +
                                   " s of the engagement so the runtime can return to full rate.");
                 }
             }
@@ -4041,6 +4343,7 @@ void FrameGenPresenter::DynamicReenableLocked(Clock::time_point now) {
 }
 
 void FrameGenPresenter::AutoReenableLocked() {
+    source_budget_.Configure(source_budget_.Limit());
     // Turned off and on: Auto starts fresh (FrameGenAutoController::
     // Reenable). DynamicReenableLocked, called beside this, clears the
     // cadence and lets the change settle. The video memory ceiling and its
@@ -4148,6 +4451,10 @@ void FrameGenPresenter::PauseLocked(const std::string& reason) {
         return;
     }
     SetStateLocked(FrameGenState::kPaused, reason);
+    // Frames pass straight through from here, told the runtime's own time:
+    // dampening ramps in again once frames are generated again. The frames
+    // in flight keep the pose times they were given.
+    dampening_strength_ = 0.0;
     paused_at_ = last_pause_at_ = Clock::now();
     healthy_streak_ = 0;
 }
@@ -4618,7 +4925,19 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
         superseded = SupersedeOwnFramesLocked();
         if (!compositor_running_ && compositor_.joinable()) {
             // The presenter thread stopped itself after a runtime error.
-            StopCompositorLocked(lock);
+            if (!StopCompositorLocked(lock, TeardownWait())) {
+                AbandonPresenterLocked();
+            }
+        }
+        if (PresenterOwnsRuntimeLocked()) {
+            // An abandoned presenter thread is still active inside the runtime:
+            // wait boundedly so late recovery wakes immediately without spinning
+            // the application at 100% CPU, and never issue a concurrent inline
+            // xrWaitFrame while it remains inside the runtime.
+            slot_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] { return !PresenterOwnsRuntimeLocked(); });
+            if (PresenterOwnsRuntimeLocked()) {
+                return ReturnAbandonedWaitLocked(state);
+            }
         }
         const bool inline_engaged = std::any_of(frames_.begin(), frames_.end(), [](const PendingFrame& frame) {
             return frame.engaged && !frame.demoted;
@@ -4638,10 +4957,19 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
                 // The presenter thread stopped (or is stopping) under this
                 // wait: its frames in flight go before the runtime is waited
                 // inline.
-                StopCompositorLocked(lock);
+                if (!StopCompositorLocked(lock, TeardownWait())) {
+                    AbandonPresenterLocked();
+                }
             }
         } else if (compositor_running_) {
             ExitThreadedLocked(lock);
+        }
+        // Centralized guard after every threaded-exit path (stall, settings
+        // disable/change, or StopCompositorLocked timeout): if the presenter
+        // thread was abandoned inside the runtime, never fall through to an
+        // inline runtime xrWaitFrame until that thread finishes and exits.
+        if (PresenterOwnsRuntimeLocked()) {
+            return ReturnAbandonedWaitLocked(state);
         }
     }
     bool engage = false;
@@ -4649,6 +4977,9 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
     std::uint64_t sequence = 0;
     {
         std::unique_lock lock(mutex_);
+        if (state && PresenterOwnsRuntimeLocked()) {
+            return ReturnAbandonedWaitLocked(state);
+        }
         MaybeRetryLocked();
         engage = WantsEngagementLocked();
         bool demoted = false;
@@ -4774,6 +5105,11 @@ XrResult FrameGenPresenter::WaitFrame(XrSession session, const XrFrameWaitInfo* 
     state->predictedDisplayTime = std::max(state->predictedDisplayTime, last_returned_time_ + 1);
     last_returned_time_ = state->predictedDisplayTime;
     frame.app_time = state->predictedDisplayTime;
+    // Engaged, the game is told the last of the cycle's refreshes, not the
+    // one the runtime just predicted (slot_time): that lead is what
+    // over-prediction dampening takes a share back from.
+    frame.pose_time = NotePoseTimeLocked(frame.app_time, frame.slot_time, frame.reported_period, frame.engaged,
+                                         frame.sequence);
     // Frames the application abandoned without an end never block a wait.
     while (!frames_.empty() && frames_.front().sequence + 4 < sequence) {
         NoteAbandonedLocked(frames_.front().begun ? 1 : 0);
@@ -4855,7 +5191,8 @@ XrResult FrameGenPresenter::BeginFrame(XrSession session, const XrFrameBeginInfo
 }
 
 XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* info, const FrameGenRuntimeCalls& calls,
-                                     const FrameGenQuadFrame* quad) {
+                                     const FrameGenQuadFrame* quad,
+                                     std::span<const FrameGenViewGeometry> rendered_views) {
     const auto entered = Clock::now();
     // Every return: how long the game's xrEndFrame was held here (after any
     // lock below is released).
@@ -4939,7 +5276,7 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
             }
         }
         if (threaded) {
-            return ThreadedEnd(session, *info, calls, *threaded, entered, quad);
+            return ThreadedEnd(session, *info, calls, *threaded, entered, quad, rendered_views);
         }
     }
     std::optional<PendingFrame> frame;
@@ -4986,12 +5323,23 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
         }
     }
     XrResult result = XR_SUCCESS;
+    // Serialize the inline pass-through RuntimeFrameOpenLocked check and
+    // RuntimeEnd against CompositorLoop's RuntimeBegin/RuntimeEnd (submit_mutex_
+    // before mutex_), so a 1 s startup timeout cannot begin/end a frame
+    // concurrently or leave presenter_frame_open_ for this call to close (1.2b).
+    std::unique_lock submit_lock(submit_mutex_, std::defer_lock);
+    if (!frame || !frame->engaged) {
+        submit_lock.lock();
+    }
     bool open;
     {
         std::scoped_lock lock(mutex_);
-        open = RuntimeFrameOpenLocked();
+        open = RuntimeFrameOpenLocked() && !presenter_frame_open_;
     }
     if (!open) {
+        if (submit_lock.owns_lock()) {
+            submit_lock.unlock();
+        }
         // No runtime frame is begun: forwarding would break the runtime's
         // frame order.
         std::scoped_lock lock(mutex_);
@@ -5010,6 +5358,9 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
     }
     if (!frame || !frame->engaged) {
         result = RuntimeEnd(calls, session, info, false);
+        if (submit_lock.owns_lock()) {
+            submit_lock.unlock();
+        }
         bool eligible;
         {
             std::scoped_lock lock(mutex_);
@@ -5043,13 +5394,13 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
                 }
             }
         }
-    } else if (frame->demoted || !frame->should_render || !renderable || pass_through) {
+    } else if (frame->demoted || !frame->should_render || !renderable || pass_through || (quad && quad->split_fallback)) {
         // Present in the one slot this frame still holds.
         result = SubmitAt(session, *info, frame->slot_time, calls);
         std::scoped_lock lock(mutex_);
         InvalidateContinuityLocked();
     } else {
-        result = RunCycle(session, *info, *frame, calls);
+        result = RunCycle(session, *info, *frame, calls, rendered_views);
     }
     {
         std::scoped_lock lock(mutex_);
@@ -5064,6 +5415,15 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
         ++totals_.app_frames;
         NoteRealEndLocked(now);
         totals_.non_renderable += renderable ? 0 : 1;
+        if (source_budget_.Held() &&
+            source_budget_.Passthrough(now, healthy_streak_ > 0 && (!frame || !frame->engaged) && user_enabled_ &&
+                                                configured_enabled_)) {
+            auto_.OnChange(now);
+            trace_.Record("q.budget", 0, 0, source_budget_.Limit().count());
+            if (logger_) {
+                logger_->Info("Frame Generation first-use budget: sustained recovery, retrying.");
+            }
+        }
         if (!frame || !frame->engaged) {
             NoteSubmissionLocked(true);
         }
@@ -5100,7 +5460,7 @@ XrResult FrameGenPresenter::EndFrame(XrSession session, const XrFrameEndInfo* in
                     ", pauses=" + std::to_string(totals_.pauses - start.pauses) + "/" + Number(pause_longest_ms_, 0) +
                     ", autoRetries=" + std::to_string(automatic_retries_) + "/" + std::to_string(retry_attempts_) +
                     ", gpuMs=" + Number(gpu_ms_, 2) + AutoSummaryLocked(start) + ClockSummaryLocked(start) +
-                    DynamicSummaryLocked() + QuadSummaryLocked(start) + ".");
+                    DynamicSummaryLocked() + QuadSummaryLocked(start) + PoseProbeTextLocked() + ".");
                 LogEngineSummaryLocked(seconds);
             }
             NewSummaryWindowLocked(now, standby);
@@ -5129,8 +5489,12 @@ void FrameGenPresenter::NoteRuntimePeriodLocked(XrDuration period, Clock::time_p
     // About the refresh period or shorter: the refresh period, at once (no
     // runtime reports less than the refresh period it holds frames to).
     if (refresh_period_ <= 0 || period <= refresh_period_ + refresh_period_ / 20) {
+        const bool changed = refresh_period_ > 0 && std::llabs(period - refresh_period_) > refresh_period_ / 20;
         refresh_period_ = period;
         refresh_candidate_.reset();
+        if (changed) {
+            ResetRuntimeEndHoldLocked();
+        }
         return;
     }
     // About `from` to five times `base`.
@@ -5161,12 +5525,15 @@ void FrameGenPresenter::NoteRuntimePeriodLocked(XrDuration period, Clock::time_p
     } else if (now - refresh_candidate_->second >= kRefreshChangeAfter) {
         refresh_period_ = refresh_candidate_->first;
         refresh_candidate_.reset();
+        ResetRuntimeEndHoldLocked();
     }
 }
 
 bool FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock::time_point returned,
                                                  XrTime display_time, XrDuration period, bool presenter) {
     // Each source is measured from its own waits: a switch starts over.
+    const Clock::duration end_total = std::exchange(halving_end_total_since_wait_, Clock::duration::zero());
+    const Clock::duration end_call = std::exchange(halving_end_call_since_wait_, Clock::duration::zero());
     const std::optional<HalvingWait> previous = halving_last_;
     halving_last_ = HalvingWait{returned, display_time, presenter};
     if (!previous || previous->presenter != presenter) {
@@ -5194,25 +5561,48 @@ bool FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
     // once for a display time on the grid, it says nothing: a runtime
     // holding frames releases a caller that comes just before its held
     // refresh that way, and may let one that comes after it go at once.
+    // On end-paced runtimes (e.g. VDXR defer_frame_wait=1), xrWaitFrame
+    // returns immediately while xrEndFrame blocks until the refresh barrier:
+    // subtract RuntimeEnd's own elapsed time from the inter-wait gap so the
+    // presenter is not mistaken for a late caller, and measure inter-completion
+    // cadence across refreshes when RuntimeEnd actually held the frame.
     const auto refreshes = [&](XrDuration duration) {
         return static_cast<std::uint32_t>(std::min<XrDuration>((duration + refresh / 2) / refresh, 64));
     };
     const XrDuration step = display_time - previous->display_time;
     const bool reported = period >= refresh + refresh / 2;
-    const std::uint32_t held = reported ? refreshes(period) : refreshes(step);
     const auto waited = returned - called;
-    const bool blocked = waited >= std::chrono::nanoseconds(refresh / 2);
+    const auto immediate_limit =
+        std::max<std::chrono::nanoseconds>(std::chrono::milliseconds(1), std::chrono::nanoseconds(refresh / 10));
+    const bool wait_immediate = waited < immediate_limit;
+    const bool wait_blocked = waited >= std::chrono::nanoseconds(refresh / 2);
+    const Clock::duration raw_gap =
+        called > previous->returned ? called - previous->returned : Clock::duration::zero();
+    const XrDuration past = step % refresh;
+    const bool off_grid = std::min(past, refresh - past) > refresh / 20;
+    const bool echoed_late =
+        reported && off_grid && wait_immediate && raw_gap >= std::chrono::nanoseconds(refresh * 3 / 4);
+    const bool end_paced_blocked =
+        presenter && wait_immediate && !echoed_late && !runtime_end_fixed_cost_ &&
+        end_total >= std::chrono::nanoseconds(refresh / 2) &&
+        (end_call >= std::chrono::nanoseconds(refresh / 2) || runtime_end_barrier_confirmed_);
+    const Clock::duration caller_gap =
+        end_paced_blocked ? (raw_gap > end_total ? raw_gap - end_total : Clock::duration::zero()) : raw_gap;
+    std::uint32_t held = reported ? refreshes(period) : refreshes(step);
+    const bool blocked = wait_blocked || end_paced_blocked;
+    if (end_paced_blocked && caller_gap < std::chrono::nanoseconds(refresh * 3 / 4)) {
+        const auto wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(returned - previous->returned).count();
+        if (wall_ns >= refresh + refresh / 2) {
+            held = std::max(held, refreshes(wall_ns));
+        }
+    }
     bool halved = held >= 2;
     bool echoed = false; // the period reported only echoes the caller's own interval
-    if (halved && called - previous->returned >= std::chrono::nanoseconds(refresh * 3 / 4)) {
-        const XrDuration past = step % refresh;
-        const bool off_grid = std::min(past, refresh - past) > refresh / 20;
-        if (reported && off_grid &&
-            waited < std::max<std::chrono::nanoseconds>(std::chrono::milliseconds(1),
-                                                        std::chrono::nanoseconds(refresh / 10))) {
-            halved = false;
-            echoed = true;
-        } else if (!reported || !blocked) {
+    if (echoed_late) {
+        halved = false;
+        echoed = true;
+    } else if (halved && caller_gap >= std::chrono::nanoseconds(refresh * 3 / 4)) {
+        if (!reported || !blocked) {
             return false;
         }
     }
@@ -5238,11 +5628,21 @@ bool FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
     if (returned - halving_since_ < window || static_cast<XrDuration>(total) * 8 * refresh < window.count()) {
         return echoed;
     }
-    const auto count = static_cast<std::size_t>(std::count_if(
-        halving_samples_.begin(), halving_samples_.end(), [](const HalvingSample& sample) { return sample.held >= 2; }));
-    // Three quarters of the window's waits halved report it, a quarter or
-    // fewer clear it: an occasional missed refresh does neither.
-    if (presenter && count * 4 >= total * 3) {
+    std::size_t count = 0;
+    std::uint64_t total_refreshes = 0;
+    std::uint64_t halved_refreshes = 0;
+    for (const HalvingSample& sample : halving_samples_) {
+        total_refreshes += sample.held;
+        if (sample.held >= 2) {
+            ++count;
+            halved_refreshes += sample.held;
+        }
+    }
+    // Three quarters of the window's refreshes spent halved report it, a
+    // quarter or fewer clear it: weighting by refreshes avoids under-counting
+    // half-rate waits (which arrive at half the rate of full-rate waits), while
+    // an occasional missed refresh does neither.
+    if (presenter && halved_refreshes * 4 >= total_refreshes * 3) {
         halving_confirmed_at_ = returned;
         runtime_halving_ = true;
         if (logger_ && !logged_runtime_halving_) {
@@ -5269,17 +5669,21 @@ bool FrameGenPresenter::NoteRuntimeHalvingLocked(Clock::time_point called, Clock
                           " refresh at " + hz + " for " +
                           Number(std::chrono::duration<double>(halving_window_).count(), 0) + " s (" + evidence +
                           "). Settings that can do this: SteamVR's Motion Smoothing (Settings > Video), and the "
-                          "game's Motion Smoothing and Throttling Behavior in SteamVR's Per-Application Video "
-                          "Settings; Pimax Play's Smart Smoothing and Lock Frame Rate to Half Refresh Rate (Device "
-                          "settings > Frame rate); Virtual Desktop's SSW; Meta's ASW. Check the ones your runtime "
-                          "and headset use, and keep the runtime at full refresh for games that use Frame "
-                          "Generation.");
+                          "game's Motion Smoothing and Throttling Behavior / frame rate cap in SteamVR's "
+                          "Per-Application Video Settings; Pimax Play's Smart Smoothing and Lock Frame Rate to Half "
+                          "Refresh Rate (Device settings > Frame rate); Virtual Desktop's SSW; Meta's ASW. Check the "
+                          "ones your runtime and headset use, and keep the runtime at full refresh for games that use "
+                          "Frame Generation.");
         }
-    } else if (runtime_halving_ && count * 4 <= total) {
+    } else if (runtime_halving_ && halved_refreshes * 4 <= total_refreshes) {
         runtime_halving_ = false;
         halving_confirmed_at_.reset();
     }
     return echoed;
+}
+
+bool FrameGenPresenter::PhaseFreshLocked(Clock::time_point now) const {
+    return phase_wall_ != Clock::time_point{} && now >= phase_wall_ && now - phase_wall_ <= kPhaseMaxAge;
 }
 
 void FrameGenPresenter::NotePhaseLocked(Clock::time_point called, Clock::time_point returned, XrTime display_time,
@@ -5291,6 +5695,11 @@ void FrameGenPresenter::NotePhaseLocked(Clock::time_point called, Clock::time_po
     if (period > 0 && returned - called >= blocked) {
         phase_wall_ = returned;
         phase_xr_ = display_time;
+        phase_echoed_ = false;
+    } else if (phase_wall_ != Clock::time_point{} &&
+               (returned < phase_wall_ || returned - phase_wall_ > kPhaseMaxAge)) {
+        phase_wall_ = {};
+        phase_xr_ = 0;
         phase_echoed_ = false;
     }
 }
@@ -5339,6 +5748,13 @@ void FrameGenPresenter::NoteRuntimeClockLocked(Clock::time_point returned, XrTim
             clock_steady_waits_ = 0;
             clock_gap_ = ahead ? wall : 0;
             clock_ahead_ = ahead ? offset - clock_offset_ceiling_ : 0;
+            if (back && display_time < last_returned_time_) {
+                // Runtime display clock jumped backwards: clear our monotonic
+                // floor immediately so pass-through frames resync cleanly
+                // instead of stalling at last_returned_time_ + 1 ns.
+                last_returned_time_ = 0;
+                last_target_time_ = 0;
+            }
             ++totals_.clock_displacements;
             clock_displacement_logged_ = logger_ && logged_clock_displacements_ < kLoggedPauses;
             if (clock_displacement_logged_) {
@@ -5377,6 +5793,10 @@ void FrameGenPresenter::NoteRuntimeClockLocked(Clock::time_point returned, XrTim
     if (back || clock_stalled_waits_ >= kClockStalledWaits) {
         ++totals_.clock_unsteady_waits;
         clock_steady_waits_ = 0;
+        if (back && display_time < last_returned_time_) {
+            last_returned_time_ = 0;
+            last_target_time_ = 0;
+        }
         return;
     }
     if (!with_time) {
@@ -5393,6 +5813,13 @@ void FrameGenPresenter::NoteRuntimeClockLocked(Clock::time_point returned, XrTim
         // The ceiling is taken anew from here.
         clock_offset_ceiling_ = offset;
         clock_warmup_waits_ = 0;
+        if (display_time < last_returned_time_) {
+            // Runtime display clock recovered behind our previous high-water
+            // mark (e.g. backward jump or return after forward displacement):
+            // clear the floor so display times do not stall at +1 ns.
+            last_returned_time_ = 0;
+            last_target_time_ = 0;
+        }
         // Engaging again is a change too: its first frames carry its cost
         // and say nothing about the game (velocity7 on Virtual Desktop,
         // 2026-10-14: Auto went 3x -> 4x in the second the clock recovered).
@@ -5547,7 +5974,8 @@ XrResult FrameGenPresenter::NextSlot(XrSession session, const FrameGenRuntimeCal
 }
 
 XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& info, const PendingFrame& frame,
-                                     const FrameGenRuntimeCalls& calls) {
+                                     const FrameGenRuntimeCalls& calls,
+                                     std::span<const FrameGenViewGeometry> rendered_views) {
     std::uint32_t projection_index = 0;
     const XrCompositionLayerProjection& projection = *FindProjection(info, &projection_index);
     const std::uint32_t generated = std::max(2u, frame.multiplier) - 1;
@@ -5560,6 +5988,7 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
     {
         std::scoped_lock lock(mutex_);
         mode = settings_.synthesis_mode;
+        QueuePoseProbeLocked(projection, newest_time, frame);
         previous_time = last_real_.display_time;
         continuous = last_real_.valid && last_real_.sequence + 1 == frame.sequence && newest_time > previous_time &&
                      newest_time - previous_time <= period * static_cast<XrDuration>(kMaxMultiplier + 2);
@@ -5614,7 +6043,8 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
             const XrTime target = frame.slot_time + period * static_cast<XrDuration>(slot);
             fractions.push_back(continuous ? FrameGenFraction(mode, previous_time, newest_time, target) : 1.0f);
         }
-        interpolated_ready = Generate(projection, frame, mode, fractions, interpolated, interpolated_exact);
+        interpolated_ready = Generate(projection, frame, mode, fractions, interpolated, interpolated_exact,
+                                      true, nullptr, nullptr, rendered_views);
     }
     bool generated_ok = interpolated_ready;
 
@@ -5670,6 +6100,11 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
             content.layers = nullptr;
             distinct = false;
         }
+        if (slot == generated) {
+            // The real frame's own refresh: where the runtime puts the head
+            // for it now, against the pose the game rendered (the pose probe).
+            ResolvePoseProbes(session, time, period);
+        }
         const XrResult result = RuntimeEnd(calls, session, &content, true);
         std::scoped_lock lock(mutex_);
         NoteSubmissionLocked(distinct, moved);
@@ -5690,7 +6125,7 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
         }
         std::vector<std::vector<XrCompositionLayerProjectionView>> sets;
         std::vector<std::uint8_t> exact;
-        const bool ok = Generate(projection, frame, mode, fractions, sets, exact);
+        const bool ok = Generate(projection, frame, mode, fractions, sets, exact, true, nullptr, nullptr, rendered_views);
         generated_ok = ok;
         std::scoped_lock lock(mutex_);
         extrapolated_.valid = ok;
@@ -5703,7 +6138,7 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
     // A frame that did not reach the GPU history (not captured, or failed) is
     // not the previous frame of the next one: its interval and eye motion
     // would be measured against a different pair than the flow.
-    if (generated_ok) RecordReal(projection, newest_time, frame.sequence);
+    if (generated_ok) RecordReal(projection, newest_time, frame.sequence, frame.pose_time, rendered_views);
     std::scoped_lock lock(mutex_);
     if (!generated_ok) InvalidateContinuityLocked();
     consecutive_demotions_ = 0;
@@ -5711,7 +6146,8 @@ XrResult FrameGenPresenter::RunCycle(XrSession session, const XrFrameEndInfo& in
 }
 
 void FrameGenPresenter::RecordReal(const XrCompositionLayerProjection& projection, XrTime display_time,
-                                   std::uint64_t sequence) {
+                                   std::uint64_t sequence, XrTime pose_time,
+                                   std::span<const FrameGenViewGeometry> rendered_views) {
     std::scoped_lock lock(mutex_);
     last_real_.interval = last_real_.valid && last_real_.sequence + 1 == sequence && display_time > last_real_.display_time
                               ? display_time - last_real_.display_time
@@ -5719,25 +6155,32 @@ void FrameGenPresenter::RecordReal(const XrCompositionLayerProjection& projectio
     // The frame it follows, for predictors that look two intervals back.
     last_real_.before_positions.clear();
     last_real_.before_time = 0;
+    last_real_.before_pose_time = 0;
     if (last_real_.interval > 0) {
         last_real_.before_time = last_real_.display_time;
+        last_real_.before_pose_time = last_real_.pose_time;
         for (const ViewRecord& view : last_real_.views) last_real_.before_positions.push_back(view.geometry.position);
     }
     last_real_.valid = true;
     last_real_.sequence = last_real_.generated_sequence = sequence;
     last_real_.display_time = display_time;
+    last_real_.pose_time = pose_time;
     last_real_.space = projection.space;
     last_real_.views.clear();
     for (std::uint32_t i = 0; i < projection.viewCount; ++i) {
-        last_real_.views.push_back({Extent(projection.views[i]), Geometry(projection.views[i])});
+        last_real_.views.push_back({Extent(projection.views[i]), ViewGeometry(projection, rendered_views, i)});
     }
 }
 
 std::vector<std::array<float, 3>> FrameGenPresenter::EyeShiftsLocked(const XrCompositionLayerProjection& projection,
                                                                      XrTime newest_time, FrameGenSynthesisMode mode,
-                                                                     bool predicted) const {
+                                                                     bool predicted, XrTime newest_pose_time,
+                                                                     std::span<const FrameGenViewGeometry> rendered_views) const {
     std::vector<std::array<float, 3>> shifts(projection.viewCount, {0.0f, 0.0f, 0.0f});
-    const double seconds = static_cast<double>(newest_time - last_real_.display_time) / 1e9;
+    // The time the eyes took to move from the previous frame's to this
+    // one's: between the times they were located at.
+    const double seconds = EyeSecondsLocked(newest_time, newest_pose_time);
+    const bool pose_times = newest_pose_time > 0 && last_real_.pose_time > 0 && last_real_.before_pose_time > 0;
     if (!last_real_.valid || seconds <= 0.0 || last_real_.views.size() != projection.viewCount) {
         return shifts;
     }
@@ -5755,32 +6198,37 @@ std::vector<std::array<float, 3>> FrameGenPresenter::EyeShiftsLocked(const XrCom
     const bool before = last_real_.before_time > 0 && last_real_.before_time < last_real_.display_time &&
                         last_real_.before_positions.size() == projection.viewCount;
     for (std::uint32_t i = 0; i < projection.viewCount; ++i) {
-        const XrPosef& pose = projection.views[i].pose;
+        const FrameGenViewGeometry newest = ViewGeometry(projection, rendered_views, i);
         const std::array<float, 3>& previous = last_real_.views[i].geometry.position;
-        std::array<double, 3> delta{pose.position.x - previous[0], pose.position.y - previous[1],
-                                    pose.position.z - previous[2]};
+        std::array<double, 3> delta{newest.position[0] - previous[0], newest.position[1] - previous[1],
+                                    newest.position[2] - previous[2]};
         if (predicting) {
             std::array<FrameGenEyeSample, 3> samples;
             std::size_t count = 0;
             if (before) {
                 const std::array<float, 3>& p = last_real_.before_positions[i];
-                samples[count++] = {-static_cast<double>(newest_time - last_real_.before_time) / 1e9,
+                samples[count++] = {pose_times
+                                        ? -static_cast<double>(newest_pose_time - last_real_.before_pose_time) / 1e9
+                                        : -static_cast<double>(newest_time - last_real_.before_time) / 1e9,
                                     {p[0], p[1], p[2]}};
             }
             samples[count++] = {-seconds,
                                 {previous[0], previous[1], previous[2]},
                                 last_real_.views[i].geometry.orientation};
             samples[count++] = {0.0,
-                                {pose.position.x, pose.position.y, pose.position.z},
-                                {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w}};
+                                {newest.position[0], newest.position[1], newest.position[2]},
+                                newest.orientation};
             if (const auto eye = FrameGenPredictEye(eye_prediction_, samples.data(), count, seconds)) {
-                delta = {(*eye)[0] - pose.position.x, (*eye)[1] - pose.position.y, (*eye)[2] - pose.position.z};
+                delta = {(*eye)[0] - newest.position[0], (*eye)[1] - newest.position[1],
+                         (*eye)[2] - newest.position[2]};
             }
         }
         // Into the eye's own view space at the newest frame: the same
         // movement in the view the game rendered, whatever it did to the
         // world around it.
-        const std::array<double, 3> local = RotateInverse(pose.orientation, delta);
+        const XrQuaternionf newest_orientation{newest.orientation[0], newest.orientation[1], newest.orientation[2],
+                                               newest.orientation[3]};
+        const std::array<double, 3> local = RotateInverse(newest_orientation, delta);
         const double length = std::sqrt(local[0] * local[0] + local[1] * local[1] + local[2] * local[2]);
         if (std::isfinite(length) && length < kMaxEyeSpeed * seconds) {
             shifts[i] = {static_cast<float>(sign * local[0]), static_cast<float>(sign * local[1]),
@@ -5791,16 +6239,18 @@ std::vector<std::array<float, 3>> FrameGenPresenter::EyeShiftsLocked(const XrCom
 }
 
 void FrameGenPresenter::NoteEyeMovementLocked(const XrCompositionLayerProjection& projection,
-                                              const PendingFrame& frame) {
-    const double seconds = static_cast<double>(frame.app_time - last_real_.display_time) / 1e9;
+                                              const PendingFrame& frame,
+                                              std::span<const FrameGenViewGeometry> rendered_views) {
+    const double seconds = EyeSecondsLocked(frame.app_time, frame.pose_time);
     if (projection.viewCount == 0 || last_real_.views.empty() || seconds <= 0.0) {
         eye_velocity_.reset();
         eye_history_.clear();
         return;
     }
-    const XrVector3f& now = projection.views[0].pose.position;
+    const FrameGenViewGeometry newest = ViewGeometry(projection, rendered_views, 0);
     const std::array<float, 3>& before = last_real_.views[0].geometry.position;
-    const std::array<double, 3> moved{now.x - before[0], now.y - before[1], now.z - before[2]};
+    const std::array<double, 3> moved{newest.position[0] - before[0], newest.position[1] - before[1],
+                                      newest.position[2] - before[2]};
     const double length = std::sqrt(moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2]);
     if (eye_velocity_ && eye_velocity_sequence_ + 1 == frame.sequence && length < kMaxEyeSpeed * seconds) {
         const std::array<double, 3>& velocity = *eye_velocity_;
@@ -5815,10 +6265,9 @@ void FrameGenPresenter::NoteEyeMovementLocked(const XrCompositionLayerProjection
     // Research (VECTORXR_FRAMEGEN_SYNTH_EYE): each candidate predictor's
     // miss, from the three real frames before this one (seconds before it,
     // each at its own display time) to its eye, over the same frames for all.
-    const XrPosef& pose = projection.views[0].pose;
     const FrameGenEyeSample sample{0.0,
-                                   {pose.position.x, pose.position.y, pose.position.z},
-                                   {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w}};
+                                   {newest.position[0], newest.position[1], newest.position[2]},
+                                   newest.orientation};
     if (!(length < kMaxEyeSpeed * seconds)) {
         eye_history_.clear(); // a tracking glitch: measured again from this frame on
     } else if (eye_history_.empty() || eye_history_sequence_ + 1 != frame.sequence) {
@@ -5844,6 +6293,192 @@ void FrameGenPresenter::NoteEyeMovementLocked(const XrCompositionLayerProjection
     }
     eye_history_.push_back(sample);
     eye_history_sequence_ = frame.sequence;
+}
+
+double FrameGenPresenter::EyeSecondsLocked(XrTime newest_time, XrTime newest_pose_time) const {
+    if (newest_pose_time > 0 && last_real_.pose_time > 0) {
+        return static_cast<double>(newest_pose_time - last_real_.pose_time) / 1e9;
+    }
+    return static_cast<double>(newest_time - last_real_.display_time) / 1e9;
+}
+
+XrTime FrameGenPresenter::PoseTimeFor(XrTime time) const {
+    if (!pose_times_shift_.load(std::memory_order_acquire)) {
+        return time;
+    }
+    std::scoped_lock lock(pose_times_mutex_);
+    return pose_times_.For(time);
+}
+
+void FrameGenPresenter::ClearPoseTimesLocked() {
+    dampening_strength_ = 0.0;
+    dampening_last_ms_ = 0.0;
+    last_pose_time_ = 0;
+    std::scoped_lock lock(pose_times_mutex_);
+    pose_times_.Clear();
+    pose_times_shift_.store(false, std::memory_order_release);
+}
+
+XrTime FrameGenPresenter::NotePoseTimeLocked(XrTime app_time, XrTime /*native_time*/, XrDuration /*reported_period*/,
+                                             bool /*engaged*/, std::uint64_t /*id*/) {
+    dampening_strength_ = 0.0;
+    dampening_last_ms_ = 0.0;
+    last_pose_time_ = app_time;
+    return app_time;
+}
+
+void FrameGenPresenter::QueuePoseProbeLocked(const XrCompositionLayerProjection& projection, XrTime slot_time,
+                                             const PendingFrame& frame) {
+    if (!PoseProbeWantedLocked() || pose_probe_stopped_ || !xr_.locate_views || projection.viewCount == 0 ||
+        !projection.views || projection.space == XR_NULL_HANDLE || slot_time <= 0) {
+        return;
+    }
+    PoseProbeFrame kept;
+    kept.sequence = frame.sequence;
+    kept.slot_time = slot_time;
+    kept.app_time = frame.app_time;
+    kept.pose_time = frame.pose_time > 0 ? frame.pose_time : frame.app_time;
+    kept.space = projection.space;
+    kept.rendered = projection.views[0].pose;
+    // In the order of their refreshes.
+    const auto after = std::find_if(pose_probe_pending_.begin(), pose_probe_pending_.end(),
+                                    [&](const PoseProbeFrame& other) { return other.slot_time > slot_time; });
+    pose_probe_pending_.insert(after, kept);
+    while (pose_probe_pending_.size() > kPoseProbePending) {
+        pose_probe_pending_.pop_front();
+        ++pose_probe_window_.missed;
+    }
+    pose_probe_waiting_.store(true, std::memory_order_release);
+}
+
+bool FrameGenPresenter::PoseProbeWantedLocked() const {
+    return pose_probe_ && (pose_probe_forced_ || trace_.Enabled());
+}
+
+void FrameGenPresenter::ResolvePoseProbes(XrSession session, XrTime slot_time, XrDuration period) {
+    if (!pose_probe_waiting_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Under submit_mutex_ a kept frame's space cannot go (ForgetSpace holds
+    // it and drops the frame). Never waited for: a refresh is not held up
+    // for a statistic.
+    std::unique_lock submit(submit_mutex_, std::try_to_lock);
+    std::vector<PoseProbeFrame> due;
+    PFN_xrLocateViews locate = nullptr;
+    XrViewConfigurationType configuration = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    {
+        std::scoped_lock lock(mutex_);
+        const XrDuration half = std::max<XrDuration>(period, 1) / 2;
+        const bool asking = submit.owns_lock() && PoseProbeWantedLocked() && !pose_probe_stopped_ && xr_.locate_views != nullptr;
+        while (!pose_probe_pending_.empty() && pose_probe_pending_.front().slot_time <= slot_time + half) {
+            const PoseProbeFrame frame = pose_probe_pending_.front();
+            pose_probe_pending_.pop_front();
+            if (!asking || slot_time - frame.slot_time > kPoseProbeLate) {
+                ++pose_probe_window_.missed;
+                pose_probe_meter_.Break();
+                continue;
+            }
+            due.push_back(frame);
+        }
+        pose_probe_waiting_.store(!pose_probe_pending_.empty(), std::memory_order_release);
+        locate = xr_.locate_views;
+        configuration = runtime_view_configuration_;
+    }
+    for (const PoseProbeFrame& frame : due) {
+        std::array<XrView, 4> located{};
+        for (XrView& view : located) {
+            view = {XR_TYPE_VIEW};
+        }
+        XrViewState state{XR_TYPE_VIEW_STATE};
+        std::uint32_t count = 0;
+        XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};
+        info.viewConfigurationType = configuration;
+        info.displayTime = frame.slot_time;
+        info.space = frame.space;
+        const std::uint32_t capacity =
+            configuration == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET ? 4u : 2u;
+        const auto entered = Clock::now();
+        XrResult result = XR_ERROR_RUNTIME_FAILURE;
+        {
+            const PresenterCall call(*this, "xrLocateViews");
+            result = locate(session, &info, &state, capacity, &count, located.data());
+        }
+        const double call_ms = Milliseconds(Clock::now() - entered);
+        std::scoped_lock lock(mutex_);
+        PoseProbeWindow& window = pose_probe_window_;
+        ++window.calls;
+        window.call_ms_sum += call_ms;
+        window.call_ms_max = std::max(window.call_ms_max, call_ms);
+        if (call_ms > kEyeProbeSlowMs) {
+            ++window.slow;
+            pose_probe_meter_.Break();
+            if (++pose_probe_slow_calls_ >= kEyeProbeSlowStop && !pose_probe_stopped_) {
+                pose_probe_stopped_ = true;
+                pose_probe_pending_.clear();
+                pose_probe_waiting_.store(false, std::memory_order_release);
+                if (logger_) {
+                    logger_->Info("Frame Generation's pose probe stops for the session: " +
+                                  std::to_string(pose_probe_slow_calls_) +
+                                  " of the runtime's locates took longer than " + Number(kEyeProbeSlowMs, 0) +
+                                  " ms (the last " + Number(call_ms, 1) + " ms).");
+                }
+            }
+            continue;
+        }
+        constexpr XrViewStateFlags kTracked = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
+                                              XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+        const XrPosef& at = located[0].pose;
+        if (XR_FAILED(result) || count == 0 || (state.viewStateFlags & kTracked) != kTracked ||
+            !std::isfinite(at.position.x) || !std::isfinite(at.position.y) || !std::isfinite(at.position.z) ||
+            !std::isfinite(at.orientation.w)) {
+            ++window.failed;
+            pose_probe_meter_.Break();
+            continue;
+        }
+        const auto pose = [](const XrPosef& from) {
+            return FrameGenHeadPose{{from.position.x, from.position.y, from.position.z},
+                                    {from.orientation.x, from.orientation.y, from.orientation.z, from.orientation.w}};
+        };
+        const bool continuous = pose_probe_last_sequence_ + 1 == frame.sequence &&
+                                pose_probe_last_space_ == frame.space && frame.slot_time > pose_probe_last_time_ &&
+                                frame.slot_time - pose_probe_last_time_ <= PauseLimitLocked();
+        pose_probe_last_sequence_ = frame.sequence;
+        pose_probe_last_space_ = frame.space;
+        pose_probe_last_time_ = frame.slot_time;
+        const FrameGenPredictionError error =
+            pose_probe_meter_.Add(frame.slot_time, pose(frame.rendered), pose(at), continuous);
+        if (trace_.Enabled()) {
+            // The refresh, the display time told, the time its head was
+            // located at, then micro-degrees and micrometres: the error, and
+            // its part along the head's turn (positive: overshoot).
+            trace_.Record("pose", frame.sequence, frame.slot_time, frame.app_time, frame.pose_time,
+                          std::llround(error.degrees * 1e6), std::llround(error.millimeters * 1e3),
+                          std::llround(error.ahead_degrees.value_or(0.0) * 1e6));
+            trace_.Record("pose.x", frame.sequence, std::llround(error.ahead_millimeters.value_or(0.0) * 1e3),
+                          std::llround(error.jitter_degrees.value_or(0.0) * 1e6),
+                          std::llround(error.jitter_millimeters.value_or(0.0) * 1e3),
+                          (error.ahead_degrees ? 1 : 0) | (error.ahead_millimeters ? 2 : 0) |
+                              (error.jitter_degrees ? 4 : 0),
+                          std::llround(dampening_strength_ * 1e6));
+            trace_.RecordPose("pose.r", frame.sequence, frame.rendered);
+            trace_.RecordPose("pose.l", frame.sequence, at);
+        }
+    }
+}
+
+std::string FrameGenPresenter::PoseProbeTextLocked() const {
+    const PoseProbeWindow& window = pose_probe_window_;
+    // Not asking and nothing asked in this window: none of its fields.
+    if (!pose_probe_ || !xr_.locate_views ||
+        (!PoseProbeWantedLocked() && window.calls == 0 && window.missed == 0)) {
+        return {};
+    }
+    return pose_probe_meter_.Text() + ", poseLocate=calls:" + std::to_string(window.calls) + "/failed:" +
+           std::to_string(window.failed) + "/slow:" + std::to_string(window.slow) + "/missed:" +
+           std::to_string(window.missed) + (pose_probe_stopped_ ? "/stopped" : "") + ", poseLocateMs=" +
+           (window.calls ? EyeProbeMean(window.call_ms_sum, window.calls, 3) + "/" + Number(window.call_ms_max, 3)
+                         : std::string("-")) +
+           ", dampening=" + Number(100.0 * dampening_strength_, 0) + "%/" + Number(dampening_last_ms_, 1) + "ms";
 }
 
 void FrameGenPresenter::ProbeEyeLocate(XrSession session, const JitFrame& frame, bool ahead,
@@ -6067,8 +6702,14 @@ void FrameGenPresenter::NoteGpuTimingLocked(std::uint64_t submission, const Pend
                                             const std::optional<FrameGenGpuWindow>& window,
                                             const std::vector<FrameGenAnalysisTiming>& timings,
                                             Clock::time_point capture_pending_from, bool hardware_flow) {
+    if (submission && trace_queue_ && trace_.Enabled()) {
+        trace_.Record("q.due", submission, frame.sequence, frame.app_time, FrameGenTrace::Ns(capture_pending_from),
+                      FrameGenTrace::Ns(frame.real_due), FrameGenTrace::Ns(frame.generated_due), hardware_flow);
+    }
     if (submission && frame.real_due != Clock::time_point{} && frame.generated_due != Clock::time_point{}) {
-        gpu_due_.push_back({submission, frame.real_due, frame.generated_due, capture_pending_from, hardware_flow});
+        gpu_due_.push_back({submission, frame.real_due, frame.generated_due, capture_pending_from, frame.grant,
+                            frame.lead, frame.deadline_lead, frame.multiplier, frame.period, frame.moved_first, jit_,
+                            hardware_flow});
         while (gpu_due_.size() > 16) {
             gpu_due_.pop_front();
         }
@@ -6077,6 +6718,7 @@ void FrameGenPresenter::NoteGpuTimingLocked(std::uint64_t submission, const Pend
     // a few submissions late): when their newest capture ended against the
     // real frame's refresh, how long they ran, and whether motion was
     // measured before the frames moved by it were needed.
+    const auto now = Clock::now();
     for (const FrameGenAnalysisTiming& timing : timings) {
         const auto due = std::find_if(gpu_due_.begin(), gpu_due_.end(),
                                       [&](const GpuDue& entry) { return entry.submission == timing.submission; });
@@ -6099,13 +6741,34 @@ void FrameGenPresenter::NoteGpuTimingLocked(std::uint64_t submission, const Pend
         if (timing.start != Clock::time_point{} && timing.end != Clock::time_point{}) {
             AddSample(analysis_ms_, Milliseconds(timing.end - timing.start));
         }
+        double measure_lag_ms = 0.0;
         if (timing.capture_end != Clock::time_point{} && timing.end > timing.capture_end) {
-            const double lag = Milliseconds(timing.end - timing.capture_end);
-            analysis_lag_ms_ = analysis_lag_ms_ > 0.0 ? analysis_lag_ms_ * 0.9 + lag * 0.1 : lag;
-            AddSample(measure_lag_ms_, lag);
+            measure_lag_ms = Milliseconds(timing.end - timing.capture_end);
+            analysis_lag_ms_ = analysis_lag_ms_ > 0.0 ? analysis_lag_ms_ * 0.9 + measure_lag_ms * 0.1 : measure_lag_ms;
+            AddSample(measure_lag_ms_, measure_lag_ms);
         }
         if (timing.hardware_start != Clock::time_point{} && timing.hardware_end != Clock::time_point{}) {
-            AddSample(ofa_ms_, Milliseconds(timing.hardware_end - timing.hardware_start));
+            const double ofa_ms = Milliseconds(timing.hardware_end - timing.hardware_start);
+            AddSample(ofa_ms_, ofa_ms);
+            if (due->hardware_flow) {
+                hw_ofa_ms_.push_back(ofa_ms);
+                while (hw_ofa_ms_.size() > 16) hw_ofa_ms_.pop_front();
+                hw_measure_lag_ms_.push_back(measure_lag_ms > 0.0 ? measure_lag_ms : ofa_ms);
+                while (hw_measure_lag_ms_.size() > 16) hw_measure_lag_ms_.pop_front();
+            }
+        }
+        if (due->jit && timing.end != Clock::time_point{} && due->period > 0 &&
+            due->generated_due != Clock::time_point{}) {
+            const Clock::time_point req_end =
+                due->moved_first ? timing.end
+                                 : (timing.capture_end != Clock::time_point{} ? timing.capture_end : timing.end);
+            const Clock::time_point ready_tp = std::max(due->capture_pending_from, req_end);
+            const Clock::time_point target_due = due->moved_first ? due->generated_due : due->real_due;
+            const std::uint32_t scored_lead = due->deadline_lead ? due->deadline_lead : due->lead;
+            if (target_due != Clock::time_point{} && scored_lead > 0) {
+                NoteE4ReadySlackLocked(now, Milliseconds(target_due - ready_tp), scored_lead, due->multiplier,
+                                       due->period);
+            }
         }
         if (timing.end != Clock::time_point{}) {
             ++totals_.analyses_timed;
@@ -6150,7 +6813,8 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
                                  FrameGenSynthesisMode mode, const std::vector<float>& fractions,
                                  std::vector<std::vector<XrCompositionLayerProjectionView>>& sets,
                                  std::vector<std::uint8_t>& exact, bool release, Analysis* analyze,
-                                 const FrameGenComposition* composition) {
+                                 const FrameGenComposition* composition,
+                                 std::span<const FrameGenViewGeometry> rendered_views) {
     const auto capture_pending_from = Clock::now();
     const std::size_t count = analyze ? 0 : std::min(fractions.size(), kFrameGenMaxGenerated);
     if (count == 0 && !analyze) {
@@ -6207,6 +6871,10 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
         tuning.engine_cockpit = engine_cockpit_;
         tuning.engine_tint = engine_tint_;
         tuning.diagnostic = settings_.diagnostic_view;
+        // Only the eyes Frame Generation composes from quad views get the
+        // sharpening and the color from it: every other frame comes with
+        // both from the layer's own pass, which ran before this.
+        tuning.color = composition ? output_color_ : FrameGenColor{};
         tuning.flow_view_fine = flow_view_fine_;
         tuning.artifact_suppression = settings_.artifact_suppression;
         tuning.motion_limit_percent = settings_.motion_limit_percent;
@@ -6288,8 +6956,8 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
             // Just in time the movement is kept forward in time: frames are
             // written past the newest frame or before it as each refresh needs.
             shifts = EyeShiftsLocked(projection, frame.app_time, analyze ? FrameGenSynthesisMode::kExtrapolate : mode,
-                                     mode == FrameGenSynthesisMode::kExtrapolate);
-            NoteEyeMovementLocked(projection, frame);
+                                     mode == FrameGenSynthesisMode::kExtrapolate, frame.pose_time, rendered_views);
+            NoteEyeMovementLocked(projection, frame, rendered_views);
         }
         if (eye_probe_) {
             NoteEyeProbeRealLocked(projection, frame.app_time, frame.sequence);
@@ -6347,10 +7015,11 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
                 // images match it, and frames written later encode for it.
                 submission.request.output = OutputKindLocked(i, record->second.format).value_or(*kind);
             }
-            submission.request.newest = Geometry(view);
+            submission.request.newest = ViewGeometry(projection, rendered_views, i);
             submission.request.synthesize = continuous && last_real_.views[i].extent.width == submission.request.extent.width &&
                                             last_real_.views[i].extent.height == submission.request.extent.height;
-            submission.request.previous = submission.request.synthesize ? last_real_.views[i].geometry : Geometry(view);
+            submission.request.previous =
+                submission.request.synthesize ? last_real_.views[i].geometry : submission.request.newest;
             submission.request.temporal = true;
             submission.request.shift = shifts[i];
             if (i == 0) {
@@ -7123,6 +7792,7 @@ bool FrameGenPresenter::EnsureOutputs(const std::vector<OutputSpec>& specs, std:
             }
             std::vector<std::int64_t> candidates;
             XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            bool supports_composition = false;
             {
                 std::scoped_lock lock(mutex_);
                 candidates = gpu_->OutputFormats(kind);
@@ -7130,6 +7800,7 @@ bool FrameGenPresenter::EnsureOutputs(const std::vector<OutputSpec>& specs, std:
                     for (auto format : gpu_->OutputFormats(FrameGenOutputKind::kSrgb8)) candidates.push_back(format);
                 }
                 create.usageFlags = gpu_->OutputUsage();
+                supports_composition = gpu_->SupportsComposition();
             }
             std::int64_t format = 0;
             for (const auto candidate : candidates) {
@@ -7150,7 +7821,21 @@ bool FrameGenPresenter::EnsureOutputs(const std::vector<OutputSpec>& specs, std:
             create.faceCount = 1;
             create.arraySize = 1;
             create.mipCount = 1;
-            const XrResult result = xr_.create(session_, &create, &output.swapchain);
+            // Speculatively request UAV usage on composed output swapchains so
+            // D3D12 can run FG_PASS_COMPOSE_SHARPEN_CS (P2); retry without UAV
+            // if the runtime refuses it.
+            const bool try_uav = supports_composition &&
+                                 (create.usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) == 0 &&
+                                 ReadResearchSwitch("VECTORXR_FRAMEGEN_COMPOSE_CS") != "off";
+            if (try_uav) {
+                create.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
+            }
+            XrResult result = xr_.create(session_, &create, &output.swapchain);
+            if (XR_FAILED(result) && try_uav) {
+                create.usageFlags &= ~XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
+                output.swapchain = XR_NULL_HANDLE;
+                result = xr_.create(session_, &create, &output.swapchain);
+            }
             if (XR_FAILED(result)) {
                 output = {};
                 error = "output swapchain creation failed (" + std::to_string(result) + ")";
@@ -7656,8 +8341,57 @@ XrResult FrameGenPresenter::RuntimeWait(const FrameGenRuntimeCalls& calls, XrSes
         const double period_ms = state ? static_cast<double>(state->predictedDisplayPeriod) / 1e6 : 0.0;
         ++totals_.runtime_waits_timed;
         totals_.runtime_waits_blocked += call_ms >= std::max(1.0, period_ms / 10.0) ? 1 : 0;
+        const XrDuration wait_spacing_ns =
+            state && state->predictedDisplayPeriod > 0 ? SubmitSpacingLocked(state->predictedDisplayPeriod)
+                                                       : (last_period_ > 0 ? SubmitSpacingLocked(last_period_) : 0);
+        const double wait_period_ms = static_cast<double>(wait_spacing_ns) / 1e6;
+        last_runtime_wait_ms_ = call_ms;
+        if (wait_period_ms > 0.0) {
+            last_runtime_wait_immediate_ = call_ms < kEndWaitImmediateShare * wait_period_ms;
+            if (last_runtime_wait_immediate_) {
+                runtime_wait_blocking_streak_ = 0;
+            } else if (++runtime_wait_blocking_streak_ >= kEndFixedWorkSamples) {
+                ResetRuntimeEndHoldLocked();
+            }
+            if (call_ms >= 0.32 * wait_period_ms) {
+                if (++running_start_wait_paced_streak_ >= kEndFixedWorkSamples) {
+                    ResetRunningStartWindowLocked();
+                }
+            } else {
+                running_start_wait_paced_streak_ = 0;
+            }
+        }
     }
     return result;
+}
+
+void FrameGenPresenter::ResetRuntimeEndHoldLocked() {
+    runtime_end_block_ms_ = 0.0;
+    runtime_end_block_samples_ = 0;
+    runtime_end_warmup_ = 0;
+    runtime_end_window_.clear();
+    runtime_end_held_frames_ = 0;
+    runtime_end_held_without_shortening_ = 0;
+    runtime_end_shortened_samples_ = 0;
+    runtime_end_barrier_confirmed_ = false;
+    runtime_end_fixed_cost_ = false;
+    runtime_end_last_period_ns_ = 0;
+    runtime_end_margin_ms_ = 0.0;
+    runtime_end_return_.reset();
+    logged_runtime_end_hold_ = false;
+}
+
+void FrameGenPresenter::ResetRunningStartWindowLocked() {
+    running_start_end_ms_ = 0.0;
+    running_start_warmup_ = 0;
+    running_start_end_window_.clear();
+    running_start_window_ms_ = 0.0;
+    running_start_shortened_ = 0;
+    running_start_unshortened_ = 0;
+    running_start_wait_paced_streak_ = 0;
+    running_start_barrier_confirmed_ = false;
+    running_start_fixed_cost_ = false;
+    last_runtime_end_call_ms_ = 0.0;
 }
 
 XrResult FrameGenPresenter::RuntimeBegin(const FrameGenRuntimeCalls& calls, XrSession session,
@@ -7706,14 +8440,36 @@ XrResult FrameGenPresenter::RuntimeEnd(const FrameGenRuntimeCalls& calls, XrSess
     // slot instead, the runtime's next after its last return.
     std::optional<Clock::time_point> call_at;
     double period_ms = 0.0;
+    bool periodic_probe = false;
+    double running_start_gap_ms = 0.0;
     {
         std::scoped_lock lock(mutex_);
-        period_ms = static_cast<double>(last_period_) / 1e6;
-        if (runtime_end_hold_ && paced && period_ms > 0.0 && runtime_end_return_ &&
-            runtime_end_block_samples_ >= kEndPacedSamples &&
-            runtime_end_block_ms_ >= kEndPacedShare * period_ms &&
-            runtime_end_margin_ms_ < kEndMarginCeiling * period_ms) {
-            const auto period = std::chrono::nanoseconds(last_period_);
+        const XrDuration spacing_ns = last_period_ > 0 ? SubmitSpacingLocked(last_period_) : 0;
+        period_ms = static_cast<double>(spacing_ns) / 1e6;
+        if (spacing_ns > 0) {
+            if (runtime_end_last_period_ns_ > 0 &&
+                std::llabs(spacing_ns - runtime_end_last_period_ns_) > runtime_end_last_period_ns_ / 20) {
+                ResetRuntimeEndHoldLocked();
+                ResetRunningStartWindowLocked();
+            }
+            runtime_end_last_period_ns_ = spacing_ns;
+        }
+        const bool wait_immediate =
+            last_runtime_wait_ms_ && period_ms > 0.0 && *last_runtime_wait_ms_ < kEndWaitImmediateShare * period_ms;
+        const bool running_start_wait =
+            last_runtime_wait_ms_ && period_ms > 0.0 && *last_runtime_wait_ms_ < 0.32 * period_ms &&
+            (!wait_immediate || running_start_barrier_confirmed_);
+        const bool armed = runtime_end_hold_ && paced && period_ms > 0.0 && !runtime_end_fixed_cost_ &&
+                           wait_immediate && runtime_end_return_ &&
+                           runtime_end_block_samples_ >= kEndPacedSamples &&
+                           runtime_end_block_ms_ >= kEndPacedShare * period_ms &&
+                           runtime_end_margin_ms_ < kEndMarginCeiling * period_ms;
+        periodic_probe = armed && runtime_end_held_frames_ >= kEndProbeInterval;
+        if (periodic_probe) {
+            runtime_end_held_frames_ = 0;
+        } else if (armed) {
+            running_start_window_ms_ = 0.0;
+            const auto period = std::chrono::nanoseconds(spacing_ns);
             auto slot = *runtime_end_return_ + period;
             while (slot <= entered) slot += period;
             call_at = slot - std::chrono::duration_cast<Clock::duration>(
@@ -7723,13 +8479,38 @@ XrResult FrameGenPresenter::RuntimeEnd(const FrameGenRuntimeCalls& calls, XrSess
                 logger_->Info("Frame Generation: the runtime holds frames in xrEndFrame until its refresh (" +
                               Number(runtime_end_block_ms_, 1) + " ms of " + Number(period_ms, 1) +
                               "), and its swapchain calls wait for it meanwhile (PimaxXR with \"Prefer framerate "
-                              "over latency\"): frames now go shortly before the refresh, so the game's swapchain "
-                              "calls are not held (VECTORXR_FRAMEGEN_END_HOLD=off turns this off).");
+                              "over latency\" or VDXR defer_frame_wait): frames now go shortly before the refresh, so "
+                              "the game's swapchain calls are not held (VECTORXR_FRAMEGEN_END_HOLD=off turns this off).");
             }
+        } else if (runtime_end_hold_ && paced && running_start_wait && !running_start_fixed_cost_ &&
+                   running_start_end_window_.size() >= kEndPacedSamples &&
+                   running_start_end_ms_ >= kEndPacedShare * period_ms) {
+            // Bounded mutex-free swapchain window for RunningStart runtimes
+            // (e.g. VDXR default) that spend >50% of a refresh inside xrEndFrame.
+            // Kept strictly below 0.29 * period (accounting for 0.5 ms Windows
+            // waitable-timer quantization) so steady pre-end hold stays below
+            // 0.35 * period and xrEndFrame always reaches RunningStart with margin.
+            const double synth_waited = std::exchange(last_synth_motion_wait_ms_, 0.0);
+            const double raw_gap_ms =
+                std::min({3.1, 0.285 * period_ms, std::max(0.0, running_start_end_ms_ - 4.2)});
+            running_start_gap_ms = std::max(0.0, raw_gap_ms - synth_waited);
+            if (running_start_gap_ms >= 1.0) {
+                call_at = entered + std::chrono::duration_cast<Clock::duration>(
+                                        std::chrono::duration<double, std::milli>(running_start_gap_ms));
+                running_start_window_ms_ = raw_gap_ms;
+            } else {
+                running_start_window_ms_ = raw_gap_ms;
+            }
+        } else if (!running_start_wait) {
+            last_synth_motion_wait_ms_ = 0.0;
+            running_start_window_ms_ = 0.0;
+        } else {
+            last_synth_motion_wait_ms_ = 0.0;
         }
     }
-    const bool held = call_at && *call_at > entered;
-    if (held) {
+    const bool rs_held = running_start_gap_ms >= 1.0 && call_at && *call_at > entered;
+    const bool held = !rs_held && call_at && *call_at > entered;
+    if (held || rs_held) {
         thread_local struct EndTimer {
             HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
             ~EndTimer() {
@@ -7747,22 +8528,103 @@ XrResult FrameGenPresenter::RuntimeEnd(const FrameGenRuntimeCalls& calls, XrSess
         std::scoped_lock lock(mutex_);
         const auto returned = Clock::now();
         const double call_ms = Milliseconds(returned - called);
+        last_runtime_end_call_ms_ = call_ms;
         AddSample(runtime_end_ms_, call_ms);
         runtime_end_return_ = returned;
-        if (held) {
-            AddSample(runtime_end_hold_ms_, Milliseconds(called - entered));
+        halving_end_total_since_wait_ += returned - entered;
+        halving_end_call_since_wait_ += returned - called;
+        const bool wait_immediate =
+            last_runtime_wait_ms_ && period_ms > 0.0 && *last_runtime_wait_ms_ < kEndWaitImmediateShare * period_ms;
+        const bool running_start_wait =
+            last_runtime_wait_ms_ && period_ms > 0.0 && *last_runtime_wait_ms_ < 0.32 * period_ms &&
+            (!wait_immediate || running_start_barrier_confirmed_);
+        if (rs_held) {
+            const double gap_ms = Milliseconds(called - entered);
+            if (gap_ms >= 1.0 && period_ms > 0.0) {
+                const bool shortened =
+                    call_ms <= running_start_end_ms_ - 0.35 * gap_ms || call_ms < kEndPacedShare * period_ms;
+                if (shortened) {
+                    running_start_unshortened_ = 0;
+                    if (++running_start_shortened_ >= kEndFixedWorkSamples && !running_start_barrier_confirmed_) {
+                        running_start_barrier_confirmed_ = true;
+                        ResetLeadFloorLocked(returned);
+                    }
+                } else if (!running_start_barrier_confirmed_ &&
+                           ++running_start_unshortened_ >= kEndFixedWorkSamples) {
+                    running_start_fixed_cost_ = true;
+                    running_start_window_ms_ = 0.0;
+                }
+            }
+        } else if (held) {
+            const double hold_ms = Milliseconds(called - entered);
+            AddSample(runtime_end_hold_ms_, hold_ms);
+            ++runtime_end_held_frames_;
+            if (hold_ms >= 1.0 && period_ms > 0.0) {
+                const bool shortened =
+                    call_ms <= runtime_end_block_ms_ - 0.35 * hold_ms || call_ms < kEndPacedShare * period_ms;
+                if (shortened) {
+                    runtime_end_held_without_shortening_ = 0;
+                    if (++runtime_end_shortened_samples_ >= kEndFixedWorkSamples) {
+                        runtime_end_barrier_confirmed_ = true;
+                    }
+                } else if (!runtime_end_barrier_confirmed_ &&
+                           ++runtime_end_held_without_shortening_ >= kEndFixedWorkSamples) {
+                    runtime_end_fixed_cost_ = true;
+                    runtime_end_margin_ms_ = 0.0;
+                    if (logger_) {
+                        logger_->Info("Frame Generation: xrEndFrame time (" + Number(call_ms, 1) +
+                                      " ms) did not shorten after holding " + Number(hold_ms, 1) +
+                                      " ms; disabling xrEndFrame hold for this run.");
+                    }
+                }
+            }
             // Returned at once: the slot came before the frame (or the
             // runtime no longer holds frames), so frames go earlier; else
             // back towards the margin.
-            runtime_end_margin_ms_ = call_ms < 0.5 ? runtime_end_margin_ms_ * 1.5 + 0.5
-                                                    : std::max(kEndMarginMs, runtime_end_margin_ms_ * 0.98);
-        } else if (paced && !call_at) {
-            runtime_end_block_ms_ =
-                runtime_end_block_samples_ == 0 ? call_ms : runtime_end_block_ms_ * 0.9 + call_ms * 0.1;
-            if (runtime_end_block_samples_ < kEndPacedSamples) ++runtime_end_block_samples_;
-            // Made at once (the margin grew to a refresh) and held to the slot
-            // again: the slot is where it was.
-            if (period_ms > 0.0 && call_ms >= kEndPacedShare * period_ms) runtime_end_margin_ms_ = kEndMarginMs;
+            if (!runtime_end_fixed_cost_) {
+                runtime_end_margin_ms_ = call_ms < 0.5 ? runtime_end_margin_ms_ * 1.5 + 0.5
+                                                        : std::max(kEndMarginMs, runtime_end_margin_ms_ * 0.98);
+            }
+        } else if (paced && wait_immediate) {
+            if (runtime_end_warmup_ < kEndWarmupSamples) {
+                ++runtime_end_warmup_;
+            } else {
+                runtime_end_window_.push_back(call_ms);
+                if (runtime_end_window_.size() > kEndPacedWindow) {
+                    runtime_end_window_.pop_front();
+                }
+                std::array<double, kEndPacedWindow> sorted{};
+                const std::size_t n = runtime_end_window_.size();
+                std::copy(runtime_end_window_.begin(), runtime_end_window_.end(), sorted.begin());
+                std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n));
+                runtime_end_block_ms_ = (n % 2 == 1) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+                runtime_end_block_samples_ = static_cast<std::uint32_t>(n);
+                if (periodic_probe && period_ms > 0.0 && call_ms < kEndPacedShare * period_ms) {
+                    // Keep probing unheld until the window confirms whether
+                    // the runtime stopped holding in xrEndFrame.
+                    runtime_end_held_frames_ = kEndProbeInterval;
+                }
+                // Made at once (the margin grew to a refresh) and held to the slot
+                // again: the slot is where it was.
+                if (period_ms > 0.0 && runtime_end_block_samples_ >= kEndPacedSamples &&
+                    runtime_end_block_ms_ >= kEndPacedShare * period_ms && call_ms >= kEndPacedShare * period_ms) {
+                    runtime_end_margin_ms_ = kEndMarginMs;
+                }
+            }
+        } else if (paced && running_start_wait && !running_start_fixed_cost_) {
+            if (running_start_warmup_ < kEndWarmupSamples) {
+                ++running_start_warmup_;
+            } else {
+                running_start_end_window_.push_back(call_ms);
+                if (running_start_end_window_.size() > kEndPacedWindow) {
+                    running_start_end_window_.pop_front();
+                }
+                std::array<double, kEndPacedWindow> sorted{};
+                const std::size_t n = running_start_end_window_.size();
+                std::copy(running_start_end_window_.begin(), running_start_end_window_.end(), sorted.begin());
+                std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n));
+                running_start_end_ms_ = (n % 2 == 1) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+            }
         }
         // Counted even when the runtime rejects the frame: it is over either way.
         if (runtime_ends_ < runtime_begins_) {
@@ -7970,6 +8832,10 @@ bool FrameGenPresenter::CompositorWait(std::unique_lock<std::mutex>& lock, Clock
 }
 
 void FrameGenPresenter::StartCompositorLocked(const FrameGenRuntimeCalls& calls) {
+    if (abandoned_.load(std::memory_order_acquire) || session_ending_.load(std::memory_order_acquire) ||
+        compositor_thread_active_.load(std::memory_order_acquire)) {
+        return;
+    }
     compositor_calls_ = calls;
     compositor_stop_ = compositor_drain_ = false;
     slot_request_.reset();
@@ -7987,6 +8853,7 @@ void FrameGenPresenter::StartCompositorLocked(const FrameGenRuntimeCalls& calls)
     generation_pending_ = generated_ready_ = false;
     next_generated_set_ = 0;
     jit_ = gpu_->SupportsJustInTime();
+    output_color_capable_ = jit_ && gpu_->AppliesOutputColor();
     // Quad views the layer's compose site offers are composed by Frame
     // Generation for this run (switching restarts it: NoteQuadEndLocked).
     quad_mode_ = jit_ && QuadCapableLocked() && quad_offered_;
@@ -8012,6 +8879,10 @@ void FrameGenPresenter::StartCompositorLocked(const FrameGenRuntimeCalls& calls)
     // Pacing measured by an earlier run (another mode, rate or engagement)
     // does not describe this one.
     ResetLeadLocked();
+    gpu_backlog_ = {};
+    if (source_budget_.Enabled()) {
+        source_budget_.Start(Clock::now());
+    }
     dynamic_interval_slots_ = 0.0;
     begun_capture_marks_.clear();
     ++totals_.restarts;
@@ -8023,10 +8894,13 @@ void FrameGenPresenter::StartCompositorLocked(const FrameGenRuntimeCalls& calls)
         compositor_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
     compositor_running_ = true;
+    compositor_thread_active_.store(true, std::memory_order_release);
+    const std::uint64_t session_gen = session_generation_.load(std::memory_order_acquire);
     try {
-        compositor_ = std::thread([this] { CompositorLoop(); });
+        compositor_ = std::thread([this, session_gen] { CompositorLoop(session_gen); });
     } catch (...) {
         compositor_running_ = false;
+        compositor_thread_active_.store(false, std::memory_order_release);
         threaded_disabled_ = true;
         if (logger_) {
             logger_->Error("Frame Generation could not start its presenter thread; presenting inline.");
@@ -8114,12 +8988,19 @@ bool FrameGenPresenter::StopCompositorLocked(std::unique_lock<std::mutex>& lock,
     // presents it any more.
     quad_mode_ = false;
     compositor_phase_ = "stopped";
+    ResetRuntimeEndHoldLocked();
+    ResetRunningStartWindowLocked();
+    last_runtime_wait_ms_.reset();
+    last_runtime_wait_immediate_ = false;
+    runtime_wait_blocking_streak_ = 0;
+    halving_end_total_since_wait_ = {};
+    halving_end_call_since_wait_ = {};
     InvalidateContinuityLocked();
     WakeSlots();
     return true;
 }
 
-void FrameGenPresenter::ExitThreadedLocked(std::unique_lock<std::mutex>& lock) {
+void FrameGenPresenter::ExitThreadedLocked(std::unique_lock<std::mutex>& lock, bool already_stalled) {
     compositor_drain_ = true;
     drain_started_slot_ = slot_index_;
     // This thread also ends frames: one it has not started ending would only
@@ -8128,10 +9009,21 @@ void FrameGenPresenter::ExitThreadedLocked(std::unique_lock<std::mutex>& lock) {
         DropUnclaimedLocked();
     }
     WakeSlots();
-    if (!slot_cv_.wait_for(lock, kThreadedDrain, [&] { return !compositor_running_; }) && logger_) {
-        logger_->Error("Frame Generation: frames in flight did not end within 2 s; stopping the presenter thread.");
+    bool drained = !compositor_running_;
+    if (!already_stalled && !drained) {
+        drained = slot_cv_.wait_for(lock, kThreadedDrain, [&] { return !compositor_running_; });
+        if (!drained && logger_) {
+            logger_->Error("Frame Generation: frames in flight did not end within 2 s; stopping the presenter thread.");
+        }
     }
-    StopCompositorLocked(lock);
+    // If we already waited out a 2 s stall/drain timeout, bound the final stop
+    // check tightly so total teardown/wait stays well under 5 s.
+    const auto stop_limit =
+        (already_stalled || !drained) ? std::min(TeardownWait(), std::chrono::milliseconds(500)) : TeardownWait();
+    if (!StopCompositorLocked(lock, stop_limit)) {
+        AbandonPresenterLocked();
+        return;
+    }
     if (logger_) {
         logger_->Info("Frame Generation stopped presenting from its own thread; frames go straight to the runtime.");
     }
@@ -8198,6 +9090,25 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // Late: two in the last ten frames. Spare: seven of the last ten.
         bool step_up = count(1) >= 2;
         bool step_down = lead_history_.size() >= 8 && count(2) >= 7;
+        const double late_share = LeadLateShareLocked();
+        if (late_share > 0.0) {
+            // Research (VECTORXR_FRAMEGEN_LEAD=share): isolated late frames
+            // count too. A GPU-bound DCS at 37 to 44 fps had 3% of its frames
+            // late at the lead the policy settled on, one at a time (a frame
+            // whose own time ran about 18 ms long), never two in ten: each
+            // showed two refreshes of a cover frame. A refresh more of lead
+            // would have given 88% of them time to be captured (2026-11-20).
+            // A probe down to a lead that is late that often fails as any.
+            lead_share_history_.push_back(late);
+            while (lead_share_history_.size() > kLeadShareFrames) {
+                lead_share_history_.pop_front();
+            }
+            const auto lates = static_cast<double>(
+                std::count(lead_share_history_.begin(), lead_share_history_.end(), true));
+            step_up = step_up || lates > late_share * static_cast<double>(kLeadShareFrames);
+            // Spare time steps down only with nothing late among them.
+            step_down = step_down && lates == 0.0;
+        }
         if (lead_policy_.hitch_events) {
             // Late: two hitches within event_window, each the late frames
             // within hitch_span of its first. A probe is still undone by two
@@ -8351,24 +9262,42 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
                 if (!lead_probe_->ring) {
                     ++(lead_probe_->slack ? totals_.lead_downs_undone : totals_.lead_probes_failed);
                 }
+                if (lead_probe_->slack) {
+                    if (e4_failed_lead_ == lead_slots_) {
+                        e4_failed_backoff_ = std::min(e4_failed_backoff_ * 2, lead_explore_after_);
+                    } else {
+                        e4_failed_lead_ = lead_slots_;
+                        e4_failed_backoff_ = std::min(std::chrono::milliseconds(1500), lead_explore_after_);
+                    }
+                    e4_failed_until_ = now + e4_failed_backoff_;
+                }
                 lead_probe_.reset();
-            } else if (hysteresis && lead_floor_ != 0 && lead_slots_ <= lead_floor_) {
-                // Late at the lowest lead known to hold: it holds no longer.
-                // Late there again lifts it no further than a refresh above
-                // the lowest a probe proved: a hitch no lead cures (Star
-                // Citizen's, every half minute) raised it a refresh each time,
-                // and the lead with it, past what the kept real frames cover
-                // (2026-10-13). A game that needs the raised lead fails the
-                // probes back to the proven lead, which then come less often
-                // (explore_wait).
-                const std::uint32_t most = lead_floor_proven_ != 0 ? lead_floor_proven_ + 1 : lead_slots_ + 1;
-                lead_floor_ = std::max(lead_floor_, std::min({lead_slots_ + 1, cap, most}));
-                lead_floor_failed_ = true;
+            } else {
+                if (hysteresis && lead_floor_ != 0 && lead_slots_ <= lead_floor_) {
+                    // Late at the lowest lead known to hold: it holds no longer.
+                    // Late there again lifts it no further than a refresh above
+                    // the lowest a probe proved: a hitch no lead cures (Star
+                    // Citizen's, every half minute) raised it a refresh each time,
+                    // and the lead with it, past what the kept real frames cover
+                    // (2026-10-13). A game that needs the raised lead fails the
+                    // probes back to the proven lead, which then come less often
+                    // (explore_wait).
+                    const std::uint32_t most = lead_floor_proven_ != 0 ? lead_floor_proven_ + 1 : lead_slots_ + 1;
+                    lead_floor_ = std::max(lead_floor_, std::min({lead_slots_ + 1, cap, most}));
+                    lead_floor_failed_ = true;
+                }
+                if (hysteresis && lead_slots_ < cap && (lead_floor_ == 0 || lead_slots_ < lead_floor_)) {
+                    e4_failed_lead_ = lead_slots_;
+                    e4_failed_backoff_ = std::min(std::chrono::milliseconds(2500), lead_explore_after_);
+                    e4_failed_until_ = now + e4_failed_backoff_;
+                }
             }
             // At the cap nothing moves: not counted (the summary marks the cap).
             totals_.lead_ups += lead_slots_ < cap ? 1 : 0;
             lead_slots_ = std::min(lead_slots_ + 1, cap);
             ClearLeadHistoryLocked();
+            e4_slack_.clear();
+            phase_delay_ms_ = 0.0;
             lead_calm_since_ = now;
             if (undone) {
                 lead_floor_ = undone->trial_floor;
@@ -8384,8 +9313,43 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
         // mostly fit a lead but a few in ten need one more otherwise steps
         // down and back up about once a second, each time with two late
         // frames (DCS and MSFS 2024, 2026-10-09).
+        // When live E4 GPU+analysis readiness telemetry is active on an
+        // asynchronously GPU-gated workload, do not drop an entire refresh
+        // slot from CPU-only slack if measured p10 readiness slack is below
+        // one refresh.
+        const bool e4_telemetry_active = totals_.analyses_timed > 0 || !e4_slack_.empty();
+        const auto e4_forbids_drop = [&]() -> bool {
+            if (!hysteresis || !jit_ || !gpu_gate_armed_) {
+                return false;
+            }
+            if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
+                return true;
+            }
+            if (!e4_telemetry_active) {
+                return false;
+            }
+            if (e4_slack_.size() < 6) {
+                return true;
+            }
+            const XrDuration grid = GameGridLocked();
+            const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 0.0;
+            if (period_ms <= 0.0) {
+                return false;
+            }
+            std::vector<double> vals;
+            vals.reserve(e4_slack_.size());
+            for (const E4SlackSample& s : e4_slack_) {
+                if (s.lead == lead_slots_) vals.push_back(s.slack_ms);
+            }
+            if (vals.size() < 6) {
+                return true;
+            }
+            std::sort(vals.begin(), vals.end());
+            const double p10 = vals[vals.size() / 10];
+            return p10 + phase_delay_ms_ < period_ms + 2.5;
+        };
         const bool exploring = lead_floor_ != 0 && lead_slots_ <= lead_floor_ && lead_floor_failed_;
-        if (step_down && lead_slots_ > 1 &&
+        if (step_down && lead_slots_ > 1 && !e4_forbids_drop() &&
             (!hysteresis || !exploring || now - lead_calm_since_ >= explore_wait)) {
             if (hysteresis) {
                 lead_probe_ = LeadProbe{now, lead_slots_};
@@ -8394,6 +9358,8 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
             --lead_slots_;
             ++totals_.lead_downs;
             ClearLeadHistoryLocked();
+            e4_slack_.clear();
+            phase_delay_ms_ = 0.0;
             lead_calm_since_ = now;
             return;
         }
@@ -8407,11 +9373,247 @@ void FrameGenPresenter::UpdateLeadLocked(bool late, std::optional<double> slack_
     if (now - lead_calm_since_ < CalmProbeWaitLocked()) {
         return;
     }
+    // When live E4 GPU+analysis readiness telemetry is active on an
+    // asynchronously GPU-gated workload, do not drop an entire refresh slot
+    // blindly if measured p10 readiness slack is below one refresh.
+    if (jit_ && gpu_gate_armed_) {
+        if (e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_) {
+            return;
+        }
+        const bool e4_telemetry_active = totals_.analyses_timed > 0 || !e4_slack_.empty();
+        const XrDuration grid = GameGridLocked();
+        const double period_ms = grid > 0 ? static_cast<double>(grid) / 1e6 : 0.0;
+        if (e4_telemetry_active && period_ms > 0.0) {
+            std::vector<double> vals;
+            vals.reserve(e4_slack_.size());
+            for (const E4SlackSample& s : e4_slack_) {
+                if (s.lead == lead_slots_) vals.push_back(s.slack_ms);
+            }
+            if (vals.size() < 6) {
+                return;
+            }
+            std::sort(vals.begin(), vals.end());
+            const double p10 = vals[vals.size() / 10];
+            if (p10 + phase_delay_ms_ < period_ms + 2.5) {
+                lead_calm_since_ = now;
+                return;
+            }
+        }
+    }
     lead_probe_ = LeadProbe{now, lead_slots_};
     --lead_slots_;
     ++totals_.lead_probes;
     ClearLeadHistoryLocked();
+    e4_slack_.clear();
+    phase_delay_ms_ = 0.0;
     lead_calm_since_ = now;
+}
+
+void FrameGenPresenter::ResetLeadFloorLocked(Clock::time_point now) {
+    lead_floor_ = 0;
+    lead_floor_proven_ = 0;
+    lead_floor_failed_ = false;
+    lead_explore_after_ = lead_policy_.explore_after;
+    lead_return_after_ = lead_policy_.explore_after;
+    e4_failed_lead_ = 0;
+    e4_failed_until_ = {};
+    e4_failed_backoff_ = std::chrono::milliseconds(1500);
+    lead_probe_.reset();
+    ClearLeadHistoryLocked();
+    e4_slack_.clear();
+    phase_delay_ms_ = 0.0;
+    lead_calm_since_ = now;
+}
+
+void FrameGenPresenter::UpdateJitLeadLocked(const JitFrame& frame, bool late, std::optional<double> slack_ms) {
+    if (late) {
+        // If a mild CPU/GPU miss is smaller than our own sub-slot phase delay,
+        // pull back phase_delay_ms_ rather than bumping integer lead_slots_ or
+        // poisoning lead_floor_proven_.
+        if (phase_delay_ms_ > 0.5 && slack_ms && *slack_ms >= -(phase_delay_ms_ + 1.5)) {
+            phase_delay_ms_ = std::max(0.0, phase_delay_ms_ + *slack_ms - 1.5);
+            e4_slack_.clear();
+            return;
+        }
+        phase_delay_ms_ = 0.0;
+    }
+    const std::uint32_t scored_lead = frame.deadline_lead ? frame.deadline_lead : frame.lead;
+    UpdateLeadLocked(late, slack_ms, scored_lead, frame.multiplier);
+}
+
+void FrameGenPresenter::NoteE4ReadySlackLocked(Clock::time_point now, double slack_ms, std::uint32_t lead,
+                                               std::uint32_t multiplier, XrDuration period) {
+    if (lead_policy_.pinned_lead || !jit_ || !compositor_running_ || lead != lead_slots_ || period <= 0) {
+        return;
+    }
+    const double pause_ms = static_cast<double>(PauseLimitLocked()) / 1e6;
+    if (std::abs(slack_ms) > pause_ms) {
+        return;
+    }
+    if (slack_ms < 0.0) {
+        phase_delay_ms_ = std::max(0.0, phase_delay_ms_ + slack_ms - 1.5);
+    }
+    e4_slack_.push_back({now, slack_ms, lead, multiplier});
+    while (!e4_slack_.empty() &&
+           (e4_slack_.size() > 12 || now - e4_slack_.front().at > std::chrono::seconds(2) ||
+            e4_slack_.front().lead != lead_slots_ || e4_slack_.front().multiplier != multiplier)) {
+        e4_slack_.pop_front();
+    }
+    const double period_ms = static_cast<double>(period) / 1e6;
+    std::vector<double> vals;
+    vals.reserve(e4_slack_.size());
+    for (const E4SlackSample& s : e4_slack_) vals.push_back(s.slack_ms);
+    if (vals.empty()) {
+        return;
+    }
+    std::sort(vals.begin(), vals.end());
+    const double min_slack = vals.front();
+    const double p10 = vals[vals.size() / 10];
+    const double p50 = vals[vals.size() / 2];
+
+    // Fast E4 downward lead recovery when clean frames show more than a full
+    // refresh of spare GPU+CPU readiness slack (recovers from hitches and
+    // regime changes in <1 s instead of waiting 10-60 s for calm probes).
+    // For cadence-paced Interpolation at multiplier M, frame B's first
+    // interpolated refresh (A.target + period) cannot causally precede
+    // B.wait_return (A.wait_return + M * period), so lead_slots_ must stay >= M.
+    const std::uint32_t min_lead =
+        (!DynamicLocked() && jit_interpolate_) ? std::max<std::uint32_t>(1u, multiplier) : 1u;
+    const double effective_p10 = p10 + phase_delay_ms_;
+    const std::size_t need_samples = effective_p10 > 2.0 * period_ms ? 6u : 10u;
+    if (lead_slots_ > min_lead && !lead_probe_ && vals.size() >= need_samples && min_slack > 2.0) {
+        const bool cooled = !(e4_failed_lead_ == lead_slots_ - 1 && now < e4_failed_until_);
+        const bool hysteresis = lead_policy_.slack_hysteresis;
+        const double clean_override_margin = gpu_gate_armed_ ? (1.5 * period_ms) : (period_ms + 2.5);
+        const bool all_clean_full_slot =
+            jit_interpolate_ && vals.size() >= 12 && (min_slack + phase_delay_ms_) > clean_override_margin;
+        const bool proven_blocked =
+            hysteresis && !all_clean_full_slot && lead_floor_proven_ != 0 && lead_slots_ <= lead_floor_proven_ &&
+            lead_floor_failed_ && now - lead_calm_since_ < lead_explore_after_;
+        const bool floor_blocked =
+            hysteresis && !all_clean_full_slot && lead_floor_ != 0 && lead_slots_ <= lead_floor_ &&
+            lead_floor_failed_ && now - lead_calm_since_ < lead_return_after_;
+        if (effective_p10 > period_ms + 2.5 && cooled && !proven_blocked && !floor_blocked) {
+            std::uint32_t drop = 1u;
+            const bool above_proven = lead_floor_proven_ == 0 || lead_slots_ > lead_floor_proven_;
+            if (effective_p10 > 2.0 * period_ms + 3.5 && above_proven) {
+                const double raw_drop = std::floor((effective_p10 - 3.5) / period_ms);
+                const std::uint32_t floor_target =
+                    lead_floor_proven_ > 0 ? std::max(min_lead, lead_floor_proven_) : min_lead;
+                const std::uint32_t max_drop =
+                    lead_slots_ > floor_target ? lead_slots_ - floor_target : 1u;
+                drop = static_cast<std::uint32_t>(
+                    std::clamp(raw_drop, 1.0, static_cast<double>(std::min<std::uint32_t>(max_drop, 4u))));
+            }
+            if (hysteresis) {
+                lead_probe_ = LeadProbe{now, lead_slots_};
+                lead_probe_->slack = true;
+            }
+            lead_slots_ -= drop;
+            ++totals_.lead_downs;
+            ClearLeadHistoryLocked();
+            e4_slack_.clear();
+            phase_delay_ms_ = 0.0;
+            lead_calm_since_ = now;
+            return;
+        }
+    }
+
+    // Gentle sub-slot release phase alignment (cadence-paced stereo Interpolate
+    // JIT only): align readiness to ~2.8-3.6 ms before synthesis enqueue without
+    // losing FPS. Stay strictly inside any mutex-free pre-end window on
+    // RunningStart runtimes so xrAcquireSwapchainImage never collides with
+    // xrEndFrame, and never shift Extrapolate or Quadviews routes.
+    const bool phase_eligible = !DynamicLocked() && jit_interpolate_ && !quad_mode_;
+    const bool phase_allowed = !lead_probe_ || (lead_probe_->slack && vals.size() >= 8 && min_slack > 2.5);
+    if (phase_eligible && cadence_held_streak_ >= 4 && vals.size() >= 6 && phase_allowed) {
+        const double cadence_ms = period_ms * static_cast<double>(multiplier);
+        double max_phi = std::max(
+            0.0, std::min(0.35 * period_ms, app_latency_ms_ > 0.0 ? cadence_ms - app_latency_ms_ - 5.0 : 0.35 * period_ms));
+        if (running_start_window_ms_ > 0.0) {
+            max_phi = std::min(max_phi, std::max(0.0, running_start_window_ms_ - 0.80));
+        } else if (runtime_end_held_frames_ == 0 && last_runtime_end_call_ms_ > 3.5) {
+            max_phi = 0.0;
+        }
+        if (phase_delay_ms_ > max_phi) {
+            phase_delay_ms_ = max_phi;
+        } else if (p10 < 2.2) {
+            phase_delay_ms_ = std::max(0.0, phase_delay_ms_ - std::max(0.75, 2.6 - p10));
+        } else if (p50 > 4.0 && p10 > 2.6) {
+            const double safe_trim = std::min(p50 - 3.4, p10 - 2.4);
+            phase_delay_ms_ = std::min(max_phi, phase_delay_ms_ + std::min(0.85, safe_trim * 0.45));
+        }
+    } else if (!phase_eligible) {
+        phase_delay_ms_ = 0.0;
+    }
+}
+
+void FrameGenPresenter::NoteWaitBacklogLocked(Clock::time_point now, std::uint64_t candidate, bool pending,
+                                              std::uint32_t /*multiplier*/) {
+    if (!gpu_gate_enabled_ || gpu_gate_armed_ || !gpu_) {
+        return;
+    }
+    gpu_reached_mark_ = ReachedCaptureMarkLocked(gpu_reached_mark_);
+    const std::uint64_t disruptions = totals_.pauses + totals_.non_renderable + totals_.unrendered + totals_.restarts;
+    const bool pause_gap =
+        gpu_backlog_.last_wait != Clock::time_point{} && now > gpu_backlog_.last_wait &&
+        now - gpu_backlog_.last_wait > std::chrono::nanoseconds(PauseLimitLocked());
+    gpu_backlog_.last_wait = now;
+    if (disruptions != gpu_backlog_.disruptions || pause_gap) {
+        gpu_backlog_.disruptions = disruptions;
+        gpu_backlog_.last_pending_reached = 0;
+        gpu_backlog_.waits = 0;
+        gpu_backlog_.pending = 0;
+        gpu_backlog_.pending_progress = 0;
+        gpu_backlog_.since = now;
+        gpu_backlog_.quiet_until = now + std::chrono::seconds(2);
+        return;
+    }
+    if (now < gpu_backlog_.quiet_until) {
+        return;
+    }
+    if (!candidate ||
+        (gpu_backlog_.since != Clock::time_point{} && now - gpu_backlog_.since > std::chrono::seconds(3))) {
+        gpu_backlog_.last_pending_reached = 0;
+        gpu_backlog_.waits = 0;
+        gpu_backlog_.pending = 0;
+        gpu_backlog_.pending_progress = 0;
+        gpu_backlog_.since = now;
+        if (!candidate) {
+            return;
+        }
+    }
+    if (gpu_backlog_.waits == 0) {
+        gpu_backlog_.since = now;
+        gpu_backlog_.last_pending_reached = 0;
+    }
+    ++gpu_backlog_.waits;
+    if (pending) {
+        ++gpu_backlog_.pending;
+        if (gpu_backlog_.last_pending_reached == 0) {
+            gpu_backlog_.last_pending_reached = gpu_reached_mark_;
+        } else if (gpu_reached_mark_ > gpu_backlog_.last_pending_reached) {
+            ++gpu_backlog_.pending_progress;
+            gpu_backlog_.last_pending_reached = gpu_reached_mark_;
+        }
+    }
+    // Require sustained pending captures while older captures actively complete
+    // during the pending waits: distinguishes a live pipelined GPU queue from a
+    // GPU stall (where no captures finish while pending).
+    if (gpu_backlog_.waits >= 10 && gpu_backlog_.pending * 2 >= gpu_backlog_.waits &&
+        gpu_backlog_.pending_progress >= 2) {
+        ArmGpuGateLocked(std::to_string(gpu_backlog_.pending) + " of " + std::to_string(gpu_backlog_.waits) +
+                         " waits found prior GPU captures still pending");
+        gpu_backlog_ = {};
+        return;
+    }
+    if (gpu_backlog_.waits >= 18) {
+        gpu_backlog_.last_pending_reached = 0;
+        gpu_backlog_.waits = 0;
+        gpu_backlog_.pending = 0;
+        gpu_backlog_.pending_progress = 0;
+        gpu_backlog_.since = now;
+    }
 }
 
 std::chrono::milliseconds FrameGenPresenter::CalmProbeWaitLocked() const {
@@ -8429,8 +9631,7 @@ void FrameGenPresenter::ScoreLeadLocked(JitFrame& frame, bool late) {
     frame.scored = true;
     // Slack counts only when its game frame was also on the GPU a refresh
     // early: one ending early but captured just in time needs its lead.
-    UpdateLeadLocked(late, late || !frame.captured_early ? std::nullopt : frame.slack_ms, frame.lead,
-                     frame.multiplier);
+    UpdateJitLeadLocked(frame, late, late || !frame.captured_early ? std::nullopt : frame.slack_ms);
 }
 
 void FrameGenPresenter::ScoreErasedLocked(JitFrame& frame) {
@@ -8531,6 +9732,11 @@ void FrameGenPresenter::ArmGpuGateLocked(const std::string& why) {
     }
     gpu_gate_armed_ = true;
     trace_.Record("gate", 0);
+    const auto now = Clock::now();
+    ResetLeadFloorLocked(now);
+    if (source_budget_.Enabled()) {
+        source_budget_.Start(now);
+    }
     if (logger_) {
         logger_->Info("Frame Generation holds the game's waits until its GPU catches up (" + why +
                       "): one game frame may stay queued on its GPU, as a runtime's wait allows.");
@@ -8573,13 +9779,16 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     std::uint64_t release = last_release_slot_ ? *last_release_slot_ + cadence : slot_index_ + 1;
     release = std::max(release, slot_index_);
     const auto held_from = Clock::now();
-    while (!slot_cv_.wait_for(lock, std::chrono::seconds(2),
-                              [&] { return !compositor_running_ || slot_index_ >= release; })) {
+    if (!slot_cv_.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return !compositor_running_ || slot_index_ >= release; })) {
         if (logger_ && !logged_watchdog_) {
             logged_watchdog_ = true;
             logger_->Error("Frame Generation: the presenter thread has published no refresh for 2 s (" +
                            PresenterActivity() + ").");
         }
+        PauseLocked("presenter thread stalled in runtime (" + PresenterActivity() + ")");
+        ExitThreadedLocked(lock, true);
+        return std::nullopt;
     }
     if (!compositor_running_) {
         return std::nullopt;
@@ -8593,6 +9802,12 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     // another thread while this one is still working, and that time is the
     // game's own.
     const auto held = Clock::now() - held_from;
+    if (!dynamic && held >= std::chrono::microseconds(500)) {
+        cadence_held_streak_ = std::min(cadence_held_streak_ + 1, 32u);
+    } else {
+        cadence_held_streak_ = 0;
+        phase_delay_ms_ = 0.0;
+    }
     if (auto_busy_since_ != Clock::time_point{} && asked > auto_busy_since_) {
         const Clock::duration end_held =
             auto_end_held_frame_ != threaded_id_
@@ -8601,11 +9816,54 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
                            Clock::duration::zero());
         auto_busy_[auto_busy_count_++ % auto_busy_.size()] = Milliseconds(asked - auto_busy_since_ - end_held);
     }
-    auto_busy_since_ = asked + held;
     // The cadence counts from the refresh it released this wait in, not from
     // the end of a GPU wait below: a game held for its GPU is not also held
     // back a cadence.
     last_release_slot_ = slot_index_;
+    // Immediate GPU capture-backlog detection: observe whether the prior frame's
+    // capture is still pending on a progressing GPU and arm GPU pacing within
+    // ~0.5-1 s across all multipliers/APIs instead of waiting 60 s.
+    if (gpu_gate_enabled_ && !gpu_gate_armed_ && gpu_ && jit_) {
+        std::uint64_t candidate = 0;
+        if (gpu_frames_ahead_ <= 0) {
+            candidate = last_capture_mark_;
+        } else if (begun_capture_marks_.size() >= static_cast<std::size_t>(gpu_frames_ahead_)) {
+            candidate = begun_capture_marks_[begun_capture_marks_.size() - static_cast<std::size_t>(gpu_frames_ahead_)];
+        }
+        const bool pending = candidate && !gpu_->CaptureReached(candidate);
+        NoteWaitBacklogLocked(Clock::now(), candidate, pending, multiplier);
+    }
+    // Gentle sub-slot release phase alignment (cadence-paced JIT only): shift
+    // wait return within the release slot so readiness lands right before
+    // synthesis enqueue without altering frame-to-frame cadence or FPS.
+    if (!dynamic && jit_ && phase_delay_ms_ > 0.25 && cadence_held_streak_ >= 4 && !lead_policy_.pinned_lead &&
+        PhaseFreshLocked(Clock::now())) {
+        const XrDuration wait_period = GameGridLocked();
+        double max_delay = std::max(0.0, static_cast<double>(wait_period) / 1e6 - 1.5);
+        if (running_start_window_ms_ > 0.0) {
+            max_delay = std::min(max_delay, std::max(0.0, running_start_window_ms_ - 0.80));
+        } else if (runtime_end_held_frames_ == 0 && last_runtime_end_call_ms_ > 3.5) {
+            max_delay = 0.0;
+        }
+        const double delay_ms = std::min(phase_delay_ms_, max_delay);
+        const auto phase_target = phase_wall_ + std::chrono::nanoseconds(static_cast<std::int64_t>(delay_ms * 1e6));
+        const auto now_phase = Clock::now();
+        if (now_phase < phase_target && phase_target - now_phase < std::chrono::nanoseconds(wait_period)) {
+            lock.unlock();
+            struct WaitTimer {
+                HANDLE handle{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                     TIMER_ALL_ACCESS)};
+                ~WaitTimer() {
+                    if (handle) CloseHandle(handle);
+                }
+            } phase_timer;
+            SleepUntil(phase_timer.handle, phase_target);
+            lock.lock();
+            if (!compositor_running_) {
+                return std::nullopt;
+            }
+        }
+    }
     // A runtime's wait holds the game until its GPU has caught up; this one
     // must too, or the game runs frames ahead on its GPU and they are
     // captured after their refresh (one game frame may stay queued).
@@ -8633,18 +9891,34 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
             const std::uint64_t waited_for = *mark;
             lock.unlock();
             const auto begun = Clock::now();
-            const bool reached = gpu->WaitCapture(waited_for, timeout);
+            struct GateTimer {
+                HANDLE handle{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                     TIMER_ALL_ACCESS)};
+                ~GateTimer() {
+                    if (handle) CloseHandle(handle);
+                }
+            } gate_timer;
+            const bool reached = gpu->WaitCaptureUntil(waited_for, begun + timeout, gate_timer.handle);
             const double waited_ms = Milliseconds(Clock::now() - begun);
             lock.lock();
             --gpu_waiters_;
             idle_cv_.notify_all();
             gpu_reached_mark_ = reached ? std::max(gpu_reached_mark_, waited_for) : ReachedCaptureMarkLocked(before);
             NoteGpuWaitLocked(waited_ms, reached, gpu_reached_mark_ > before);
+            if (trace_queue_ && trace_.Enabled()) {
+                trace_.Record("q.gate", waited_for, FrameGenTrace::Ns(begun),
+                              static_cast<std::int64_t>(waited_ms * 1e6), static_cast<int>(reached), before,
+                              gpu_reached_mark_, last_capture_mark_);
+            }
             if (!compositor_running_) {
                 return std::nullopt;
             }
         }
     }
+    // Exclude layer cadence, phase alignment, and GPU-gate holds from Auto's
+    // measured game work time so layer backpressure never masquerades as game
+    // slowness.
+    auto_busy_since_ = Clock::now();
     // Turned off, or switched to what this thread does not present, while
     // the game waited: it leaves the presenter thread now, as its next wait
     // would, not handed one more frame and logged engaged (6 of 9 presses
@@ -8688,37 +9962,79 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     // for the slots it is shown after instead.
     const std::uint64_t slots = std::clamp<std::uint64_t>(lead_slots_, 1, cap);
     const std::uint64_t between = interpolate && !interpolate_jit ? multiplier - 1 : 0;
+    const Clock::time_point wait_return = Clock::now();
+    const bool phase_fresh = PhaseFreshLocked(wait_return);
+    const XrTime now_xr =
+        phase_fresh ? phase_xr_ + std::chrono::duration_cast<std::chrono::nanoseconds>(wait_return - phase_wall_).count()
+                    : 0;
+    const bool continuous = ContinuousDynamicLocked() && dynamic && interpolate_jit && phase_fresh;
     ThreadedFrame frame;
     frame.id = ++threaded_id_;
     frame.multiplier = multiplier;
     frame.interpolate = interpolate;
     frame.jit = jit_;
+    frame.continuous = continuous;
     frame.lead = static_cast<std::uint32_t>(slots);
     frame.first_slot = slot_index_ + slots;
-    frame.first_time = slot_time_ + period * static_cast<XrDuration>(slots);
     frame.target_slot = frame.first_slot + between;
-    frame.target_time = frame.first_time + period * static_cast<XrDuration>(between);
-    if (jit_) {
-        // Each real frame has a refresh of its own after the one before (a
-        // shorter lead would give two the same refresh, and only the newer
-        // would ever be shown).
-        if (last_target_time_ && frame.target_time < last_target_time_ + period - period / 2) {
-            const XrTime behind = last_target_time_ + period - frame.target_time;
-            const std::uint64_t extra = static_cast<std::uint64_t>((behind + period / 2) / period);
-            frame.first_slot += extra;
-            frame.target_slot += extra;
-            frame.first_time += period * static_cast<XrDuration>(extra);
-            frame.target_time += period * static_cast<XrDuration>(extra);
+    if (continuous) {
+        frame.first_time = now_xr + period * static_cast<XrDuration>(slots);
+        frame.target_time = frame.first_time;
+        if (last_target_time_ && frame.target_time <= last_target_time_) {
+            frame.first_time = last_target_time_ + 1;
+            frame.target_time = frame.first_time;
         }
         last_target_time_ = frame.target_time;
+    } else {
+        // When a GPU-gate wait releases asynchronously after phase_wall_ has
+        // already crossed a refresh boundary (slot_time_ is stale by >= 1
+        // refresh), advance the grant origin to the current refresh slot
+        // without artificially padding sub-refresh releases.
+        std::uint64_t snap_slots = 0;
+        if (jit_ && phase_fresh && gpu_gate_armed_ && phase_delay_ms_ <= 0.25 && wait_return > phase_wall_) {
+            const std::int64_t offset_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(wait_return - phase_wall_).count();
+            if (offset_ns >= (period * 19) / 20 && offset_ns < period * 2) {
+                snap_slots = static_cast<std::uint64_t>((offset_ns + period / 20) / period);
+            }
+        }
+        frame.first_slot = slot_index_ + snap_slots + slots;
+        frame.target_slot = frame.first_slot + between;
+        frame.first_time = slot_time_ + period * static_cast<XrDuration>(snap_slots + slots);
+        frame.target_time = frame.first_time + period * static_cast<XrDuration>(between);
+        if (jit_) {
+            // Each real frame has a refresh of its own after the one before (a
+            // shorter lead would give two the same refresh, and only the newer
+            // would ever be shown).
+            if (last_target_time_ && frame.target_time < last_target_time_ + period - period / 2) {
+                const XrTime behind = last_target_time_ + period - frame.target_time;
+                const std::uint64_t extra = static_cast<std::uint64_t>((behind + period / 2) / period);
+                frame.first_slot += extra;
+                frame.target_slot += extra;
+                frame.first_time += period * static_cast<XrDuration>(extra);
+                frame.target_time += period * static_cast<XrDuration>(extra);
+                frame.lead = static_cast<std::uint32_t>(slots + extra);
+            }
+            last_target_time_ = frame.target_time;
+        }
     }
     // Dynamic paces the game like a runtime (once a refresh at most), so it
     // is told the refresh period; a fixed or automatic multiplier, its N.
     frame.reported_period = period * static_cast<XrDuration>(dynamic ? 1 : multiplier);
     frame.predicted =
         std::max(frame.target_time - DisplayOffsetLocked(frame.reported_period), last_returned_time_ + 1);
-    frame.wait_return = Clock::now();
+    frame.wait_return = wait_return;
     last_returned_time_ = frame.predicted;
+    if (trace_queue_ && trace_.Enabled()) {
+        trace_.Record("q.wait", frame.id, FrameGenTrace::Ns(asked), FrameGenTrace::Ns(held_from),
+                      FrameGenTrace::Ns(held_from + held), FrameGenTrace::Ns(frame.wait_return), release, slot_index_);
+        trace_.Record("q.grant", frame.id, frame.target_time, slot_time_, frame.lead, period, frame.multiplier,
+                      gpu_gate_enabled_ && gpu_gate_armed_);
+    }
+    // Over-prediction dampening: against the runtime's own display time for
+    // a wait returning now (its last paced wait's, moved on with the time,
+    // as toldAheadMs is measured); not known before the first paced wait.
+    frame.pose_time = NotePoseTimeLocked(frame.predicted, now_xr, frame.reported_period, true, frame.id);
     // For the summary: the lead told, and how far past the runtime's own
     // display time for a wait returning now (its last paced wait's, moved on
     // with the time) the game is told to render: Frame Generation's share of
@@ -8728,9 +10044,8 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
     ++told_lead_frames_;
     told_lead_max_ = std::max(told_lead_max_, frame.lead);
     ++told_lead_counts_[frame.lead];
-    if (phase_wall_ != Clock::time_point{}) {
-        // As below, from the presenter thread's last paced wait however long
-        // ago (the clocks run on together), so every window has it.
+    if (phase_fresh) {
+        // As below, from the presenter thread's last paced wait while still fresh.
         const XrTime now_xr =
             phase_xr_ + std::chrono::duration_cast<std::chrono::nanoseconds>(frame.wait_return - phase_wall_).count();
         AddSample(told_ahead_ms_, static_cast<double>(frame.target_time - now_xr) / 1e6, kMaxFrameSamples);
@@ -8772,7 +10087,8 @@ std::optional<XrResult> FrameGenPresenter::ThreadedWaitLocked(std::unique_lock<s
 
 XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo& info, const FrameGenRuntimeCalls& calls,
                                         const ThreadedFrame& frame, Clock::time_point entered,
-                                        const FrameGenQuadFrame* quad) {
+                                        const FrameGenQuadFrame* quad,
+                                        std::span<const FrameGenViewGeometry> rendered_views) {
     bool pass_through;
     {
         std::scoped_lock lock(mutex_);
@@ -8782,7 +10098,7 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         // A claimed quad frame cannot be sent as four raw views to stereo.
         // Unsupported projection/view chains were declined before claiming;
         // a new frame/other-layer chain after that claim skips this refresh.
-        return ThreadedEndJit(info, frame, entered, quad);
+        return ThreadedEndJit(info, frame, entered, quad, rendered_views);
     }
     const XrCompositionLayerProjection* projection = FindProjection(info);
     const bool renderable = info.layerCount > 0 && projection != nullptr;
@@ -8794,6 +10110,14 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
     std::unique_lock lock(mutex_);
     end_thread_ = std::this_thread::get_id();
     NoteDisplayOffsetLocked(info.displayTime, frame.predicted, frame.reported_period);
+    if (renderable) {
+        // The pose probe: its first eye as rendered, until its refresh.
+        PendingFrame probed;
+        probed.sequence = frame.id;
+        probed.app_time = frame.predicted;
+        probed.pose_time = frame.pose_time;
+        QueuePoseProbeLocked(*projection, frame.target_time, probed);
+    }
     // The time the app rendered for: what it ends the frame with, unless that
     // is far from anything it was told.
     const XrTime content_time =
@@ -8825,8 +10149,9 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
     // How much later it could have arrived and still made its slot: the
     // presenter thread waits for a due real frame until half a refresh after
     // the slot's wait would have returned.
+    const bool phase_fresh = PhaseFreshLocked(entered);
     std::optional<double> slack_ms;
-    if (phase_wall_ != Clock::time_point{} && frame.first_time > phase_xr_) {
+    if (phase_fresh && frame.first_time > phase_xr_) {
         const XrDuration period = std::max<XrDuration>(last_period_, 1);
         const auto deadline = phase_wall_ + std::chrono::nanoseconds(frame.first_time - phase_xr_ + period / 2);
         slack_ms = std::chrono::duration<double, std::milli>(deadline - entered).count();
@@ -8835,14 +10160,15 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
     const XrDuration period = GameGridLocked();
     // When the runtime releases the wait of the slot shown at `time`.
     auto due = [&](XrTime time) {
-        return phase_wall_ != Clock::time_point{} && time > phase_xr_
+        return phase_fresh && time > phase_xr_
                    ? phase_wall_ + std::chrono::nanoseconds(time - phase_xr_)
                    : Clock::time_point{};
     };
     const Clock::time_point first_due = due(frame.first_time);
+    const bool split_fallback = quad && quad->split_fallback;
     // Interpolating, the frames between the previous real frame and this one
     // fill the slots before it: generated now, the first shown from here.
-    const bool interpolate = !pass_through && frame.interpolate && renderable && copied && frame.multiplier >= 2;
+    const bool interpolate = !pass_through && !split_fallback && frame.interpolate && renderable && copied && frame.multiplier >= 2;
     std::vector<std::vector<XrCompositionLayerProjectionView>> between;
     std::vector<std::uint8_t> between_exact;
     std::vector<XrTime> between_targets;
@@ -8867,32 +10193,39 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         }
         PendingFrame pending;
         pending.app_time = content_time;
+        pending.pose_time = frame.pose_time;
         pending.end_time = info.displayTime;
         pending.sequence = frame.id;
         pending.real_due = pending.generated_due = first_due;
-        between_ok =
-            Generate(*projection, pending, FrameGenSynthesisMode::kInterpolate, fractions, between, between_exact, false);
-        if (between_ok) RecordReal(*projection, content_time, frame.id);
+        between_ok = Generate(*projection, pending, FrameGenSynthesisMode::kInterpolate, fractions, between,
+                              between_exact, false, nullptr, nullptr, rendered_views);
+        if (between_ok) RecordReal(*projection, content_time, frame.id, frame.pose_time, rendered_views);
         lock.lock();
     }
     // Ask for the first slot at or after the first one this frame fills.
+    // Bound the wait identically to ThreadedWaitLocked so a presenter thread
+    // wedged inside the runtime can never deadlock the game's xrEndFrame (also
+    // reachable on stereo D3D12 JIT when unsupported_composition_ forces
+    // pass_through).
     slot_request_ = SlotRequest{frame.id, frame.first_slot};
     WakeSlots();
     const auto slot_asked = Clock::now();
-    while (!slot_cv_.wait_for(lock, std::chrono::seconds(2), [&] {
-        return !compositor_running_ || (slot_offer_ && slot_offer_->frame_id == frame.id);
-    })) {
+    if (!slot_cv_.wait_for(lock, std::chrono::seconds(2), [&] {
+            return !compositor_running_ || (slot_offer_ && slot_offer_->frame_id == frame.id);
+        })) {
         if (logger_ && !logged_watchdog_) {
             logged_watchdog_ = true;
             logger_->Error("Frame Generation: a real frame has waited 2 s for a slot (" + PresenterActivity() + ").");
         }
+        PauseLocked("presenter thread stalled in runtime (" + PresenterActivity() + ")");
+        ExitThreadedLocked(lock, true);
     }
     // Held for the cadence, as the game's waits are: not its own time
     // (ThreadedWaitLocked).
     auto_end_held_from_ = slot_asked;
     auto_end_held_to_ = Clock::now();
     auto_end_held_frame_ = frame.id;
-    if (!slot_offer_ || slot_offer_->frame_id != frame.id) {
+    if (!compositor_running_ || !slot_offer_ || slot_offer_->frame_id != frame.id) {
         // The presenter thread stopped first; no runtime frame is left for
         // this one.
         if (slot_request_ && slot_request_->frame_id == frame.id) {
@@ -8958,8 +10291,8 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         }
         result = RuntimeEnd(calls, session, &real, true);
     }
-    bool generate = !pass_through && !frame.interpolate && XR_SUCCEEDED(result) && renderable && copied && offer.should_render &&
-                    frame.multiplier >= 2;
+    bool generate = !pass_through && !split_fallback && !frame.interpolate && XR_SUCCEEDED(result) && renderable && copied &&
+                    offer.should_render && frame.multiplier >= 2;
 
     lock.lock();
     // Frames to extrapolate: one per refresh until the next real frame's,
@@ -9070,6 +10403,7 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         }
         PendingFrame pending;
         pending.app_time = content_time;
+        pending.pose_time = frame.pose_time;
         pending.end_time = info.displayTime;
         pending.sequence = frame.id;
         pending.real_due = real_due;
@@ -9077,8 +10411,9 @@ XrResult FrameGenPresenter::ThreadedEnd(XrSession session, const XrFrameEndInfo&
         pending.spare = spare && fractions.size() == count;
         std::vector<std::vector<XrCompositionLayerProjectionView>> sets;
         std::vector<std::uint8_t> exact;
-        const bool ok = Generate(*projection, pending, FrameGenSynthesisMode::kExtrapolate, fractions, sets, exact);
-        if (ok) RecordReal(*projection, content_time, frame.id);
+        const bool ok = Generate(*projection, pending, FrameGenSynthesisMode::kExtrapolate, fractions, sets, exact,
+                                 true, nullptr, nullptr, rendered_views);
+        if (ok) RecordReal(*projection, content_time, frame.id, frame.pose_time, rendered_views);
         lock.lock();
         if (!ok) InvalidateContinuityLocked();
         if (compositor_running_) {
@@ -9273,7 +10608,7 @@ void FrameGenPresenter::SummaryLocked(Clock::time_point now) {
             ", eyeMoveMm=" + Number(eye_frames_ ? eye_move_sum_mm_ / eye_frames_ : 0.0, 1) +
             ", eyeMissMm=" + Number(eye_frames_ ? eye_miss_sum_mm_ / eye_frames_ : 0.0, 1) +
             ", eyePredictMissMm=" + EyePredictMissText(eye_predict_sum_mm_, eye_predict_frames_, eye_prediction_.damping) +
-            (eye_probe_ ? EyeProbeTextLocked() : std::string()) +
+            (eye_probe_ ? EyeProbeTextLocked() : std::string()) + PoseProbeTextLocked() +
             ", gpuStartMs=" + MedianAndMax(gpu_start_ms_) + ", gpuDoneMs=" + MedianAndMax(gpu_done_ms_) +
             ", captureDoneMs=" + MedianAndMax(capture_done_ms_) + ", analysisMs=" + MedianAndMax(analysis_ms_) +
             ", measureLagMs=" + MedianAndMax(measure_lag_ms_) +
@@ -9335,6 +10670,8 @@ void FrameGenPresenter::NewSummaryWindowLocked(Clock::time_point now, double sta
     eye_predict_sum_mm_ = {};
     eye_predict_frames_ = 0;
     eye_probe_window_ = {};
+    pose_probe_window_ = {};
+    pose_probe_meter_.NewWindow();
     gpu_start_ms_.clear();
     gpu_done_ms_.clear();
     capture_done_ms_.clear();
@@ -9370,7 +10707,8 @@ void FrameGenPresenter::NewSummaryWindowLocked(Clock::time_point now, double sta
 
 bool FrameGenPresenter::AnalyzeJit(const XrCompositionLayerProjection& projection, const PendingFrame& frame,
                                    FrameGenSynthesisMode mode, FrameCopy copy, const JitFrame& score,
-                                   std::shared_ptr<const FrameGenQuadFrame> quad) {
+                                   std::shared_ptr<const FrameGenQuadFrame> quad,
+                                   std::span<const FrameGenViewGeometry> rendered_views) {
     XrTime previous_time = 0;
     {
         std::scoped_lock lock(mutex_);
@@ -9387,18 +10725,18 @@ bool FrameGenPresenter::AnalyzeJit(const XrCompositionLayerProjection& projectio
     Analysis analysis;
     std::vector<std::vector<XrCompositionLayerProjectionView>> sets;
     std::vector<std::uint8_t> exact;
-    const bool ok =
-        Generate(projection, frame, mode, {}, sets, exact, true, &analysis, quad ? &quad->composition : nullptr);
+    const bool ok = Generate(projection, frame, mode, {}, sets, exact, true, &analysis,
+                             quad ? &quad->composition : nullptr, rendered_views);
     // A frame that did not reach the GPU history is not the previous frame
     // of the next one (see RunCycle).
-    if (ok) RecordReal(projection, frame.app_time, frame.sequence);
+    if (ok) RecordReal(projection, frame.app_time, frame.sequence, frame.pose_time, rendered_views);
     std::scoped_lock lock(mutex_);
     if (!ok || !compositor_running_ || !copy.valid || !copy.has_projection) {
         // Not kept: the frame is shown unchanged in its own refresh and
         // nothing is generated from it (frames are found by id).
         InvalidateContinuityLocked();
         if (!score.scored) {
-            UpdateLeadLocked(false, score.slack_ms, score.lead, score.multiplier);
+            UpdateJitLeadLocked(score, false, score.slack_ms);
         }
         return false;
     }
@@ -9474,7 +10812,8 @@ bool FrameGenPresenter::AnalyzeJit(const XrCompositionLayerProjection& projectio
 }
 
 XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const ThreadedFrame& frame,
-                                           Clock::time_point entered, const FrameGenQuadFrame* quad) {
+                                           Clock::time_point entered, const FrameGenQuadFrame* quad,
+                                           std::span<const FrameGenViewGeometry> rendered_views) {
     // Claimed in the layer's xrEndFrame (ClaimQuadFrame): its primary
     // projection holds the four source views.
     const bool claimed = frame.quad && quad && quad->route == FrameGenQuadRoute::kClaimed;
@@ -9487,6 +10826,14 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     std::unique_lock lock(mutex_);
     end_thread_ = std::this_thread::get_id();
     NoteDisplayOffsetLocked(info.displayTime, frame.predicted, frame.reported_period);
+    if (renderable) {
+        // The pose probe: its first eye as rendered, until its refresh.
+        PendingFrame probed;
+        probed.sequence = frame.id;
+        probed.app_time = frame.predicted;
+        probed.pose_time = frame.pose_time;
+        QueuePoseProbeLocked(*projection, frame.target_time, probed);
+    }
     const double latency = std::chrono::duration<double, std::milli>(entered - frame.wait_return).count();
     app_latency_ms_ = app_latency_ms_ <= 0.0 ? latency : app_latency_ms_ * 0.9 + latency * 0.1;
     app_work_ms_ += latency;
@@ -9516,45 +10863,79 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     // frame after either is needed in its own refresh.
     const bool follows = frame.interpolate && !jit_frames_.empty() && !jit_frames_.back().as_is &&
                          frame.target_time - jit_frames_.back().time <= PauseLimitLocked();
-    const XrTime needed = follows ? std::min(frame.target_time, jit_frames_.back().time + period) : frame.target_time;
+    const bool phase_fresh_entered = PhaseFreshLocked(entered);
+    XrTime needed = follows ? std::min(frame.target_time, jit_frames_.back().time + period) : frame.target_time;
     // Interpolating with a refresh between it and the newest real frame,
     // that refresh shows it moved: its motion is needed then, not only its
     // capture.
-    const bool moved_first = needed < frame.target_time - period / 2;
+    bool moved_first = needed < frame.target_time - period / 2;
+    if (frame.continuous && phase_fresh_entered && period > 0) {
+        const XrDuration snap_ns = ContinuousSnapNs(period);
+        auto first_grid_at_or_after = [&](XrTime threshold) -> XrTime {
+            const XrDuration diff = threshold - phase_xr_;
+            const std::int64_t k = diff >= 0 ? (diff + period - 1) / period : -((-diff) / period);
+            return phase_xr_ + static_cast<XrDuration>(k) * period;
+        };
+        const XrTime self_grid = first_grid_at_or_after(frame.target_time - snap_ns);
+        if (follows) {
+            const XrTime after_prev = first_grid_at_or_after(jit_frames_.back().time + snap_ns + 1);
+            needed = std::min(self_grid, after_prev);
+        } else {
+            needed = self_grid;
+        }
+        moved_first = std::llabs(needed - frame.target_time) > snap_ns;
+    }
     // A refresh already past (before the runtime's last paced wait) maps
     // back on the same clock: the frame is that much late.
     std::optional<double> slack_ms;
     Clock::time_point needed_due{};
-    if (phase_wall_ != Clock::time_point{}) {
+    if (phase_fresh_entered) {
         needed_due = phase_wall_ + std::chrono::nanoseconds(needed - phase_xr_);
         slack_ms = std::chrono::duration<double, std::milli>(needed_due - std::chrono::milliseconds(2) - entered).count();
     }
     if (renderable && slack_ms) {
         AddSample(end_slack_ms_, *slack_ms, kMaxFrameSamples);
     }
-    // Ending after its refresh was due, it is late at once. Otherwise it is
-    // judged when a refresh first chooses it: its game frame must have
-    // reached the GPU by then too (CompositorLoop). One with no projection (a
-    // loading screen or a menu) moves the lead neither way: nothing is
-    // generated from it, and a game's late loading frames raised it to its
-    // cap (Star Citizen's 93 s loading screen, 2026-10-14: 2 -> 8, then a
-    // pose horizon of 152 ms for the first 12 s of play).
-    const bool late = slack_ms && *slack_ms < 0.0;
-    if (late) {
-        ++totals_.late_cpu;
-        if (renderable) {
-            UpdateLeadLocked(true, slack_ms, frame.lead, frame.multiplier);
-        }
-    }
+    const bool after_pause = real_end_ && entered > *real_end_ &&
+                             entered - *real_end_ > std::chrono::nanoseconds(PauseLimitLocked());
     JitFrame score;
     score.lead = frame.lead;
+    // Interpolation deadline ownership (CREDIT / E4): frame B's first
+    // interpolation slot (A.target + period) was fixed by A's grant/lead, not
+    // B's. Score B's first-interpolation deadline against A's lead so lead
+    // adjustments are causal and do not overshoot.
+    score.deadline_lead =
+        (follows && moved_first && jit_frames_.back().multiplier == frame.multiplier && jit_frames_.back().lead > 0)
+            ? jit_frames_.back().lead
+            : frame.lead;
     score.multiplier = frame.multiplier;
     score.needed = needed;
+    score.grant = frame.wait_return;
+    // Ending after its refresh was due, it is late at once. Otherwise it is
+    // judged when a refresh first chooses it: its game frame must have
+    // reached the GPU by then too (CompositorLoop). Frames ending a pause
+    // (> PauseLimitLocked, e.g. a 1 s hitch/loading stall) do not poison the
+    // steady-state lead floor.
+    const bool late = slack_ms && *slack_ms < 0.0;
+    if (after_pause) {
+        phase_delay_ms_ = 0.0;
+        e4_slack_.clear();
+    }
+    if (late) {
+        ++totals_.late_cpu;
+        if (renderable && !after_pause) {
+            UpdateJitLeadLocked(score, true, slack_ms);
+        }
+    }
     // Moved at its first refresh, it could have come only as much later as
     // its analysis leaves (its capture is judged when that refresh nears).
     score.slack_ms = slack_ms && moved_first ? std::optional<double>(*slack_ms - analysis_lag_ms_) : slack_ms;
     score.capture_mark = last_capture_mark_; // its views were released before its end
-    score.scored = late;
+    score.scored = late || after_pause;
+    if (trace_queue_ && trace_.Enabled()) {
+        trace_.Record("q.needed", frame.id, needed, FrameGenTrace::Ns(needed_due), moved_first, late,
+                      static_cast<std::int64_t>(score.capture_mark), FrameGenTrace::Ns(entered));
+    }
     // A pause is not the game's pace.
     if (!jit_frames_.empty() && frame.target_time > jit_frames_.back().time &&
         frame.target_time - jit_frames_.back().time <= PauseLimitLocked()) {
@@ -9569,10 +10950,12 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
                                           [&](const ThreadedFrame& pending) { return pending.id == frame.id; }),
                            threaded_frames_.end());
     // Composing quad views, only a claimed frame is measured. Any other
-    // (the layer composed it) is shown as it is in its own refresh, after
-    // the frames before it, and nothing is generated across it.
+    // (the layer composed it, or an emergency 3-layer quadviews split fallback)
+    // is shown as it is in its own refresh, after the frames before it, and
+    // nothing is generated across it.
+    const bool split_fallback = quad && quad->split_fallback;
     const bool usable = renderable && copied && compositor_running_;
-    const bool measure = usable && (claimed || !quad_mode_);
+    const bool measure = usable && !split_fallback && (claimed || !quad_mode_);
     const bool as_is = usable && !measure;
     // Shown as it is (the fallback when nothing is written), only while its
     // images are still the newest in their swapchains.
@@ -9621,9 +11004,9 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
         jit_shown_as_is_ = false;
         InvalidateContinuityLocked();
     }
-    if (renderable && !measure && !late) {
+    if (renderable && !measure && !late && !after_pause) {
         // Not kept: on time.
-        UpdateLeadLocked(false, slack_ms, frame.lead, frame.multiplier);
+        UpdateJitLeadLocked(score, false, slack_ms);
     }
     generation_pending_ = measure;
     WakeSlots();
@@ -9631,6 +11014,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
     if (measure) {
         PendingFrame pending;
         pending.app_time = frame.target_time;
+        pending.pose_time = frame.pose_time;
         pending.end_time = info.displayTime;
         pending.sequence = frame.id;
         pending.period = period;
@@ -9642,6 +11026,11 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
         pending.generated_due = needed_due != Clock::time_point{} && !moved_first
                                     ? needed_due + std::chrono::nanoseconds(period)
                                     : needed_due;
+        pending.grant = frame.wait_return;
+        pending.lead = frame.lead;
+        pending.deadline_lead = score.deadline_lead;
+        pending.multiplier = frame.multiplier;
+        pending.moved_first = moved_first;
         // A claimed frame keeps its composition and eye views, made for its
         // own display time, for every frame written from it.
         std::shared_ptr<FrameGenQuadFrame> kept_quad;
@@ -9653,7 +11042,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
         const bool kept =
             AnalyzeJit(*projection, pending,
                        frame.interpolate ? FrameGenSynthesisMode::kInterpolate : FrameGenSynthesisMode::kExtrapolate,
-                       std::move(copy), score, std::move(kept_quad));
+                       std::move(copy), score, std::move(kept_quad), rendered_views);
         if (claimed && !kept) {
             lock.lock();
             ++totals_.quad_unanalyzed;
@@ -9675,6 +11064,7 @@ XrResult FrameGenPresenter::ThreadedEndJit(const XrFrameEndInfo& info, const Thr
         source.views = quad->source_views.data();
         PendingFrame pending;
         pending.app_time = frame.target_time;
+        pending.pose_time = frame.pose_time;
         pending.end_time = info.displayTime;
         pending.sequence = frame.id;
         pending.period = period;
@@ -9733,6 +11123,7 @@ FrameGenPresenter::JitChoice FrameGenPresenter::ChooseJitLocked(XrTime time, XrD
     due = false;
     const std::size_t count = std::min(limit, jit_frames_.size());
     const XrDuration half = period / 2;
+    const XrDuration snap_ns = (interpolate && ContinuousDynamicLocked()) ? ContinuousSnapNs(period) : half;
     // A real frame on its way that this refresh needs: interpolating, any
     // (the frames past the newest are made from the next); extrapolating,
     // one rendered for this refresh or an earlier one.
@@ -9748,7 +11139,7 @@ FrameGenPresenter::JitChoice FrameGenPresenter::ChooseJitLocked(XrTime time, XrD
     // The newest real frame whose own refresh is this one or earlier.
     std::size_t index = count;
     for (std::size_t i = count; i-- > 0;) {
-        if (jit_frames_[i].time <= time + half) {
+        if (jit_frames_[i].time <= time + snap_ns) {
             index = i;
             break;
         }
@@ -9762,7 +11153,7 @@ FrameGenPresenter::JitChoice FrameGenPresenter::ChooseJitLocked(XrTime time, XrD
         return choice;
     }
     const JitFrame& frame = jit_frames_[index];
-    if (time <= frame.time + half) {
+    if (time <= frame.time + snap_ns) {
         choice.index = index; // its own refresh: its exact copy
         return choice;
     }
@@ -9836,13 +11227,83 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
         write.as_is = true;
         return false;
     }
+    bool may_repeat = false;
+    bool shader_flow = false;
+    {
+        std::scoped_lock lock(mutex_);
+        may_repeat = jit_started_ && !(gpu_ && gpu_->SoftwareAdapter());
+        shader_flow = interpolate_flow_active_ != "hardware";
+        last_synth_motion_wait_ms_ = 0.0;
+    }
+    const auto lock_budget = std::chrono::nanoseconds(std::max<XrDuration>(refresh_period / 3, 2'000'000));
+    const auto lock_gpu = [&](std::uint64_t frame_id, int stage) -> std::unique_lock<std::timed_mutex> {
+        const auto asked = Clock::now();
+        std::unique_lock<std::timed_mutex> gpu_lock(gpu_mutex_, std::defer_lock);
+        if (may_repeat) {
+            (void)gpu_lock.try_lock_for(lock_budget);
+        } else {
+            gpu_lock.lock();
+        }
+        const auto finished = Clock::now();
+        lock_wait_ms += Milliseconds(finished - asked);
+        if (trace_queue_ && (!gpu_lock || finished - asked >= std::chrono::microseconds(50)) && trace_.Enabled()) {
+            trace_.Record("q.lock", frame_id, stage, FrameGenTrace::Ns(asked), FrameGenTrace::Ns(finished), !gpu_lock,
+                          may_repeat ? FrameGenTrace::Ns(asked + lock_budget) : 0, 0);
+        }
+        return gpu_lock;
+    };
     {
         // Lock order: GPU, presenter.
-        const auto asked = Clock::now();
-        std::scoped_lock gpu_lock(gpu_mutex_);
-        lock_wait_ms += Milliseconds(Clock::now() - asked);
+        auto gpu_lock = lock_gpu(source->id, 1);
+        if (!gpu_lock) {
+            std::scoped_lock lock(mutex_);
+            AddSample(synth_lock_ms_, lock_wait_ms);
+            ++repeated_;
+            write.lock_busy = true;
+            return false;
+        }
         if (!gpu_) {
             return false;
+        }
+        // When Balanced Shader Flow analysis is already in flight behind a
+        // completed capture, wait briefly (<= 2.4 ms, deducted from any
+        // RunningStart pre-end window) on its GPU fence instead of emitting a
+        // motion-late fallback and paying a full +1 refresh latency penalty.
+        if (shader_flow && !source->as_is && !JitCopyOnly(*source, choice) && !gpu_->SoftwareAdapter() &&
+            Clock::now() >= source->motion_not_before && !gpu_->Measured(source->analyzed) &&
+            gpu_->Captured(source->analyzed)) {
+            const std::uint64_t mmark = gpu_->MeasuredMark(source->analyzed);
+            if (mmark != 0) {
+                FrameGenGpu* const gpu = gpu_.get();
+                const auto wait_budget = std::chrono::nanoseconds(
+                    std::min<XrDuration>(2'400'000, std::max<XrDuration>(500'000, refresh_period / 4)));
+                gpu_lock.unlock();
+                const auto wait_begin = Clock::now();
+                thread_local struct MeasureTimer {
+                    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                           TIMER_ALL_ACCESS);
+                    ~MeasureTimer() {
+                        if (handle) CloseHandle(handle);
+                    }
+                } measure_timer;
+                (void)gpu->WaitMeasuredUntil(mmark, wait_begin + wait_budget, measure_timer.handle);
+                const double waited_ms = Milliseconds(Clock::now() - wait_begin);
+                {
+                    std::scoped_lock lock(mutex_);
+                    last_synth_motion_wait_ms_ = waited_ms;
+                }
+                gpu_lock = lock_gpu(source->id, 1);
+                if (!gpu_lock) {
+                    std::scoped_lock lock(mutex_);
+                    AddSample(synth_lock_ms_, lock_wait_ms);
+                    ++repeated_;
+                    write.lock_busy = true;
+                    return false;
+                }
+                if (!gpu_) {
+                    return false;
+                }
+            }
         }
         // Interpolating, a frame between two real frames whose newer one's
         // motion is not measured yet gives way to the fallback (the older one
@@ -10054,9 +11515,14 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
     bool ok = false;
     bool edges_filled = false; // FrameGenGpu::EdgesFilled after the write
     {
-        const auto asked = Clock::now();
-        std::scoped_lock gpu_lock(gpu_mutex_);
-        lock_wait_ms += Milliseconds(Clock::now() - asked);
+        auto gpu_lock = lock_gpu(frame.id, 2);
+        if (!gpu_lock) {
+            std::scoped_lock lock(mutex_);
+            AddSample(synth_lock_ms_, lock_wait_ms);
+            ++repeated_;
+            write.lock_busy = true;
+            return false;
+        }
         ok = gpu_ != nullptr;
         // A capture since its readiness above may have taken a ring slot it
         // needs (the game releases its next frame meanwhile): unmoved, or
@@ -10201,7 +11667,7 @@ bool FrameGenPresenter::SynthesizeJit(std::optional<JitFrame>& source, JitChoice
     return true;
 }
 
-void FrameGenPresenter::CompositorLoop() {
+void FrameGenPresenter::CompositorLoop(std::uint64_t session_generation) {
     // A compositor-like thread: it must make every refresh even while the
     // game saturates the CPU.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -10210,6 +11676,10 @@ void FrameGenPresenter::CompositorLoop() {
     std::unique_lock lock(mutex_);
     const FrameGenRuntimeCalls calls = compositor_calls_;
     const XrSession session = session_;
+    const auto session_ended = [&] {
+        return session_ending_.load(std::memory_order_acquire) ||
+               session_generation_.load(std::memory_order_acquire) != session_generation;
+    };
     void* const timer = compositor_timer_;
     std::vector<const XrCompositionLayerBaseHeader*> pointers;
     const auto ns = [](XrDuration duration) { return std::chrono::nanoseconds(duration); };
@@ -10226,6 +11696,7 @@ void FrameGenPresenter::CompositorLoop() {
                              clock_displaced_ || slot_index_ >= drain_started_slot_ + kDrainRefreshes;
         return threaded_frames_.empty() && (!jit_ || (!generation_pending_ && reached));
     };
+    bool runtime_failed = false;
     while (!compositor_stop_ && !(compositor_drain_ && drained())) {
         // A runtime frame the application began before the switch owns the
         // runtime until it ends: no runtime wait while any frame is open (a
@@ -10245,7 +11716,10 @@ void FrameGenPresenter::CompositorLoop() {
                                "ended; continuing past it.");
             }
         }
-        if (compositor_stop_) {
+        if (compositor_stop_ || session_ended()) {
+            if (session_ended()) {
+                runtime_failed = true;
+            }
             break;
         }
         frames_.clear(); // anything left never reached the runtime
@@ -10256,8 +11730,53 @@ void FrameGenPresenter::CompositorLoop() {
         const auto called = Clock::now();
         const XrResult waited = RuntimeWait(calls, session, &wait_info, &frame_state);
         const auto returned = Clock::now();
+        if (session_ended()) {
+            // Session ended while this thread was parked in xrWaitFrame: issue
+            // zero further runtime calls (no pose probes, no Begin/End).
+            lock.lock();
+            runtime_failed = true;
+            break;
+        }
+        if (abandoned_.load(std::memory_order_acquire)) {
+            lock.lock();
+            if (XR_SUCCEEDED(waited) && !session_ended() && started_) {
+                // Late return on a still-active session: balance the waited
+                // runtime frame before relinquishing runtime ownership so the
+                // app's subsequent inline xrWaitFrame does not stall or violate
+                // frame order.
+                const XrTime close_time = frame_state.predictedDisplayTime;
+                const XrEnvironmentBlendMode blend =
+                    newest_copy_.valid ? newest_copy_.blend_mode : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                lock.unlock();
+                {
+                    std::unique_lock submit_lock(submit_mutex_);
+                    XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
+                    if (XR_SUCCEEDED(RuntimeBegin(calls, session, &begin_info))) {
+                        XrFrameEndInfo close_info{XR_TYPE_FRAME_END_INFO};
+                        close_info.displayTime = close_time;
+                        close_info.environmentBlendMode = blend;
+                        close_info.layerCount = 0;
+                        close_info.layers = nullptr;
+                        (void)RuntimeEnd(calls, session, &close_info, false);
+                    }
+                }
+                lock.lock();
+                presenter_frame_open_ = false;
+            }
+            runtime_failed = true;
+            break;
+        }
+        if (XR_SUCCEEDED(waited)) {
+            // The pose probe: real frames whose refresh this is.
+            ResolvePoseProbes(session, frame_state.predictedDisplayTime, frame_state.predictedDisplayPeriod);
+        }
         lock.lock();
+        if (session_ended()) {
+            runtime_failed = true;
+            break;
+        }
         if (XR_FAILED(waited)) {
+            runtime_failed = true;
             PauseLocked("runtime xrWaitFrame failed on the presenter thread (" + std::to_string(waited) + ")");
             break;
         }
@@ -10330,6 +11849,10 @@ void FrameGenPresenter::CompositorLoop() {
                                [&] { return compositor_stop_ || eligible(); });
             }
         }
+        if (session_ended()) {
+            runtime_failed = true;
+            break;
+        }
         if (eligible()) {
             // Real frames keep the spacing generated ones get. The request
             // stays: only this thread or a stop after it clears it.
@@ -10363,9 +11886,11 @@ void FrameGenPresenter::CompositorLoop() {
             // Real frames a later refresh needs came ahead of it; those whose
             // game frames are on the GPU already: their lead had a refresh to
             // spare (ScoreLeadLocked).
+            const bool continuous_scoring = ContinuousDynamicLocked();
             for (JitFrame& kept : jit_frames_) {
                 if (!rendered) {
-                    kept.scored = kept.scored || kept.time <= slot_time_ + period / 2;
+                    const XrTime ref_time = continuous_scoring ? kept.needed : kept.time;
+                    kept.scored = kept.scored || ref_time <= slot_time_ + period / 2;
                 } else if (!kept.scored && kept.needed > slot_time_ + period / 2) {
                     kept.ahead = true;
                     if (!kept.captured_early) {
@@ -10645,11 +12170,25 @@ void FrameGenPresenter::CompositorLoop() {
                     bit(write.ring_exhausted, 8) | bit(write.as_is, 9) | bit(write.failed, 10) | bit(choice.cover, 11) |
                     bit(submit, 12) | bit(distinct, 13) | bit(generated, 14) | bit(choice.index.has_value(), 15) |
                     (static_cast<std::int64_t>(path) << 16) | (static_cast<std::int64_t>(shown_mode + 3) << 20) |
-                    bit(write.ring_short, 24);
+                    bit(write.ring_short, 24) | bit(write.lock_busy, 25);
                 trace_.Record("pick", shown_id, time, shown_frame != jit_frames_.end() ? shown_frame->time : 0, flags,
                               static_cast<std::int64_t>(std::llround(shown_fraction * 1e6)),
                               shown_frame != jit_frames_.end() ? shown_frame->previous_time : 0,
                               static_cast<std::int64_t>(chosen_id.value_or(0)));
+            }
+            std::uint64_t budget_source = 0;
+            Clock::time_point budget_grant{};
+            if (source_budget_.Enabled() && !source_budget_.Held() && !DynamicLocked() && !quad_mode_ && rendered &&
+                written && submit && distinct && usable && jit_shown_) {
+                const auto kept_budget = find_kept(std::get<0>(*jit_shown_));
+                if (kept_budget != jit_frames_.end() && !kept_budget->as_is) {
+                    budget_source = kept_budget->id;
+                    budget_grant = kept_budget->grant;
+                }
+            }
+            if (session_ended()) {
+                runtime_failed = true;
+                break;
             }
             lock.unlock();
             XrFrameEndInfo end_info =
@@ -10665,20 +12204,43 @@ void FrameGenPresenter::CompositorLoop() {
             // Nothing current to show: the frame is begun, not ended, so the
             // runtime shows its last frame again (the next begin discards it).
             XrResult result = RuntimeBegin(calls, session, &begin_info);
+            const auto submitted_at = budget_source ? Clock::now() : Clock::time_point{};
             if (XR_SUCCEEDED(result) && submit) {
                 result = RuntimeEnd(calls, session, &end_info, true);
             }
-            submit_lock.unlock();
             lock.lock();
+            if (budget_source && end_info.layerCount && XR_SUCCEEDED(result) && !compositor_drain_ &&
+                !compositor_stop_ && !DynamicLocked()) {
+                FrameGenSourceBudget::Ms effective_limit = source_budget_.Limit();
+                if (!source_budget_override_ && period > 0) {
+                    const std::uint32_t mult = std::max(2u, EffectiveMultiplierLocked());
+                    const double scale = settings_.synthesis_mode == FrameGenSynthesisMode::kInterpolate ? 3.5 : 3.0;
+                    const auto cadence_budget = FrameGenSourceBudget::Ms(static_cast<std::int64_t>(
+                        std::ceil(static_cast<double>(period) * static_cast<double>(mult) * scale / 1e6)));
+                    effective_limit = std::max(effective_limit, cadence_budget);
+                }
+                if (source_budget_.Observe(budget_source, budget_grant, submitted_at, effective_limit)) {
+                    trace_.Record("q.budget", budget_source, 1, effective_limit.count(),
+                                  FrameGenTrace::Ns(submitted_at) - FrameGenTrace::Ns(budget_grant));
+                    if (logger_) {
+                        logger_->Info("Frame Generation first-use budget exceeded in two windows. "
+                                      "Passing real frames through until the game recovers.");
+                    }
+                    WakeSlots();
+                }
+            }
             if (!submit) {
                 presenter_frame_open_ = XR_SUCCEEDED(result);
-            } else {
+            }
+            submit_lock.unlock();
+            if (submit) {
                 // Generated frames count once, when first shown.
                 const bool moved = distinct && written && !write.exact;
                 generated_ += moved ? 1 : 0;
                 NoteSubmissionLocked(distinct, moved);
             }
             if (XR_FAILED(result)) {
+                runtime_failed = true;
                 PauseLocked("runtime rejected a frame from the presenter thread (" + std::to_string(result) + ")");
                 break;
             }
@@ -10738,6 +12300,10 @@ void FrameGenPresenter::CompositorLoop() {
         const XrCompositionLayerFlags flags = extrapolated_.flags;
         const XrTime time = slot_time_;
         const bool should_render = slot_should_render_;
+        if (session_ended()) {
+            runtime_failed = true;
+            break;
+        }
         lock.unlock();
         XrFrameEndInfo end_info = BuildFrame(content, use_generated ? &views : nullptr, space, flags, views_exact, pointers);
         end_info.displayTime = time;
@@ -10756,11 +12322,32 @@ void FrameGenPresenter::CompositorLoop() {
         lock.lock();
         NoteSubmissionLocked(distinct, use_generated && !views_exact);
         if (XR_FAILED(result)) {
+            runtime_failed = true;
             PauseLocked("runtime rejected a frame from the presenter thread (" + std::to_string(result) + ")");
             break;
         }
     }
-    if (jit_) {
+    if (presenter_frame_open_ && !abandoned_ && !runtime_failed && !session_ended()) {
+        // Close any frame begun without a submission before leaving the
+        // presenter thread so session teardown/re-entry never sees an open
+        // runtime frame.
+        const XrTime close_time = slot_time_;
+        const XrEnvironmentBlendMode blend =
+            newest_copy_.valid ? newest_copy_.blend_mode : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        lock.unlock();
+        {
+            std::unique_lock submit_lock(submit_mutex_);
+            XrFrameEndInfo close_info{XR_TYPE_FRAME_END_INFO};
+            close_info.displayTime = close_time;
+            close_info.environmentBlendMode = blend;
+            close_info.layerCount = 0;
+            close_info.layers = nullptr;
+            (void)RuntimeEnd(calls, session, &close_info, false);
+        }
+        lock.lock();
+        presenter_frame_open_ = false;
+    }
+    if (jit_ && !abandoned_) {
         // Output images acquired for a frame that was never written go back,
         // and ones replaced while composing quad views go: nothing shows them
         // once the run that wrote them has ended (they would stay through
@@ -10772,6 +12359,7 @@ void FrameGenPresenter::CompositorLoop() {
     }
     compositor_thread_id_ = 0;
     compositor_running_ = false;
+    compositor_thread_active_.store(false, std::memory_order_release);
     compositor_phase_ = "stopped";
     slot_request_.reset();
     WakeSlots();
@@ -10816,6 +12404,11 @@ FrameGenStatus FrameGenPresenter::Status() const {
     status.retry_pending = state_ == FrameGenState::kPaused && automatic_retries_ < retry_attempts_;
     status.multiplier = EffectiveMultiplierLocked();
     status.dynamic = DynamicLocked();
+    status.applies_color =
+        state_ == FrameGenState::kActive && compositor_running_ && jit_ && quad_mode_ && output_color_capable_;
+    status.dampening = dampening_strength_;
+    status.dampening_ms = dampening_last_ms_;
+    status.dampening_layer_above = display_offset_earlier_ >= 30;
     status.automatic = settings_.multiplier == FrameGenMultiplier::kAuto ||
                        (settings_.multiplier == FrameGenMultiplier::kDynamic && !status.dynamic);
     status.full_rate = full_rate_ && state_ == FrameGenState::kActive;
@@ -10926,6 +12519,7 @@ FrameGenStatus FrameGenPresenter::Status() const {
     status.output_bytes = output_bytes_;
     status.memory = memory_budget_;
     status.gpu_gating = gpu_gate_enabled_ && gpu_gate_armed_;
+    status.source_standby = source_budget_.Held();
     status.gpu_waits = totals_.gpu_waits;
     status.gpu_wait_timeouts = totals_.gpu_wait_timeouts;
     status.pauses = totals_.pauses;
@@ -10970,7 +12564,7 @@ std::string FrameGenHalvingRemedy(std::string_view runtime) {
     // half rate when it misses frames (the log names them all).
     const auto has = [&](std::string_view part) { return runtime.find(part) != std::string_view::npos; };
     if (has("Pimax")) return "turn off Smart Smoothing in Pimax Play";
-    if (has("SteamVR")) return "turn off Motion Smoothing in SteamVR";
+    if (has("SteamVR")) return "turn off Motion Smoothing and per-application throttling in SteamVR";
     if (has("Virtual Desktop") || has("VirtualDesktop")) return "turn off SSW in Virtual Desktop";
     if (has("Oculus") || has("Meta")) return "turn off ASW";
     return {};
@@ -11015,6 +12609,13 @@ FrameGenOsdText DescribeFrameGen(const FrameGenStatus& status, bool started) {
     case FrameGenState::kActive: {
         text.badge = "STBY";
         text.state = "standby";
+        if (status.source_standby) {
+            text.row = std::string("Standby") + kOsd + "Latency";
+            text.detail = "Showing game frames until the game recovers";
+            text.compact = text.row;
+            text.reason = "First-use budget exceeded";
+            return text;
+        }
         // Composed quad views frames kept failing to be written: frames pass
         // straight through for a while, whatever else the state says.
         if (status.quad_declining || (status.full_rate && !status.reason.empty())) {

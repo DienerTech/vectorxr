@@ -89,6 +89,27 @@ function fit(label: string, max: number, fontSize: number): number | undefined {
       <text x="260" y="132" class="gd-small">{{ t('guides.diagram.generatedFrame') }}</text>
     </svg>
 
+    <!-- Performance Crop: the kept rectangle inside each eye's full view. -->
+    <svg v-else-if="id === 'crop'" viewBox="0 0 640 170" role="img" :aria-label="t('guides.diagram.cropped')">
+      <g v-for="eye in [{ x: 30, outerLeft: true, label: t('guides.diagram.leftEye') }, { x: 330, outerLeft: false, label: t('guides.diagram.rightEye') }]" :key="eye.x">
+        <rect :x="eye.x" y="10" width="260" height="130" rx="12" class="gd-wait" />
+        <rect :x="eye.outerLeft ? eye.x + 26 : eye.x" y="21" width="234" height="89" rx="8" class="gd-accent" />
+        <text :x="eye.x + 130" y="70" text-anchor="middle" class="gd-label gd-label-strong" :textLength="fit(t('guides.diagram.kept'), 220, 15)" lengthAdjust="spacingAndGlyphs">{{ t('guides.diagram.kept') }}</text>
+        <text :x="eye.x + 130" y="131" text-anchor="middle" class="gd-small">{{ t('guides.diagram.cropped') }}</text>
+        <text :x="eye.x + 130" y="162" text-anchor="middle" class="gd-small">{{ eye.label }}</text>
+      </g>
+    </svg>
+
+    <!-- Sharpening & Color: the same scene before and after. -->
+    <svg v-else-if="id === 'image'" viewBox="0 0 640 170" role="img" :aria-label="t('guides.diagram.after')">
+      <g v-for="side in [{ x: 40, after: false }, { x: 340, after: true }]" :key="side.x">
+        <rect :x="side.x" y="10" width="260" height="130" rx="12" class="gd-box" />
+        <path :d="`M ${side.x + 10} 120 L ${side.x + 90} 60 L ${side.x + 140} 100 L ${side.x + 190} 50 L ${side.x + 250} 120 Z`" :class="side.after ? 'gd-mountain-sharp' : 'gd-mountain-soft'" />
+        <circle :cx="side.x + 210" cy="38" r="14" :class="side.after ? 'gd-sun-sharp' : 'gd-sun-soft'" />
+        <text :x="side.x + 130" y="162" text-anchor="middle" class="gd-small">{{ side.after ? t('guides.diagram.after') : t('guides.diagram.before') }}</text>
+      </g>
+    </svg>
+
     <!-- Pivot: a small head turn gives a larger view turn. -->
     <svg v-else-if="id === 'pivot'" viewBox="0 0 640 180" role="img" :aria-label="t('guides.diagram.viewTurns')">
       <circle cx="200" cy="150" r="16" class="gd-box" />

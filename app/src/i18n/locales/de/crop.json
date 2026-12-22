@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "Schneidet die Ränder des Bildes jedes Auges ab, auf die du selten schaust, damit das Spiel kleinere Bilder mit weniger Pixeln rendert. Stelle es pro Spiel ein und vergleiche die Bildrate.",
+  "restartNote": "Wirkt beim nächsten Start des Spiels.",
+  "restartToApply": {
+    "label": "Spiel neu starten zum Anwenden:",
+    "body": "{label} Das Spiel legt die Größe seiner Bilder beim Start fest. Performance Crop ein- oder auszuschalten und jede Änderung auf dieser Seite wirkt daher beim nächsten Start."
+  },
+  "notes": {
+    "title": "Bevor du es nutzt",
+    "summary": "Schwarze Ränder, abgeschnittene HUDs und wann es hilft",
+    "borders": {
+      "label": "Schwarze Ränder.",
+      "body": "{label} Die abgeschnittenen Ränder erscheinen im Headset schwarz, und du siehst an den Seiten, oben und unten weniger. Mach eine Pause, wenn es sich unangenehm anfühlt."
+    },
+    "hud": {
+      "label": "Abgeschnittenes HUD.",
+      "body": "{label} HUD-Elemente und Instrumente nahe den Bildrändern können abgeschnitten werden."
+    },
+    "fps": {
+      "label": "Kein garantierter FPS-Gewinn.",
+      "body": "{label} Es hilft nur, wenn das Spiel in der kleineren Größe rendert, die VectorXR anfordert, und die GPU die Bildrate begrenzt."
+    },
+    "quadviews": {
+      "label": "Mit Quadviews.",
+      "body": "{label} In Direct3D-11- oder Direct3D-12-Spielen, in denen VectorXR die Quad-Views selbst erzeugt, beschneidet Performance Crop die Randansichten, und die Fokusansichten bleiben im beschnittenen Bereich. Mit den eigenen Quad-Views eines Headsets (Varjo) und in anderen Spielen mit eingeschaltetem Quadviews bleibt es aus."
+    },
+    "runtime": {
+      "label": "Runtime-Unterstützung.",
+      "body": "{label} Benötigt eine OpenXR-Runtime, die ein geändertes Sichtfeld erlaubt."
+    },
+    "conflicts": {
+      "label": "Andere Sichtfeld-Layer.",
+      "body": "{label} Performance Crop bleibt aus, solange OpenXR-Layer-crop-fov geladen ist. Neben Quad-Views-Foveated bleibt es in Direct3D-11-Spielen aus, wenn dieser Layer in der Layer-Reihenfolge über VectorXR steht oder seine Einstellungen das Sichtfeld ändern. Mit OpenXR Toolkit dessen Sichtfeld-Überschreibung ausgeschaltet lassen: zwei Sichtfeldänderungen addieren sich. Steht OpenXR Toolkit in der Layer-Reihenfolge unter VectorXR, arbeiten sein Foveated Rendering und Upscaling am nicht zugeschnittenen Bild, und die Render-Größe wird doppelt reduziert: Setze es über VectorXR oder schalte diese Funktionen aus."
+    }
+  },
+  "status": {
+    "heading": "Laufende Spiele",
+    "unavailable": "Der Runtime-Status ist vorübergehend nicht verfügbar.",
+    "noSession": "Keine VR-Anwendung läuft"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Aktiv · kleinere Bilder",
+    "fullSize": "An, aber das Spiel behielt Bilder in voller Größe",
+    "pending": "Warte auf die Bilder des Spiels",
+    "immutable": "Nicht verfügbar: Die Runtime hält das Sichtfeld fest",
+    "noQuery": "Nicht angewendet: Das Spiel hat nie nach Ansichtsgrößen gefragt",
+    "quadviews": "Aus: mit den Quad-Views dieses Spiels nicht verfügbar",
+    "layerConflict": "Aus: Ein anderer Sichtfeld-Layer ist geladen",
+    "restart": "Spiel neu starten zum Anwenden",
+    "notStereo": "Aus: Das Spiel rendert keine Stereoansicht",
+    "off": "Aus",
+    "needsLayer": "Benötigt den aktualisierten VectorXR-Layer",
+    "unknown": "Status nicht verfügbar"
+  },
+  "defaultProfile": {
+    "heading": "Standardprofil",
+    "appliesTo": "Gilt für Spiele ohne aktiviertes eigenes Profil",
+    "toggleOn": "Standardprofil an",
+    "toggleOff": "Standardprofil aus",
+    "offNote": "Aus für Spiele ohne eigenes Profil. Eigene Profile unten schalten es für ihre Spiele trotzdem ein.",
+    "onWarning": {
+      "label": "An für jedes Spiel ohne eigenes Profil,",
+      "body": "{label} auch für solche, deren HUD nahe an den Rändern liegt. Sicherer ist es, dies auszulassen und für jedes geprüfte Spiel ein Profil anzulegen."
+    }
+  },
+  "customProfiles": {
+    "heading": "Eigene Profile",
+    "description": "Schalte Performance Crop pro Spiel ein. Das erste aktivierte passende Profil gewinnt.",
+    "add": "Profil hinzufügen",
+    "empty": "Noch keine eigenen Profile. Füge ein Profil hinzu, um Performance Crop für ein Spiel einzuschalten.",
+    "duplicateApplication": "{application} wird bereits von Profil {profile} verwendet. Das erste aktive Profil gewinnt."
+  },
+  "summary": {
+    "kept": "{width} % × {height} %",
+    "none": "Kein Zuschnitt"
+  },
+  "fields": {
+    "presets": {
+      "heading": "Voreinstellungen",
+      "intro": "Ein Ausgangspunkt; passe die Ränder unten an.",
+      "buttonTitle": "Setzt den oberen, unteren und äußeren Rand",
+      "mild": "Leicht",
+      "cockpit": "Cockpit",
+      "simRacing": "Sim Racing"
+    },
+    "edges": "Abgeschnittene Ränder",
+    "percentOfImage": "% des Augenbildes, die abgeschnitten werden",
+    "valueLabel": "{edge}, Prozent",
+    "top": {
+      "label": "Oben",
+      "help": "Wird oben von den Bildern beider Augen abgeschnitten."
+    },
+    "bottom": {
+      "label": "Unten",
+      "help": "Wird unten von den Bildern beider Augen abgeschnitten."
+    },
+    "vertical": {
+      "label": "Oben und unten",
+      "help": "Schneidet oben und unten gleich viel von den Bildern beider Augen ab."
+    },
+    "linked": {
+      "label": "Oben und unten koppeln",
+      "help": "Ein Regler setzt oben und unten gemeinsam. Beim Einschalten wird unten auf den Wert von oben gesetzt."
+    },
+    "outer": {
+      "label": "Äußere Ränder",
+      "help": "Wird am linken Rand des linken Auges und am rechten Rand des rechten Auges abgeschnitten."
+    },
+    "advanced": "Erweitert",
+    "inner": {
+      "label": "Nasenseite",
+      "help": "Wird am inneren Rand jedes Auges neben der Nase abgeschnitten. Beide Augen sehen diesen Bereich, schneide ihn also vorsichtig ab."
+    },
+    "result": {
+      "heading": "Ergebnis",
+      "kept": "Behaltenes Bild: {width} % breit × {height} % hoch",
+      "pixels": "Geschätzte gerenderte Pixel: {percent} %",
+      "note": "Vom vollen Augenbild, wenn das Spiel in der Größe rendert, die VectorXR anfordert.",
+      "diagram": "Der behaltene Bereich jedes Augenbildes",
+      "leftEye": "Linkes Auge",
+      "rightEye": "Rechtes Auge"
+    }
+  },
+  "fill": {
+    "heading": "Abgeschnittenen Bereich füllen",
+    "intro": "Zeigt im abgeschnittenen Bereich ein Bild statt Schwarz: einen Helm, einen Visierrahmen, einen Renn-Halo, eine einfache Farbe oder ein eigenes Bild.",
+    "live": "Wirkt, während das Spiel läuft",
+    "toggleOn": "Füllung an",
+    "toggleOff": "Füllung aus",
+    "offNote": "Aus: Der abgeschnittene Bereich bleibt schwarz.",
+    "style": {
+      "legend": "Bild",
+      "helmet": {
+        "label": "Helm",
+        "description": "Die Öffnung eines Helms: ein heller Rand um die Sicht, dahinter eine dunklere Schale."
+      },
+      "visor": {
+        "label": "Visier",
+        "description": "Ein dunkler Visierrahmen mit einer hellen Linie um die Sicht und Rippen darunter."
+      },
+      "halo": {
+        "label": "Renn-Halo",
+        "description": "Ein dunkles Cockpit mit dem Halo-Bügel, der sich über den oberen Rand der Sicht wölbt."
+      },
+      "color": {
+        "label": "Einfache Farbe",
+        "description": "Nur die Tönungsfarbe."
+      },
+      "image": {
+        "label": "Eigenes Bild",
+        "description": "Eine eigene PNG-Datei, über die gesamte Sicht beider Augen gelegt."
+      }
+    },
+    "tint": {
+      "label": "Tönung",
+      "help": "Multipliziert die Farben des Bildes. Weiß lässt sie unverändert.",
+      "colorAria": "Tönungsfarbe",
+      "hexAria": "Tönung als Hex-Farbe, zum Beispiel #FFFFFF"
+    },
+    "opacity": {
+      "label": "Deckkraft",
+      "help": "Wie stark das Bild über dem Schwarz des abgeschnittenen Bereichs sichtbar ist."
+    },
+    "brightness": {
+      "label": "Helligkeit",
+      "help": "100 lässt das Bild unverändert; 200 verdoppelt die Helligkeit."
+    },
+    "softness": {
+      "label": "Weiche Kante",
+      "help": "Wie weit vom Bild des Spiels entfernt das Bild aus dem Schwarz eingeblendet wird. Bei 0 beginnt es direkt an der Kante."
+    },
+    "rounding": {
+      "label": "Eckenrundung",
+      "help": "Wie rund die Ecken der Öffnung sind. 0 ist das abgeschnittene Rechteck, 100 ein Oval. Das Spiel rendert weiterhin das Rechteck; die Füllung verdeckt dessen Ecken.",
+      "needsFill": "Die Eckenrundung braucht die Füllung: Bei schwarzen Rändern gibt es nichts abzurunden."
+    },
+    "valueLabel": "{name}, Prozent",
+    "image": {
+      "title": "Bilddatei",
+      "none": "Kein Bild gewählt",
+      "choose": "PNG wählen…",
+      "clear": "Entfernen",
+      "pickerFailed": "Die Dateiauswahl konnte nicht geöffnet werden.",
+      "notPng": "Das Bild muss eine PNG-Datei sein."
+    },
+    "fit": {
+      "legend": "Einpassung",
+      "stretch": {
+        "label": "Strecken",
+        "description": "Die Ränder des Bildes liegen auf den Rändern der Sicht; die Proportionen können sich ändern."
+      },
+      "cover": {
+        "label": "Füllen",
+        "description": "Behält die Proportionen des Bildes und bedeckt die gesamte Sicht; Teile davon werden abgeschnitten."
+      },
+      "contain": {
+        "label": "Einpassen",
+        "description": "Behält die Proportionen des Bildes und zeigt es vollständig, daneben bleibt es schwarz."
+      }
+    },
+    "preview": {
+      "heading": "Vorschau",
+      "diagram": "Die Füllung um den behaltenen Bereich jedes Augenbildes",
+      "note": "Ein allgemeines Headset. In VR folgt das Bild der Sicht deines Headsets.",
+      "placeholder": "{file} ist im Headset zu sehen; die Vorschau zeigt ein Platzhaltermuster.",
+      "noPicture": "Kein Bild gewählt: Der abgeschnittene Bereich bleibt schwarz."
+    },
+    "notes": {
+      "live": "Änderungen wirken, während das Spiel läuft; kein Neustart nötig.",
+      "cropOnly": "Nur sichtbar, solange Performance Crop auf das Spiel angewendet wird.",
+      "layer": "Es ist eine eigene Ebene von VectorXR um das Bild des Spiels, mit einer Öffnung an der Stelle des Spielbilds darüber eingeblendet; bei der Reprojektion bewegt sie sich mit dem Bild des Spiels. Deshalb erscheint es weder in Screenshots noch im Spiegelfenster, und Schärfe & Farbe verändert es nicht."
+    }
+  }
+}

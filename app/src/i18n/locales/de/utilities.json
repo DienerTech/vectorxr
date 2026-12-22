@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Screenshots",
-    "intro": "Speichert das Bild jedes Auges genau so, wie das Spiel es gerendert hat, in voller Auflösung als PNG-Datei. Die Datei wird im Hintergrund geschrieben, das Spiel stockt dabei nicht.",
+    "intro": "Speichert das Bild jedes Auges in voller Auflösung als PNG-Datei: das vom Spiel gerenderte Bild, mit Schärfe & Farbe, wenn es eingeschaltet ist. Die Datei wird im Hintergrund geschrieben, das Spiel stockt dabei nicht.",
     "binding": {
       "label": "Screenshot aufnehmen",
       "description": "Speichert bei jedem Drücken einen Screenshot, in jedem Spiel.",

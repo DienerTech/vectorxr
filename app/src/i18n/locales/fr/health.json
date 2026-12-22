@@ -43,6 +43,11 @@
       "observed_one": "{count} application OpenXR observée.",
       "observed_other": "{count} applications OpenXR observées.",
       "none": "Aucune application OpenXR n'a encore été observée."
+    },
+    "layerConflicts": {
+      "label": "Couches OpenXR en conflit",
+      "detail_one": "{count} couche OpenXR potentiellement en conflit est activée ({layers}). Vérifiez la page Couches OpenXR.",
+      "detail_other": "{count} couches OpenXR potentiellement en conflit sont activées ({layers}). Vérifiez la page Couches OpenXR."
     }
   },
   "overall": {

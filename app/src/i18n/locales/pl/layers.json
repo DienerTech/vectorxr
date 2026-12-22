@@ -25,7 +25,15 @@
     "quadviewsOffLabel": "Quadviews wyłączone:",
     "toolkitQuad": "OpenXR Toolkit znajduje się powyżej VectorXR ({slices}). Nie obsługuje on quad views, więc VectorXR utrzymuje Quadviews wyłączone w każdej grze, w której działa OpenXR Toolkit. Wyłącz OpenXR Toolkit lub wyłącz go dla tych gier, aby używać Quadviews.",
     "frameGenOffLabel": "Frame Generation wyłączone:",
-    "toolkitFrameGen": "OpenXR Toolkit jest poniżej VectorXR ({slices}). W tym miejscu nie obsługuje dodatkowych klatek Frame Generation, więc VectorXR utrzymuje Frame Generation wyłączone w każdej grze, w której działa OpenXR Toolkit. Aby używać Frame Generation, przenieś OpenXR Toolkit nad VectorXR lub wyłącz go dla tych gier."
+    "toolkitFrameGen": "OpenXR Toolkit jest poniżej VectorXR ({slices}). W tym miejscu nie obsługuje dodatkowych klatek Frame Generation, więc VectorXR utrzymuje Frame Generation wyłączone w każdej grze, w której działa OpenXR Toolkit. Aby używać Frame Generation, przenieś OpenXR Toolkit nad VectorXR lub wyłącz go dla tych gier.",
+    "ofxrLabel": "Konflikt warstw:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) jest włączony razem z VectorXR. Uruchomienie dwóch konkurujących warstw OpenXR może powodować awarie (XR_ERROR_CALL_ORDER_INVALID). Wyłącz jedną przed uruchomieniem VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS jest włączony podczas korzystania z Frame Generation lub Quadviews w VectorXR. Używaj tylko jednego dostawcy naraz.",
+    "quadviewsDuplicateLabel": "Konflikt Quadviews:",
+    "quadviewsDuplicate": "Quad-Views-Foveated jest włączony podczas korzystania z Quadviews w VectorXR. Używaj tylko jednego dostawcy naraz.",
+    "fovCropLabel": "Performance Crop wył.:",
+    "fovCrop": "OpenXR-Layer-crop-fov jest włączony podczas korzystania z Performance Crop w VectorXR. VectorXR pozostawia Performance Crop wyłączony, gdy ta warstwa jest załadowana."
   },
   "status": {
     "unlocked": "Zapisy warstw OpenXR dla całego komputera są odblokowane na czas tej sesji aplikacji.",
@@ -74,7 +82,9 @@
     "manifestMissing": "Zarejestrowana ścieżka manifestu nie istnieje.",
     "libraryMissing": "Nie można odnaleźć biblioteki DLL warstwy lub nie istnieje.",
     "needsReview": "Ta warstwa ma warunek, który może wymagać przejrzenia.",
-    "details": "Szczegóły"
+    "details": "Szczegóły",
+    "conflict": "Konflikt",
+    "conflictTooltip": "Ta warstwa może powodować konflikt z VectorXR lub aktywnymi funkcjami. Zobacz ostrzeżenia powyżej."
   },
   "signature": {
     "signed": "Podpisana",

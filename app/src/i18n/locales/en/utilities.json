@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Screenshots",
-    "intro": "Saves each eye's image exactly as the game rendered it, at full resolution, as a PNG file. The file is written in the background, so the game does not stall.",
+    "intro": "Saves each eye's image at full resolution as a PNG file: the frame the game rendered, with Sharpening & Color applied when it is on. The file is written in the background, so the game does not stall.",
     "binding": {
       "label": "Take Screenshot",
       "description": "Saves a screenshot each time it is pressed, in every game.",

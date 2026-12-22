@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "诊断可视化切换",
-      "description": "在游戏中显示或隐藏 Quadviews 校准视图。每个会话开始时它都是隐藏的，并且仅在 VectorXR 通过其 D3D11 合成器合成 Quadviews 时可用。",
+      "description": "在游戏中显示或隐藏 Quadviews 校准视图。每个会话开始时它都是隐藏的，并且仅在 VectorXR 通过其 D3D11/D3D12 合成器合成 Quadviews 时可用。",
       "noneText": "未分配头显内快捷方式。您仍然可以在 Quadviews 页面上控制可视化。"
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "诊断可视化",
       "emulation": "在不通过双面板显示屏提供物理四视图支持的头显上（例如 Quest Pro、Pimax Crystal），VectorXR Quadviews 使用标准模拟模式，所有设置均会生效。这些兼容性说明仅适用于 Varjo 运行时。",
       "diagnosticUnsupportedLead": "目前 Varjo 头显不支持诊断可视化。",
-      "diagnosticUnsupported": "{lead} Varjo 的运行时负责原生四视图合成，因此 VectorXR 的合成 D3D11 合成器不会在那里运行。"
+      "diagnosticUnsupported": "{lead} Varjo 的运行时负责原生四视图合成，因此 VectorXR 的合成 D3D11/D3D12 合成器不会在那里运行。"
     }
   },
   "fields": {

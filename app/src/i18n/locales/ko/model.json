@@ -18,7 +18,9 @@
     "pivotxr": "Pivot",
     "quadviews": "Quadviews",
     "turbo": "Turbo",
-    "framegen": "Frame Generation"
+    "framegen": "Frame Generation",
+    "crop": "Performance Crop",
+    "image": "선명도 및 색상"
   },
   "defaults": {
     "newProfile": "새 프로필",

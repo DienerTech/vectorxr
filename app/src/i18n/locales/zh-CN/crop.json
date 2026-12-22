@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "裁掉每只眼睛视野中很少注视的边缘，使游戏渲染更小、像素更少的图像。按游戏设置，并比较帧率。",
+  "restartNote": "在下次启动游戏时生效。",
+  "restartToApply": {
+    "label": "重启游戏以应用：",
+    "body": "{label}游戏在启动时确定图像尺寸，因此开启或关闭 Performance Crop 以及本页上的每项更改都会在下次启动时生效。"
+  },
+  "notes": {
+    "title": "使用前须知",
+    "summary": "黑边、HUD 被裁切以及何时有效",
+    "borders": {
+      "label": "黑边。",
+      "body": "{label}裁掉的边缘在头显中显示为黑色，两侧和上下能看到的范围会变小。如感到不适请休息。"
+    },
+    "hud": {
+      "label": "HUD 被裁切。",
+      "body": "{label}靠近视野边缘的 HUD 元素和仪表可能会被裁掉。"
+    },
+    "fps": {
+      "label": "不保证提升 FPS。",
+      "body": "{label}只有当游戏按 VectorXR 请求的较小尺寸渲染，且帧率受 GPU 限制时才有帮助。"
+    },
+    "quadviews": {
+      "label": "与 Quadviews 同时使用。",
+      "body": "{label}在由 VectorXR 自行生成四视图的 Direct3D 11 或 12 游戏中，Performance Crop 裁剪周边视图，焦点视图保持在裁剪区域之内。使用头显自带的四视图（Varjo）时，以及在其他开启 Quadviews 的游戏中，它保持关闭。"
+    },
+    "runtime": {
+      "label": "运行时支持。",
+      "body": "{label}需要允许更改视野的 OpenXR 运行时。"
+    },
+    "conflicts": {
+      "label": "其他视野层。",
+      "body": "{label}只要已加载 OpenXR-Layer-crop-fov，Performance Crop 就保持关闭。与 Quad-Views-Foveated 一起使用时，在 Direct3D 11 游戏中，如果该层在层顺序中位于 VectorXR 之上，或其设置更改了视野，Performance Crop 也会保持关闭。使用 OpenXR Toolkit 时，请关闭其视野覆盖：两次视野更改会叠加。如果 OpenXR Toolkit 在层顺序中位于 VectorXR 之下，其注视点渲染和升频会作用于未裁剪的图像，渲染尺寸会被缩小两次：请把它放在 VectorXR 之上，或关闭这些功能。"
+    }
+  },
+  "status": {
+    "heading": "正在运行的游戏",
+    "unavailable": "运行时状态暂时不可用。",
+    "noSession": "没有正在运行的 VR 应用程序"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "已生效 · 图像更小",
+    "fullSize": "已开启，但游戏保留了全尺寸图像",
+    "pending": "正在等待游戏的图像",
+    "immutable": "不可用：运行时固定了视野",
+    "noQuery": "未应用：游戏从未请求视图尺寸",
+    "quadviews": "已关闭：不适用于此游戏的四视图",
+    "layerConflict": "已关闭：已加载另一个视野层",
+    "restart": "重启游戏以应用",
+    "notStereo": "已关闭：游戏未渲染立体视图",
+    "off": "关闭",
+    "needsLayer": "需要更新后的 VectorXR 层",
+    "unknown": "状态不可用"
+  },
+  "defaultProfile": {
+    "heading": "默认配置文件",
+    "appliesTo": "适用于没有已启用自定义配置文件的游戏",
+    "toggleOn": "默认配置文件已开启",
+    "toggleOff": "默认配置文件已关闭",
+    "offNote": "对没有自定义配置文件的游戏关闭。下方的自定义配置文件仍会为其游戏开启。",
+    "onWarning": {
+      "label": "对每个没有自定义配置文件的游戏开启，",
+      "body": "{label}包括 HUD 靠近边缘的游戏。更安全的做法是保持关闭，并为每个已检查的游戏添加配置文件。"
+    }
+  },
+  "customProfiles": {
+    "heading": "自定义配置文件",
+    "description": "按游戏开启 Performance Crop。第一个匹配的已启用配置文件优先。",
+    "add": "添加配置文件",
+    "empty": "还没有自定义配置文件。添加配置文件以为某个游戏开启 Performance Crop。",
+    "duplicateApplication": "{application} 已被配置文件 {profile} 指定。第一个启用的配置文件优先。"
+  },
+  "summary": {
+    "kept": "{width}% × {height}%",
+    "none": "不裁剪"
+  },
+  "fields": {
+    "presets": {
+      "heading": "预设",
+      "intro": "作为起点；在下方调整各边缘。",
+      "buttonTitle": "设置上、下和外侧边缘",
+      "mild": "轻度",
+      "cockpit": "座舱",
+      "simRacing": "模拟赛车"
+    },
+    "edges": "裁剪的边缘",
+    "percentOfImage": "裁掉的眼睛图像百分比",
+    "valueLabel": "{edge}，百分比",
+    "top": {
+      "label": "上",
+      "help": "从双眼图像的顶部裁掉。"
+    },
+    "bottom": {
+      "label": "下",
+      "help": "从双眼图像的底部裁掉。"
+    },
+    "vertical": {
+      "label": "上和下",
+      "help": "从双眼图像的顶部和底部裁掉相同的量。"
+    },
+    "linked": {
+      "label": "联动上下",
+      "help": "一个控件同时设置上和下。开启时，下会设为上的值。"
+    },
+    "outer": {
+      "label": "外侧边缘",
+      "help": "从左眼的左边缘和右眼的右边缘裁掉。"
+    },
+    "advanced": "高级",
+    "inner": {
+      "label": "鼻侧",
+      "help": "从每只眼睛靠近鼻子的内侧边缘裁掉。双眼都能看到这个区域，请谨慎裁剪。"
+    },
+    "result": {
+      "heading": "结果",
+      "kept": "保留的图像：宽 {width}% × 高 {height}%",
+      "pixels": "估计渲染像素：{percent}%",
+      "note": "相对于完整的眼睛图像，前提是游戏按 VectorXR 请求的尺寸渲染。",
+      "diagram": "每只眼睛图像保留的区域",
+      "leftEye": "左眼",
+      "rightEye": "右眼"
+    }
+  },
+  "fill": {
+    "heading": "填充裁剪区域",
+    "intro": "在裁掉的区域显示图像而不是黑色：头盔、面罩边框、赛车 Halo、纯色或你自己的图片。",
+    "live": "游戏运行时生效",
+    "toggleOn": "填充已开启",
+    "toggleOff": "填充已关闭",
+    "offNote": "关闭：裁剪区域显示为黑色。",
+    "style": {
+      "legend": "图像",
+      "helmet": {
+        "label": "头盔",
+        "description": "头盔的开口：视野周围一圈明亮的边缘，外侧是较暗的外壳。"
+      },
+      "visor": {
+        "label": "面罩",
+        "description": "深色的面罩边框，视野周围有一条亮线，下方有肋条。"
+      },
+      "halo": {
+        "label": "赛车 Halo",
+        "description": "深色的座舱，Halo 横杆呈拱形跨过视野上方。"
+      },
+      "color": {
+        "label": "纯色",
+        "description": "只显示色调颜色。"
+      },
+      "image": {
+        "label": "自己的图片",
+        "description": "你自己的 PNG 文件，铺满双眼的整个视野。"
+      }
+    },
+    "tint": {
+      "label": "色调",
+      "help": "与图像的颜色相乘。白色保持原样。",
+      "colorAria": "色调颜色",
+      "hexAria": "十六进制色调颜色，例如 #FFFFFF"
+    },
+    "opacity": {
+      "label": "不透明度",
+      "help": "图像在裁剪区域的黑色之上显示的程度。"
+    },
+    "brightness": {
+      "label": "亮度",
+      "help": "100 保持图像原样；200 为两倍。"
+    },
+    "softness": {
+      "label": "边缘柔和度",
+      "help": "图像在距离游戏画面多远处从黑色中渐显。为 0 时紧贴边缘开始。"
+    },
+    "rounding": {
+      "label": "圆角程度",
+      "help": "开口的四角有多圆。0 为裁剪后的矩形，100 为椭圆。游戏仍然渲染矩形；填充会盖住它的四角。",
+      "needsFill": "圆角需要开启填充：黑色边框没有可以变圆的地方。"
+    },
+    "valueLabel": "{name}，百分比",
+    "image": {
+      "title": "图片文件",
+      "none": "未选择图片",
+      "choose": "选择 PNG…",
+      "clear": "清除",
+      "pickerFailed": "无法打开文件选择器。",
+      "notPng": "图片必须是 PNG 文件。"
+    },
+    "fit": {
+      "legend": "适应方式",
+      "stretch": {
+        "label": "拉伸",
+        "description": "图片的边缘与视野的边缘对齐；比例可能改变。"
+      },
+      "cover": {
+        "label": "覆盖",
+        "description": "保持图片比例并覆盖整个视野；图片的一部分会被裁掉。"
+      },
+      "contain": {
+        "label": "包含",
+        "description": "保持图片比例并完整显示；旁边为黑色。"
+      }
+    },
+    "preview": {
+      "heading": "预览",
+      "diagram": "每只眼睛图像保留区域周围的填充",
+      "note": "以通用头显为例。在 VR 中，图像会跟随你自己头显的视野。",
+      "placeholder": "{file} 会显示在头显中；预览显示的是占位图案。",
+      "noPicture": "未选择图片：裁剪区域保持黑色。"
+    },
+    "notes": {
+      "live": "更改在游戏运行时生效，无需重启。",
+      "cropOnly": "仅在 Performance Crop 应用于游戏时显示。",
+      "layer": "它是 VectorXR 自己的图层，环绕游戏画面，并混合叠加在其上，在游戏画面所在位置留有开口，重投影时会随游戏画面一起移动，因此不会出现在截图或镜像窗口中，锐化与色彩也不会改变它。"
+    }
+  }
+}

@@ -25,7 +25,15 @@
     "quadviewsOffLabel": "Quadviews выключен:",
     "toolkitQuad": "OpenXR Toolkit находится выше VectorXR ({slices}). Он не поддерживает quad views, поэтому VectorXR держит Quadviews выключенным во всех играх, в которых работает OpenXR Toolkit. Чтобы использовать Quadviews, отключите OpenXR Toolkit или выключите его для этих игр.",
     "frameGenOffLabel": "Frame Generation выключен:",
-    "toolkitFrameGen": "OpenXR Toolkit находится ниже VectorXR ({slices}). В этом положении он не справляется с дополнительными кадрами Frame Generation, поэтому VectorXR оставляет Frame Generation выключенным во всех играх, где работает OpenXR Toolkit. Чтобы использовать Frame Generation, переместите OpenXR Toolkit выше VectorXR или отключите его для этих игр."
+    "toolkitFrameGen": "OpenXR Toolkit находится ниже VectorXR ({slices}). В этом положении он не справляется с дополнительными кадрами Frame Generation, поэтому VectorXR оставляет Frame Generation выключенным во всех играх, где работает OpenXR Toolkit. Чтобы использовать Frame Generation, переместите OpenXR Toolkit выше VectorXR или отключите его для этих игр.",
+    "ofxrLabel": "Конфликт слоёв:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) включён вместе с VectorXR. Совместная работа двух конкурирующих слоёв OpenXR может приводить к сбоям (XR_ERROR_CALL_ORDER_INVALID). Отключите один из них перед запуском VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS включён при использовании Frame Generation или Quadviews в VectorXR. Используйте только один вариант одновременно.",
+    "quadviewsDuplicateLabel": "Конфликт Quadviews:",
+    "quadviewsDuplicate": "Quad-Views-Foveated включён при использовании Quadviews в VectorXR. Используйте только один вариант одновременно.",
+    "fovCropLabel": "Performance Crop выкл.:",
+    "fovCrop": "OpenXR-Layer-crop-fov включён при использовании Performance Crop в VectorXR. Пока этот слой загружен, VectorXR держит Performance Crop отключённым."
   },
   "status": {
     "unlocked": "Запись слоёв OpenXR для всего компьютера разблокирована на этот сеанс приложения.",
@@ -74,7 +82,9 @@
     "manifestMissing": "Зарегистрированный путь к манифесту не существует.",
     "libraryMissing": "Не удалось найти DLL слоя, или она не существует.",
     "needsReview": "У этого слоя есть состояние, которое, возможно, требует проверки.",
-    "details": "Подробности"
+    "details": "Подробности",
+    "conflict": "Конфликт",
+    "conflictTooltip": "Этот слой может конфликтовать с VectorXR или активными функциями. См. предупреждения выше."
   },
   "signature": {
     "signed": "Подписан",

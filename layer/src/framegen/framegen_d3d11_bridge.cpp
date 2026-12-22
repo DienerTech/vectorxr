@@ -8,6 +8,7 @@
 
 #include "depthxr/d3d11_predication.h"
 #include "depthxr/framegen_d3d11_bridge.h"
+#include "depthxr/framegen_plan.h"
 
 #include "bridge_depth_ps.h"
 #include "bridge_depth_to_twin.h"
@@ -303,15 +304,24 @@ struct D3D11Bridge::Impl {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> list;
         UINT64 done{0}; // the done value after its last execution
+        std::uint32_t staging_slot{0};
+    };
+    // Pooled staging twin for Mode::kDepth and Mode::kResolve (1-2 slots per
+    // swapchain; the game only ever holds private11 directly).
+    struct StagingTwin {
+        ComPtr<ID3D12Resource> twin;
+        ComPtr<ID3D11Texture2D> twin11;
+        ComPtr<ID3D11UnorderedAccessView> twin_write11;
+        D3D12_GPU_DESCRIPTOR_HANDLE twin_read{};
+        UINT64 done{0};
+        bool staged_in_flight{false};
     };
     struct Image {
         ComPtr<ID3D12Resource> twin;
         ComPtr<ID3D11Texture2D> twin11;    // the twin, opened on the game's device
         ComPtr<ID3D11Texture2D> private11; // rendered into instead of the twin
-        // Depth: the game's depth as read into the twin, and the twin as written.
+        // Depth: the game's depth as read into the staging twin.
         ComPtr<ID3D11ShaderResourceView> depth_read11;
-        ComPtr<ID3D11UnorderedAccessView> twin_write11;
-        D3D12_GPU_DESCRIPTOR_HANDLE twin_read{};                // the twin, read by the draw
         std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> depth_targets; // the runtime's image, by slice
         // The runtime's image, referenced: a copy still queued when the
         // runtime lets the image go writes memory that still exists.
@@ -323,8 +333,10 @@ struct D3D11Bridge::Impl {
     // (StageReleases): the image, its "written" value and that half's time.
     struct Staged {
         std::uint32_t index{0};
+        std::uint32_t staging_slot{0};
         UINT64 written{0};
         double ms{0.0};
+        bool signal_failed{false};
     };
     struct Swapchain {
         Mode mode{Mode::kTwin};
@@ -343,6 +355,8 @@ struct D3D11Bridge::Impl {
         // while the draws are queued) and the runtime images' depth targets.
         ComPtr<ID3D12DescriptorHeap> twin_reads;
         ComPtr<ID3D12DescriptorHeap> depth_targets;
+        std::vector<StagingTwin> staging_twins;
+        std::uint32_t next_staging_twin{0};
         std::vector<Image> images;
         std::deque<std::uint32_t> acquired; // acquired and not released yet, oldest first
         std::uint32_t pending{0};  // the application's releases whose hand-over waits (ReleaseCalled)
@@ -421,7 +435,37 @@ struct D3D11Bridge::Impl {
     std::function<void()> depth_copy_hook; // SetDepthCopyHookForTest
     // SetContextWaitHookForTest: read without `mutex` (set while nothing runs).
     std::function<void()> context_wait_hook;
+    bool fail_next_signal_for_test{false};
+    bool signal_failure_reported{false};
     bool depth_protection_reported{false}; // the device has none to turn on: said once
+
+    HRESULT SignalWritten(UINT64 value) {
+        if (fail_next_signal_for_test) {
+            fail_next_signal_for_test = false;
+            return E_FAIL;
+        }
+        return context11->Signal(written11.Get(), value);
+    }
+
+    void NoteSignalFailure(HRESULT hr) {
+        if (log && !signal_failure_reported) {
+            signal_failure_reported = true;
+            log(Failure("Direct3D 11 bridge: signalling the written fence", hr) +
+                "; skipping affected copy so Direct3D 12 is not stranded.");
+        }
+    }
+
+    bool HasFreeStagingTwin(const Swapchain& chain) const {
+        if (chain.mode != Mode::kDepth && chain.mode != Mode::kResolve) {
+            return true;
+        }
+        for (const StagingTwin& twin : chain.staging_twins) {
+            if (!twin.staged_in_flight) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // Counts a handover that started at `start`, `ahead_ms` of it having run
     // before (its Direct3D 11 half, StageReleases), holding `mutex`.
@@ -553,6 +597,9 @@ struct D3D11Bridge::Impl {
     // For the process: work still queued may use them.
     static void DetachGpu(Swapchain& chain) {
         chain.twin_reads.Detach();
+        for (StagingTwin& staging : chain.staging_twins) {
+            staging.twin.Detach();
+        }
         for (Image& image : chain.images) {
             image.twin.Detach();
             image.runtime.Detach();
@@ -629,8 +676,10 @@ struct D3D11Bridge::Impl {
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        ID3D12Resource* const src_twin =
+            chain.mode == Mode::kResolve ? chain.staging_twins[copy.staging_slot].twin.Get() : image.twin.Get();
         copy.list->ResourceBarrier(1, &barrier);
-        copy.list->CopyResource(image.runtime.Get(), image.twin.Get());
+        copy.list->CopyResource(image.runtime.Get(), src_twin);
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         copy.list->ResourceBarrier(1, &barrier);
         hr = copy.list->Close();
@@ -643,27 +692,36 @@ struct D3D11Bridge::Impl {
     }
 
     // A recording of the image's copy whose last execution is done (holding
-    // `mutex`): one more is made while fewer than kCopyRecordings exist, and
-    // otherwise the oldest is waited for, a while. nullptr: none in time.
-    Copy* ReadyCopy(const Swapchain& chain, Image& image) {
+    // `mutex`): one more is made while fewer than kCopyRecordings exist for
+    // `staging_slot`, and otherwise the oldest for that slot is waited for, a
+    // while. nullptr: none in time.
+    Copy* ReadyCopy(const Swapchain& chain, Image& image, std::uint32_t staging_slot) {
         const UINT64 completed = done->GetCompletedValue();
+        std::size_t slot_recordings = 0;
+        Copy* oldest = nullptr;
         for (Copy& copy : image.copies) {
+            if (copy.staging_slot != staging_slot) {
+                continue;
+            }
+            ++slot_recordings;
             if (copy.done <= completed) {
                 return &copy;
             }
+            if (!oldest || copy.done < oldest->done) {
+                oldest = &copy;
+            }
         }
-        if (image.copies.size() < kCopyRecordings) {
+        if (slot_recordings < kCopyRecordings) {
             std::string reason;
             image.copies.emplace_back();
+            image.copies.back().staging_slot = staging_slot;
             if (RecordCopy(chain, image, image.copies.back(), reason)) {
                 return &image.copies.back();
             }
             image.copies.pop_back();
         }
-        auto oldest = std::min_element(image.copies.begin(), image.copies.end(),
-                                       [](const Copy& a, const Copy& b) { return a.done < b.done; });
-        if (oldest != image.copies.end() && WaitFence(done.Get(), oldest->done, kRecordingWaitMs)) {
-            return &*oldest;
+        if (oldest && WaitFence(done.Get(), oldest->done, kRecordingWaitMs)) {
+            return oldest;
         }
         return nullptr;
     }
@@ -718,11 +776,8 @@ struct D3D11Bridge::Impl {
         return true;
     }
 
-    bool MakeTwin(Swapchain& chain, Image& image, bool unordered_access, std::string& reason) {
-        const D3D12_RESOURCE_DESC desc =
-            TwinDesc(chain.storage, chain.width, chain.height, chain.array_size,
-                     chain.mode == Mode::kResolve ? 1 : chain.mip_count, unordered_access);
-
+    bool CheckRuntimeColor(const Swapchain& chain, const Image& image, const D3D12_RESOURCE_DESC& desc,
+                           std::string& reason) {
         if (!image.runtime) {
             reason = "the runtime's image is null";
             return false;
@@ -746,7 +801,16 @@ struct D3D11Bridge::Impl {
             reason = "the runtime's image is not a render target";
             return false;
         }
+        return true;
+    }
 
+    bool MakeTwin(Swapchain& chain, Image& image, bool unordered_access, std::string& reason) {
+        const D3D12_RESOURCE_DESC desc =
+            TwinDesc(chain.storage, chain.width, chain.height, chain.array_size,
+                     chain.mode == Mode::kResolve ? 1 : chain.mip_count, unordered_access);
+        if (!CheckRuntimeColor(chain, image, desc, reason)) {
+            return false;
+        }
         if (!ShareTwin(device12.Get(), device11.Get(), desc, image.twin, image.twin11, reason)) {
             return false;
         }
@@ -754,6 +818,38 @@ struct D3D11Bridge::Impl {
         chain.twin_bytes += device12->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         image.copies.emplace_back();
         return RecordCopy(chain, image, image.copies.back(), reason);
+    }
+
+    bool MakeResolveStagingTwins(Swapchain& chain, std::string& reason) {
+        const D3D12_RESOURCE_DESC desc =
+            TwinDesc(chain.storage, chain.width, chain.height, chain.array_size, 1, false);
+        for (std::size_t i = 0; i < chain.images.size(); ++i) {
+            if (!CheckRuntimeColor(chain, chain.images[i], desc, reason)) {
+                reason = "image " + std::to_string(i) + ": " + reason;
+                return false;
+            }
+        }
+        const std::size_t pool_size = std::min<std::size_t>(chain.images.size(), 2u);
+        chain.staging_twins.resize(pool_size);
+        const UINT64 alloc_bytes = device12->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+        for (std::size_t s = 0; s < pool_size; ++s) {
+            if (!ShareTwin(device12.Get(), device11.Get(), desc, chain.staging_twins[s].twin,
+                           chain.staging_twins[s].twin11, reason)) {
+                reason = "staging twin " + std::to_string(s) + ": " + reason;
+                return false;
+            }
+            chain.staging_twins[s].twin->SetName(L"VectorXR Direct3D 11 bridge resolve twin");
+            chain.twin_bytes += alloc_bytes;
+        }
+        for (std::size_t i = 0; i < chain.images.size(); ++i) {
+            chain.images[i].copies.emplace_back();
+            chain.images[i].copies.back().staging_slot = 0;
+            if (!RecordCopy(chain, chain.images[i], chain.images[i].copies.back(), reason)) {
+                reason = "image " + std::to_string(i) + ": " + reason;
+                return false;
+            }
+        }
+        return true;
     }
 
     // Records the draw of a depth twin into the runtime's depth image, slice
@@ -775,7 +871,7 @@ struct D3D11Bridge::Impl {
         copy.list->SetDescriptorHeaps(1, heaps);
         copy.list->SetGraphicsRootSignature(depth_root.Get());
         copy.list->SetPipelineState(pipeline);
-        copy.list->SetGraphicsRootDescriptorTable(1, image.twin_read);
+        copy.list->SetGraphicsRootDescriptorTable(1, chain.staging_twins[copy.staging_slot].twin_read);
         const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(chain.width), static_cast<float>(chain.height),
                                       0.0f, 1.0f};
         const D3D12_RECT scissor{0, 0, static_cast<LONG>(chain.width), static_cast<LONG>(chain.height)};
@@ -901,10 +997,9 @@ struct D3D11Bridge::Impl {
         return true;
     }
 
-    // A depth image's twin (DepthTwinFormat, shared, opened on the game's
-    // device), the views each pass uses and the first recording of its draw.
-    // The chain's descriptor heaps hold `index`'s views.
-    bool MakeDepthTwin(Swapchain& chain, Image& image, std::uint32_t index, std::string& reason) {
+    // A pooled depth staging twin (DepthTwinFormat, shared, opened on the
+    // game's device) and its SRV/UAV views.
+    bool MakeDepthStagingTwin(Swapchain& chain, StagingTwin& staging, std::uint32_t slot, std::string& reason) {
         const DXGI_FORMAT twin_format = DepthTwinFormat(chain.storage);
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -923,44 +1018,34 @@ struct D3D11Bridge::Impl {
                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         HRESULT hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
                                                        D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                       IID_PPV_ARGS(&image.twin));
+                                                       IID_PPV_ARGS(&staging.twin));
         if (FAILED(hr)) {
             reason = Failure("Creating a shared Direct3D 12 depth twin", hr);
             return false;
         }
-        image.twin->SetName(L"VectorXR Direct3D 11 bridge depth twin");
+        staging.twin->SetName(L"VectorXR Direct3D 11 bridge depth twin");
         chain.twin_bytes += device12->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         HANDLE handle = nullptr;
-        hr = device12->CreateSharedHandle(image.twin.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
+        hr = device12->CreateSharedHandle(staging.twin.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
         if (FAILED(hr)) {
             reason = Failure("Sharing a Direct3D 12 depth twin", hr);
             return false;
         }
-        hr = device11->OpenSharedResource1(handle, IID_PPV_ARGS(&image.twin11));
+        hr = device11->OpenSharedResource1(handle, IID_PPV_ARGS(&staging.twin11));
         CloseHandle(handle);
         if (FAILED(hr)) {
             reason = Failure("Opening a shared depth twin on the game's Direct3D 11 device", hr);
             return false;
         }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC read{};
-        read.Format = DepthReadFormat(chain.storage);
-        read.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        read.Texture2DArray.MipLevels = 1;
-        read.Texture2DArray.ArraySize = chain.array_size;
-        hr = device11->CreateShaderResourceView(image.private11.Get(), &read, &image.depth_read11);
-        if (SUCCEEDED(hr)) {
-            D3D11_UNORDERED_ACCESS_VIEW_DESC write{};
-            write.Format = twin_format;
-            write.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
-            write.Texture2DArray.ArraySize = chain.array_size;
-            hr = device11->CreateUnorderedAccessView(image.twin11.Get(), &write, &image.twin_write11);
-        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC write{};
+        write.Format = twin_format;
+        write.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+        write.Texture2DArray.ArraySize = chain.array_size;
+        hr = device11->CreateUnorderedAccessView(staging.twin11.Get(), &write, &staging.twin_write11);
         if (FAILED(hr)) {
             reason = Failure("Making the Direct3D 11 views of the depth copy", hr);
             return false;
         }
-
         const UINT read_size = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_SHADER_RESOURCE_VIEW_DESC twin_read{};
         twin_read.Format = twin_format;
@@ -969,11 +1054,25 @@ struct D3D11Bridge::Impl {
         twin_read.Texture2DArray.MipLevels = 1;
         twin_read.Texture2DArray.ArraySize = chain.array_size;
         D3D12_CPU_DESCRIPTOR_HANDLE read_cpu = chain.twin_reads->GetCPUDescriptorHandleForHeapStart();
-        read_cpu.ptr += static_cast<SIZE_T>(index) * read_size;
-        device12->CreateShaderResourceView(image.twin.Get(), &twin_read, read_cpu);
-        image.twin_read = chain.twin_reads->GetGPUDescriptorHandleForHeapStart();
-        image.twin_read.ptr += static_cast<UINT64>(index) * read_size;
+        read_cpu.ptr += static_cast<SIZE_T>(slot) * read_size;
+        device12->CreateShaderResourceView(staging.twin.Get(), &twin_read, read_cpu);
+        staging.twin_read = chain.twin_reads->GetGPUDescriptorHandleForHeapStart();
+        staging.twin_read.ptr += static_cast<UINT64>(slot) * read_size;
+        return true;
+    }
 
+    // Per-image D3D11 depth SRV, D3D12 DSVs, and first recording of its draw.
+    bool MakeDepthImageViews(Swapchain& chain, Image& image, std::uint32_t index, std::string& reason) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC read{};
+        read.Format = DepthReadFormat(chain.storage);
+        read.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        read.Texture2DArray.MipLevels = 1;
+        read.Texture2DArray.ArraySize = chain.array_size;
+        const HRESULT hr = device11->CreateShaderResourceView(image.private11.Get(), &read, &image.depth_read11);
+        if (FAILED(hr)) {
+            reason = Failure("Making the Direct3D 11 views of the depth copy", hr);
+            return false;
+        }
         const UINT target_size = device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         for (std::uint32_t slice = 0; slice < chain.array_size; ++slice) {
             D3D12_DEPTH_STENCIL_VIEW_DESC target{};
@@ -987,18 +1086,20 @@ struct D3D11Bridge::Impl {
             image.depth_targets.push_back(handle12);
         }
         image.copies.emplace_back();
+        image.copies.back().staging_slot = 0;
         return RecordCopy(chain, image, image.copies.back(), reason);
     }
 
-    // The twins and views of a depth chain whose images are made privately:
-    // false (with `reason`) when the runtime's images or the devices cannot
-    // take them, the chain then stays private.
+    // The pooled staging twins and views of a depth chain whose images are made
+    // privately: false (with `reason`) when the runtime's images or the devices
+    // cannot take them, the chain then stays private.
     bool MirrorDepth(Swapchain& chain, std::string& reason) {
         if (!CheckRuntimeDepth(chain, reason) || !MakeDepthPasses(chain.depth_target, reason)) {
             return false;
         }
         const auto images = static_cast<UINT>(chain.images.size());
-        D3D12_DESCRIPTOR_HEAP_DESC reads{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, images,
+        const UINT pool_size = std::min<UINT>(images, 2u);
+        D3D12_DESCRIPTOR_HEAP_DESC reads{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, pool_size,
                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         D3D12_DESCRIPTOR_HEAP_DESC targets{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, images * chain.array_size,
                                            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -1010,8 +1111,15 @@ struct D3D11Bridge::Impl {
             reason = Failure("Making the bridge's depth descriptors", hr);
             return false;
         }
+        chain.staging_twins.resize(pool_size);
+        for (UINT s = 0; s < pool_size; ++s) {
+            if (!MakeDepthStagingTwin(chain, chain.staging_twins[s], s, reason)) {
+                reason = "staging twin " + std::to_string(s) + ": " + reason;
+                return false;
+            }
+        }
         for (std::uint32_t i = 0; i < images; ++i) {
-            if (!MakeDepthTwin(chain, chain.images[i], i, reason)) {
+            if (!MakeDepthImageViews(chain, chain.images[i], i, reason)) {
                 reason = "image " + std::to_string(i) + ": " + reason;
                 return false;
             }
@@ -1025,10 +1133,11 @@ struct D3D11Bridge::Impl {
             image.twin.Reset();
             image.twin11.Reset();
             image.depth_read11.Reset();
-            image.twin_write11.Reset();
             image.depth_targets.clear();
             image.copies.clear();
         }
+        chain.staging_twins.clear();
+        chain.next_staging_twin = 0;
         chain.twin_reads.Reset();
         chain.depth_targets.Reset();
         chain.twin_bytes = 0;
@@ -1043,9 +1152,9 @@ struct D3D11Bridge::Impl {
     // texture bound for writing (it would unbind the copy's read instead).
     // The caller's hold makes the whole sequence one: no other thread's call
     // lands inside it.
-    void CopyDepthToTwin(const Swapchain& chain, Image& image) {
+    void CopyDepthToTwin(const Swapchain& chain, Image& image, StagingTwin& staging) {
         const auto start = std::chrono::steady_clock::now();
-        CopyDepthToTwinHeld(chain, image, context11.Get());
+        CopyDepthToTwinHeld(chain, image, staging.twin_write11.Get(), context11.Get());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         depth_copy_ms_total += ms;
         depth_copy_ms_max = std::max(depth_copy_ms_max, ms);
@@ -1053,7 +1162,8 @@ struct D3D11Bridge::Impl {
     }
 
     // CopyDepthToTwin's calls, holding the context.
-    void CopyDepthToTwinHeld(const Swapchain& chain, Image& image, ID3D11DeviceContext4* context) {
+    void CopyDepthToTwinHeld(const Swapchain& chain, Image& image, ID3D11UnorderedAccessView* twin_write,
+                             ID3D11DeviceContext4* context) {
         const ScopedD3D11Unpredicated unpredicated(context);
         // The output merger: only its depth target changes, and only while it
         // is the image. Its render targets are set again up to the last one
@@ -1103,7 +1213,6 @@ struct D3D11Bridge::Impl {
         context->CSGetUnorderedAccessViews(0, 1, &write);
 
         ID3D11ShaderResourceView* depth_read = image.depth_read11.Get();
-        ID3D11UnorderedAccessView* twin_write = image.twin_write11.Get();
         context->CSSetShader(depth_to_twin.Get(), nullptr, 0);
         context->CSSetShaderResources(0, 1, &depth_read);
         context->CSSetUnorderedAccessViews(0, 1, &twin_write, nullptr);
@@ -1137,41 +1246,75 @@ struct D3D11Bridge::Impl {
                chain.acquired.front() < chain.images.size();
     }
 
+    std::uint32_t PickStagingTwin(Swapchain& chain) {
+        const std::uint32_t count = static_cast<std::uint32_t>(chain.staging_twins.size());
+        const UINT64 completed = done->GetCompletedValue();
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t slot = (chain.next_staging_twin + i) % count;
+            if (!chain.staging_twins[slot].staged_in_flight && chain.staging_twins[slot].done <= completed) {
+                chain.next_staging_twin = (slot + 1u) % count;
+                return slot;
+            }
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t slot = (chain.next_staging_twin + i) % count;
+            if (!chain.staging_twins[slot].staged_in_flight) {
+                chain.next_staging_twin = (slot + 1u) % count;
+                return slot;
+            }
+        }
+        const std::uint32_t slot = chain.next_staging_twin % count;
+        chain.next_staging_twin = (slot + 1u) % count;
+        return slot;
+    }
+
     // The Direct3D 11 half of the release of `chain`'s oldest acquired image
     // (holding the context, then `mutex`; NeedsContext): a depth image's copy
-    // into its twin, a multisampled image's resolve, and the "written"
-    // signal the bridge's queue waits for, flushed.
-    Staged Stage(Swapchain& chain) {
+    // into its pooled staging twin, a multisampled image's resolve, and
+    // optionally the "written" signal the bridge's queue waits for, flushed.
+    Staged Stage(Swapchain& chain, bool signal_and_flush = true) {
         const auto start = std::chrono::steady_clock::now();
         Staged staged;
         staged.index = chain.acquired.front();
         chain.acquired.pop_front();
         NoteThread();
         Image& image = chain.images[staged.index];
-        if (chain.mode == Mode::kDepth) {
-            // The twin is written again only after the bridge's queue is done
-            // drawing its last release (a wait on the GPU, ending as the
-            // colour's at acquire does); then the game's depth goes into it.
-            const UINT64 value = image.done;
+        if (chain.mode == Mode::kDepth || chain.mode == Mode::kResolve) {
+            staged.staging_slot = PickStagingTwin(chain);
+            StagingTwin& staging = chain.staging_twins[staged.staging_slot];
+            staging.staged_in_flight = true;
+            // The staging twin is written again only after the bridge's queue
+            // is done reading its last release (a wait on the GPU).
+            const UINT64 value = staging.done;
             if (value && done->GetCompletedValue() < value) {
                 context11->Wait(done11.Get(), value);
                 ++chain.done_waits;
                 ++done_waits;
             }
-            CopyDepthToTwin(chain, image);
-        }
-        if (chain.mode == Mode::kResolve) {
-            const ScopedD3D11Unpredicated unpredicated(context11.Get());
-            const DXGI_FORMAT format = ResolveFormat(chain.format);
-            for (UINT slice = 0; slice < chain.array_size; ++slice) {
-                const UINT subresource = D3D11CalcSubresource(0, slice, 1);
-                context11->ResolveSubresource(image.twin11.Get(), subresource, image.private11.Get(), subresource,
-                                              format);
+            if (chain.mode == Mode::kDepth) {
+                CopyDepthToTwin(chain, image, staging);
+            } else {
+                const ScopedD3D11Unpredicated unpredicated(context11.Get());
+                const DXGI_FORMAT format = ResolveFormat(chain.format);
+                for (UINT slice = 0; slice < chain.array_size; ++slice) {
+                    const UINT subresource = D3D11CalcSubresource(0, slice, 1);
+                    context11->ResolveSubresource(staging.twin11.Get(), subresource, image.private11.Get(), subresource,
+                                                  format);
+                }
             }
         }
-        staged.written = ++written_value;
-        context11->Signal(written11.Get(), staged.written);
-        context11->Flush();
+        if (signal_and_flush) {
+            const UINT64 next_written = written_value + 1;
+            const HRESULT hr = SignalWritten(next_written);
+            if (SUCCEEDED(hr)) {
+                written_value = next_written;
+                staged.written = next_written;
+                context11->Flush();
+            } else {
+                staged.signal_failed = true;
+                NoteSignalFailure(hr);
+            }
+        }
         staged.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         return staged;
     }
@@ -1184,7 +1327,17 @@ struct D3D11Bridge::Impl {
     bool Submit(Swapchain& chain, const Staged& staged) {
         const auto start = std::chrono::steady_clock::now();
         Image& image = chain.images[staged.index];
-        Copy* copy = ReadyCopy(chain, image);
+        const bool pooled = chain.mode == Mode::kDepth || chain.mode == Mode::kResolve;
+        if (pooled && staged.staging_slot < chain.staging_twins.size()) {
+            chain.staging_twins[staged.staging_slot].staged_in_flight = false;
+        }
+        if (staged.signal_failed || staged.written == 0) {
+            NoteHandover(start, staged.ms);
+            ++chain.skipped_copies;
+            ++skipped_copies;
+            return false;
+        }
+        Copy* copy = ReadyCopy(chain, image, pooled ? staged.staging_slot : 0u);
         if (!copy) {
             NoteHandover(start, staged.ms);
             // Every recording of the copy is still queued: the bridge's queue is
@@ -1205,6 +1358,9 @@ struct D3D11Bridge::Impl {
         queue->Signal(done.Get(), done_at);
         copy->done = done_at;
         image.done = done_at;
+        if (pooled && staged.staging_slot < chain.staging_twins.size()) {
+            chain.staging_twins[staged.staging_slot].done = done_at;
+        }
         chain.last_done = done_at;
         ++chain.copies;
         ++copies;
@@ -1257,11 +1413,14 @@ D3D11Bridge::~D3D11Bridge() {
         const auto detach = [](Impl::Swapchain& chain) {
             Impl::DetachGpu(chain);
             chain.depth_targets.Detach();
+            for (Impl::StagingTwin& staging : chain.staging_twins) {
+                staging.twin11.Detach();
+                staging.twin_write11.Detach();
+            }
             for (Impl::Image& image : chain.images) {
                 image.twin11.Detach();
                 image.private11.Detach();
                 image.depth_read11.Detach();
-                image.twin_write11.Detach();
             }
         };
         for (auto& [swapchain, chain] : impl_->swapchains) {
@@ -1528,7 +1687,8 @@ void D3D11Bridge::End() {
     if (!impl_) {
         return;
     }
-    if (!WaitIdle(kRetireWaitMs)) {
+    const bool idle = WaitIdle(kRetireWaitMs);
+    if (!idle) {
         // Direct3D 11 must not wait for good for copies that never run, so
         // "done" reaches every value handed out. "written" is left alone:
         // the copies still queued wait for it, and whatever they use is kept
@@ -1553,6 +1713,28 @@ void D3D11Bridge::End() {
         impl_->done.Detach();
         impl_->idle.Detach();
         impl_->device12.Detach();
+    } else {
+        // Release all Direct3D 11 resources (including OpenSharedResource1
+        // twins and private depth textures), then flush the game's immediate
+        // context so Direct3D 11's deferred destruction queue retires them and
+        // releases their underlying WDDM/shared allocations promptly.
+        {
+            std::scoped_lock lock(impl_->mutex);
+            impl_->swapchains.clear();
+            impl_->retired.clear();
+        }
+        {
+            std::scoped_lock lock(impl_->pipeline_mutex);
+            impl_->depth_to_twin.Reset();
+            impl_->depth_pipelines.clear();
+            impl_->depth_root.Reset();
+        }
+        impl_->written11.Reset();
+        impl_->done11.Reset();
+        if (impl_->context11 && impl_->device11 && SUCCEEDED(impl_->device11->GetDeviceRemovedReason())) {
+            const ContextHold hold = impl_->HoldContext();
+            impl_->context11->Flush();
+        }
     }
     impl_.reset();
 }
@@ -1588,6 +1770,30 @@ XrSwapchainCreateInfo D3D11Bridge::RuntimeCreateInfo(const XrSwapchainCreateInfo
         // Virtual Desktop make an image one (in the depth-write state) only
         // when asked for depth-stencil use.
         runtime.usageFlags |= XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    return runtime;
+}
+
+XrSwapchainCreateInfo D3D11Bridge::RuntimeCreateInfoForSession(const XrSwapchainCreateInfo& info,
+                                                               bool* private_depth_1x1) const {
+    if (private_depth_1x1) {
+        *private_depth_1x1 = false;
+    }
+    XrSwapchainCreateInfo runtime = RuntimeCreateInfo(info);
+    if (!impl_ || !IsDepthSwapchain(info)) {
+        return runtime;
+    }
+    const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(info.format);
+    const bool known_private = !impl_->mirror_depth || info.sampleCount > 1 || !IsDepthFormat(fmt);
+    if (known_private && ReadResearchSwitch("VECTORXR_FRAMEGEN_PRIVATE_DEPTH_1X1") != "off") {
+        runtime.width = 1;
+        runtime.height = 1;
+        runtime.sampleCount = 1;
+        runtime.arraySize = 1;
+        runtime.mipCount = 1;
+        if (private_depth_1x1) {
+            *private_depth_1x1 = true;
+        }
     }
     return runtime;
 }
@@ -1638,8 +1844,7 @@ bool D3D11Bridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateInf
     for (std::uint32_t i = 0; i < count; ++i) {
         Impl::Image& image = chain.images[i];
         image.runtime = runtime_images[i].texture;
-        const bool twin = chain.mode == Impl::Mode::kTwin || chain.mode == Impl::Mode::kResolve;
-        if (twin && !impl_->MakeTwin(chain, image, unordered_access, reason)) {
+        if (chain.mode == Impl::Mode::kTwin && !impl_->MakeTwin(chain, image, unordered_access, reason)) {
             reason = "image " + std::to_string(i) + ": " + reason;
             return false;
         }
@@ -1647,6 +1852,9 @@ bool D3D11Bridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateInf
             reason = "image " + std::to_string(i) + ": " + reason;
             return false;
         }
+    }
+    if (chain.mode == Impl::Mode::kResolve && !impl_->MakeResolveStagingTwins(chain, reason)) {
+        return false;
     }
     if (chain.mode == Impl::Mode::kDepth) {
         std::string why;
@@ -1744,8 +1952,10 @@ void D3D11Bridge::Acquired(XrSwapchain swapchain, std::uint32_t index) {
         return;
     }
     chain->acquired.push_back(index);
-    // Depth is rendered privately: its twin is written only at release.
-    if (chain->mode == Impl::Mode::kPrivate || chain->mode == Impl::Mode::kDepth || index >= chain->images.size()) {
+    // Depth and multisampled images are rendered privately: their pooled
+    // staging twins are written only at release (Stage waits on the picked
+    // staging twin's `done` fence).
+    if (chain->mode != Impl::Mode::kTwin || index >= chain->images.size()) {
         return;
     }
     // Until the bridge's queue is done reading the image's last release, the
@@ -1802,7 +2012,7 @@ bool D3D11Bridge::Released(XrSwapchain swapchain) {
     if (chain->acquired.empty()) {
         ++chain->unmatched_releases;
         ++impl_->unmatched_releases;
-        return true;
+        return false;
     }
     if (!Impl::NeedsContext(*chain)) {
         // Private depth (or an index past the images): nothing to copy.
@@ -1821,7 +2031,8 @@ void D3D11Bridge::StageReleases(XrSwapchain swapchain) {
         return;
     }
     const auto waiting = [&](const Impl::Swapchain& chain) {
-        return chain.pending > chain.staged.size() && chain.acquired.size() > 0;
+        return chain.pending > chain.staged.size() && chain.acquired.size() > 0 &&
+               impl_->HasFreeStagingTwin(chain);
     };
     bool any = false;
     {
@@ -1846,6 +2057,9 @@ void D3D11Bridge::StageReleases(XrSwapchain swapchain) {
     // The context first, holding nothing else (ContextHold's lock order)...
     const ContextHold hold = impl_->HoldContext();
     std::scoped_lock lock(impl_->mutex);
+    // Batch all releases staged in this call behind one Direct3D 11 fence
+    // signal and one Flush() (reducing up to 8 flushes per Quadviews frame to 1).
+    std::vector<Impl::Staged*> batched;
     const auto stage = [&](Impl::Swapchain& chain) {
         // ...each release the application made, oldest first: the image
         // acquired earliest, as Released hands it over.
@@ -1853,7 +2067,8 @@ void D3D11Bridge::StageReleases(XrSwapchain swapchain) {
             if (chain.mode == Impl::Mode::kPrivate || chain.acquired.front() >= chain.images.size()) {
                 return; // nothing to run ahead: Released hands it over as it is
             }
-            chain.staged.push_back(impl_->Stage(chain));
+            chain.staged.push_back(impl_->Stage(chain, /*signal_and_flush=*/false));
+            batched.push_back(&chain.staged.back());
         }
     };
     if (swapchain != XR_NULL_HANDLE) {
@@ -1865,11 +2080,40 @@ void D3D11Bridge::StageReleases(XrSwapchain swapchain) {
             stage(chain);
         }
     }
+    if (!batched.empty()) {
+        const auto flush_start = std::chrono::steady_clock::now();
+        const UINT64 batch_written = impl_->written_value + 1;
+        const HRESULT hr = impl_->SignalWritten(batch_written);
+        if (SUCCEEDED(hr)) {
+            impl_->written_value = batch_written;
+            impl_->context11->Flush();
+        } else {
+            impl_->NoteSignalFailure(hr);
+        }
+        const double flush_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count();
+        const double share_ms = flush_ms / static_cast<double>(batched.size());
+        for (Impl::Staged* entry : batched) {
+            if (SUCCEEDED(hr)) {
+                entry->written = batch_written;
+            } else {
+                entry->signal_failed = true;
+            }
+            entry->ms += share_ms;
+        }
+    }
 }
 
 void D3D11Bridge::SetContextWaitHookForTest(std::function<void()> hook) {
     if (impl_) {
         impl_->context_wait_hook = std::move(hook);
+    }
+}
+
+void D3D11Bridge::SetFailNextSignalForTest(bool fail) {
+    if (impl_) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->fail_next_signal_for_test = fail;
     }
 }
 
@@ -1901,6 +2145,18 @@ void D3D11Bridge::Abandoned(XrSwapchain swapchain) {
         return;
     }
     ++impl_->releases;
+    if (chain->pending > 0) {
+        --chain->pending;
+    }
+    if (!chain->staged.empty()) {
+        const Impl::Staged staged = chain->staged.front();
+        chain->staged.pop_front();
+        if ((chain->mode == Impl::Mode::kDepth || chain->mode == Impl::Mode::kResolve) &&
+            staged.staging_slot < chain->staging_twins.size()) {
+            chain->staging_twins[staged.staging_slot].staged_in_flight = false;
+        }
+        return;
+    }
     if (chain->acquired.empty()) {
         ++chain->unmatched_releases;
         ++impl_->unmatched_releases;
@@ -1923,19 +2179,30 @@ bool D3D11Bridge::RemoveSwapchain(XrSwapchain swapchain) {
         last_done = chain->last_done;
     }
     const bool finished = WaitFence(impl_->done.Get(), last_done, kRetireWaitMs);
-    std::scoped_lock lock(impl_->mutex);
-    const auto it = impl_->swapchains.find(swapchain);
-    if (it == impl_->swapchains.end()) {
-        return true;
-    }
-    if (!finished) {
-        if (impl_->log) {
-            impl_->log("Direct3D 11 bridge: copies into a destroyed swapchain did not finish; it is kept until the "
-                       "session ends.");
+    bool removed = false;
+    {
+        std::scoped_lock lock(impl_->mutex);
+        const auto it = impl_->swapchains.find(swapchain);
+        if (it == impl_->swapchains.end()) {
+            return true;
         }
-        impl_->retired.push_back(std::move(it->second));
+        if (!finished) {
+            if (impl_->log) {
+                impl_->log("Direct3D 11 bridge: copies into a destroyed swapchain did not finish; it is kept until the "
+                           "session ends.");
+            }
+            impl_->retired.push_back(std::move(it->second));
+        } else {
+            removed = true;
+        }
+        impl_->swapchains.erase(it);
     }
-    impl_->swapchains.erase(it);
+    if (removed && impl_->context11 && impl_->device11 && SUCCEEDED(impl_->device11->GetDeviceRemovedReason())) {
+        // Flush Direct3D 11's deferred destruction queue so released twin11
+        // shared handles and private11 textures free their VRAM immediately.
+        const ContextHold hold = impl_->HoldContext();
+        impl_->context11->Flush();
+    }
     return finished;
 }
 

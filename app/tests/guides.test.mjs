@@ -77,3 +77,11 @@ test('the stabilized mirror window has a full guide on its own page, with its pi
     }
   }
 })
+
+test('the guides cover the fill and Frame Generation\'s experimental options', () => {
+  assert.ok(catalog.items.crop.sections.fill.heading && catalog.items.crop.sections.fill.body)
+  const points = catalog.items.framegen.sections.problems.points
+  assert.match(points.d, /Fill edges during fast turns/)
+  assert.match(points.e, /Reduce over-prediction/)
+  assert.match(catalog.items.start.sections.off.points.c, /Performance Crop/)
+})

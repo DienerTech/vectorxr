@@ -28,6 +28,12 @@
     "aspect": "{field} muss {values} sein",
     "monitor": "{field} muss ein Text mit höchstens {max} Zeichen sein"
   },
+  "cropFill": {
+    "style": "{field} muss helmet, visor, halo, color oder image sein",
+    "fit": "{field} muss stretch, cover oder contain sein",
+    "tint": "{field} muss eine Farbe wie #RRGGBB sein",
+    "imagePath": "{field} muss der vollständige Pfad einer PNG-Datei sein, zum Beispiel D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} muss mindestens eine Taste enthalten",
     "chordUnsupportedKey": "{field} enthält eine nicht unterstützte Taste: {key}",
@@ -71,11 +77,14 @@
   "version": "version muss {version} entsprechen",
   "warnings": {
     "turboFrameGenOverlap": "Turbo und Frame Generation sind beide für {targets} eingeschaltet. Frame Generation übernimmt die Bildtaktung; Turbo bleibt in Sitzungen, in denen Frame Generation läuft, ausgeschaltet.",
+    "cropQuadviewsOverlap": "Performance Crop und Quadviews sind beide für {targets} eingeschaltet. In Direct3D-11- oder Direct3D-12-Spielen beschneidet Performance Crop die Randansichten. Mit den eigenen Quad-Views eines Headsets (Varjo) und in anderen Spielen mit eingeschaltetem Quadviews bleibt es aus.",
     "mirrorFillNoMonitorDefault": "Stabilisiertes Spiegelfenster: „Monitor ausfüllen“ ist im Standardprofil eingeschaltet, aber es ist kein Monitor gewählt. Der Spiegel öffnet sich als normales Fenster, bis einer gewählt wird.",
     "mirrorFillNoMonitorProfile": "Stabilisiertes Spiegelfenster: „Monitor ausfüllen“ ist im Profil {profile} eingeschaltet, aber es ist kein Monitor gewählt. Der Spiegel öffnet sich als normales Fenster, bis einer gewählt wird.",
     "moreApplications_one": "{count} weitere",
     "moreApplications_other": "{count} weitere",
-    "applicationsWithoutProfile": "Anwendungen ohne eigenes Profil"
+    "applicationsWithoutProfile": "Anwendungen ohne eigenes Profil",
+    "cropDefaultProfile": "das Standardprofil",
+    "cropFillImageMissing": "Die Füllung von Performance Crop ist in {targets} auf ein eigenes Bild gestellt, aber es ist keine PNG-Datei gewählt. Der abgeschnittene Bereich bleibt schwarz, bis du eine wählst."
   },
   "store": {
     "loadBlocked": "Die Einstellungen konnten nicht geladen werden, daher ist das Speichern deaktiviert, um die Datei auf dem Datenträger zu erhalten: {error}. Korrigieren Sie die Datei und öffnen Sie VectorXR erneut, importieren Sie eine Konfiguration, oder setzen Sie auf Standardwerte zurück.",

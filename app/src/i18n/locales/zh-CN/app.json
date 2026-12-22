@@ -28,7 +28,8 @@
     "layers": {
       "label": "OpenXR 层",
       "subtitle": "检查和管理隐式层顺序",
-      "status": "系统"
+      "status": "系统",
+      "conflictCount_other": "{count} 个冲突"
     },
     "guides": {
       "label": "指南",
@@ -53,6 +54,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "借助生成帧获得更流畅的运动"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "裁掉视野边缘以渲染更少像素"
+    },
+    "image": {
+      "label": "锐化与色彩",
+      "subtitle": "锐化图像并调整色彩"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -79,7 +88,8 @@
     "debugExported": "调试信息已导出",
     "debugExportCanceled": "调试信息导出已取消",
     "debugExportFailed": "无法导出调试信息",
-    "importInvalidJson": "导入失败：文件不是有效的 JSON"
+    "importInvalidJson": "导入失败：文件不是有效的 JSON",
+    "launchWithWindowsFailed": "无法更新 Windows 开机启动设置"
   },
   "resetConfirm": "要将 VectorXR 重置为默认值吗？\n\n这将清除所有已保存的设置、应用程序注册表条目、配置文件和 OpenXR 应用程序发现数据。此操作无法撤消。",
   "updates": {
@@ -240,5 +250,10 @@
   },
   "setupGuide": {
     "title": "设置指南"
+  },
+  "layerConflictBanner": {
+    "title": "检测到可能存在冲突的 OpenXR 层：",
+    "openLayers": "打开 OpenXR 层",
+    "dismiss": "关闭"
   }
 }

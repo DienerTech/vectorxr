@@ -1,0 +1,113 @@
+{
+  "title": "銳利化與色彩",
+  "intro": "在遊戲影像到達頭戴式裝置之前將其銳利化，並調整亮度、對比、飽和度與色彩平衡。可為所有遊戲設定，也可依遊戲設定。",
+  "liveNote": "儲存後，變更會立即在執行中的遊戲生效，不需要重新啟動。",
+  "notes": {
+    "title": "注意事項",
+    "summary": "支援的遊戲、負擔與 Frame Generation",
+    "support": {
+      "label": "支援的遊戲。",
+      "body": "{label} 適用於 D3D11 和 D3D12 遊戲。尚不支援 Vulkan 遊戲。"
+    },
+    "cost": {
+      "label": "少量負擔。",
+      "body": "{label} 只要有設定不是中性值，每隻眼睛就會佔用少量 GPU 時間和視訊記憶體。所有設定都是中性值時，不會執行任何處理。"
+    },
+    "framegen": {
+      "label": "使用 Frame Generation 時。",
+      "body": "{label} 影像在交給 Frame Generation 之前完成銳利化與色彩調整，因此真實影格與生成影格一致，Frame Generation 暫停或待命時畫面也不會改變。在 Frame Generation 自行合成 Quadviews 視圖的情況下，由它對合成後的影像套用相同的銳利化與色彩設定。"
+    },
+    "osd": {
+      "label": "螢幕顯示。",
+      "body": "{label} 螢幕顯示不受影響。"
+    },
+    "screenshots": {
+      "label": "螢幕擷取畫面。",
+      "body": "{label} 螢幕擷取畫面儲存的是處理後的影像。"
+    }
+  },
+  "status": {
+    "heading": "執行中的遊戲",
+    "unavailable": "執行階段狀態暫時無法使用。",
+    "noSession": "沒有執行中的 VR 應用程式"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "已生效",
+    "pending": "正在等待第一個影格",
+    "framegen": "由 Frame Generation 套用",
+    "framegenNoSharpening": "色彩由 Frame Generation 套用 · 無銳利化",
+    "unsupported": "不支援此遊戲的圖形 API",
+    "failed": "失敗 · 顯示的是遊戲的原始影像",
+    "off": "關閉",
+    "needsLayer": "需要更新後的 VectorXR 層",
+    "unknown": "狀態無法使用"
+  },
+  "defaultProfile": {
+    "heading": "預設設定檔",
+    "appliesTo": "適用於沒有已啟用自訂設定檔的遊戲",
+    "toggleOn": "預設設定檔已開啟",
+    "toggleOff": "預設設定檔已關閉",
+    "offNote": "對沒有自訂設定檔的遊戲關閉。下方的自訂設定檔仍會為其遊戲開啟。"
+  },
+  "customProfiles": {
+    "heading": "自訂設定檔",
+    "description": "依遊戲設定銳利化與色彩。第一個符合的已啟用設定檔優先。",
+    "add": "新增設定檔",
+    "empty": "還沒有自訂設定檔。新增設定檔以為某個遊戲設定銳利化與色彩。",
+    "duplicateApplication": "{application} 已被設定檔 {profile} 指定。第一個啟用的設定檔優先。"
+  },
+  "summary": {
+    "none": "無效果",
+    "sharpening": "銳利化 {value}",
+    "color": "已調整色彩",
+    "both": "銳利化 {value} · 已調整色彩"
+  },
+  "fields": {
+    "neutralNote": "全部為中性值：影像保持原樣，不會執行任何處理。",
+    "scaleNote": "每項設定的範圍是 0 到 100。",
+    "resetAll": "全部重設",
+    "resetAllTitle": "將所有設定恢復為中性值",
+    "resetSetting": "重設{setting}",
+    "valueLabel": "{setting}，0 到 100",
+    "sharpening": {
+      "heading": "銳利化"
+    },
+    "sharpness": {
+      "label": "銳利度",
+      "help": "對比自適應銳利化。0 為關閉，100 為最強。",
+      "off": "關閉"
+    },
+    "frameGenNote": "也可與 Frame Generation 一起使用，包括 Frame Generation 自行合成 Quadviews 視圖的情況。",
+    "sharpeningUnavailable": "{application} 中目前沒有套用銳利化：{reason}",
+    "sharpeningUnavailableNoReason": "{application} 中目前沒有套用銳利化。",
+    "color": {
+      "heading": "色彩"
+    },
+    "brightness": {
+      "label": "亮度",
+      "help": "50 為不變。調低會讓影像變暗，調高會變亮。"
+    },
+    "contrast": {
+      "label": "對比",
+      "help": "50 為不變。0 會讓對比減半，100 會加倍。"
+    },
+    "saturation": {
+      "label": "飽和度",
+      "help": "50 為不變。0 為灰階，100 會讓色彩加倍。"
+    },
+    "balance": {
+      "heading": "色彩平衡",
+      "help": "每個色彩通道的強度。50 為不變；0 為一半，100 為 1.5 倍。"
+    },
+    "gainRed": {
+      "label": "紅"
+    },
+    "gainGreen": {
+      "label": "綠"
+    },
+    "gainBlue": {
+      "label": "藍"
+    }
+  }
+}

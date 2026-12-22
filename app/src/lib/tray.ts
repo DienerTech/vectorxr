@@ -109,3 +109,13 @@ export async function onTrayAction(handler: (action: TrayAction) => void): Promi
   if (!tauriAvailable()) return () => {}
   return listen<TrayAction>('tray-action', (event) => handler(event.payload))
 }
+
+export async function loadLaunchWithWindows(): Promise<boolean> {
+  if (!tauriAvailable()) return false
+  return invoke<boolean>('get_launch_with_windows')
+}
+
+export async function saveLaunchWithWindows(enabled: boolean): Promise<boolean> {
+  if (!tauriAvailable()) return false
+  return invoke<boolean>('set_launch_with_windows', { enabled })
+}

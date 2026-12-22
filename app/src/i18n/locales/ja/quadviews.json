@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "診断用可視化の切り替え",
-      "description": "ゲーム中に Quadviews のキャリブレーション ビューを表示または非表示にします。セッションごとに非表示の状態で始まり、VectorXR が D3D11 コンポジターで Quadviews を合成している場合にのみ利用できます。",
+      "description": "ゲーム中に Quadviews のキャリブレーション ビューを表示または非表示にします。セッションごとに非表示の状態で始まり、VectorXR が D3D11/D3D12 コンポジターで Quadviews を合成している場合にのみ利用できます。",
       "noneText": "ヘッドセット内のショートカットが割り当てられていません。可視化は引き続き Quadviews ページから制御できます。"
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "診断用の可視化",
       "emulation": "デュアル パネル ディスプレイによる物理的なクアッド ビューのサポートがないヘッドセット (Quest Pro、Pimax Crystal など) では、VectorXR Quadviews は標準のエミュレーション モードを使用し、すべての設定が適用されます。これらの互換性に関する注意事項は Varjo ランタイムにのみ適用されます。",
       "diagnosticUnsupportedLead": "診断用の可視化は、現在 Varjo のヘッドセットではサポートされていません。",
-      "diagnosticUnsupported": "{lead} Varjo のランタイムがネイティブのクアッド ビュー合成を担っているため、VectorXR の合成用 D3D11 コンポジターはそこでは動作しません。"
+      "diagnosticUnsupported": "{lead} Varjo のランタイムがネイティブのクアッド ビュー合成を担っているため、VectorXR の合成用 D3D11/D3D12 コンポジターはそこでは動作しません。"
     }
   },
   "fields": {

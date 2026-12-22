@@ -1,8 +1,10 @@
 import type { Component } from 'vue'
 
 import type { GuideId } from '../../lib/guides'
+import SceneCrop from './SceneCrop.vue'
 import SceneDepth from './SceneDepth.vue'
 import SceneFramegen from './SceneFramegen.vue'
+import SceneImage from './SceneImage.vue'
 import SceneMirror from './SceneMirror.vue'
 import SceneOsd from './SceneOsd.vue'
 import ScenePivot from './ScenePivot.vue'
@@ -20,6 +22,8 @@ export const scenes: Partial<Record<GuideId, Component>> = {
   quadviews: SceneQuadviews,
   turbo: SceneTurbo,
   framegen: SceneFramegen,
+  crop: SceneCrop,
+  image: SceneImage,
   pivot: ScenePivot,
   depth: SceneDepth,
   osd: SceneOsd,

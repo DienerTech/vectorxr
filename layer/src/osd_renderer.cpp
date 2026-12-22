@@ -321,7 +321,7 @@ OsdBitmap RasterizeOsd(const OsdSettings& settings, bool compact, const OsdSnaps
     const int height=compact?layout.height:210-header_shift+(settings.show_graph?156:0)+
         (settings.show_performance?kOsdPerformanceRowHeight:0)+(settings.show_turbo?52:0)+(settings.show_framegen&&snapshot.framegen_session?(snapshot.framegen_detail.empty()?52:80):0)+
         (settings.show_pivot?pivot_row_height:0)+(settings.show_modules?52:0)+
-        (!snapshot.restart.empty()?48:0);
+        (!snapshot.restart.empty()?48:0)+(!snapshot.layer_conflict.empty()?48:0);
     OsdBitmap output; output.height=height; output.content_width=panel_width; output.empty=compact&&layout.empty;
     Canvas canvas(output.width,height,language);
     if (!canvas.bits || !canvas.dc) return output;
@@ -466,7 +466,13 @@ OsdBitmap RasterizeOsd(const OsdSettings& settings, bool compact, const OsdSnaps
                 }
             }
         }
-        if (!snapshot.restart.empty()) canvas.Text(30,y,902,20,OsdFormat(language,OsdText::RestartPending,snapshot.restart),kAttention);
+        if (!snapshot.restart.empty()) {
+            canvas.Text(30,y,902,20,OsdFormat(language,OsdText::RestartPending,snapshot.restart),kAttention);
+            y+=48;
+        }
+        if (!snapshot.layer_conflict.empty()) {
+            canvas.Text(30,y,902,20,OsdFormat(language,OsdText::LayerConflictBanner,snapshot.layer_conflict),kAttention,true);
+        }
     }
     // Complete batched GDI writes before reading the DIB directly.
     GdiFlush();
@@ -566,10 +572,14 @@ void OsdRenderer::Initialize(XrSession session, ID3D11Device* device, std::uint3
     InitializeGraphics(session,&binding,max_layers,api,nullptr,{});
 }
 void OsdRenderer::InitializeGraphics(XrSession session,const void* chain,std::uint32_t max_layers,OsdDispatch api,Logger* logger,std::string identity) {
+    std::string error;auto graphics=CreateOsdGraphics(chain,error);
+    InitializeGraphics(session,std::move(graphics),std::move(error),max_layers,api,logger,std::move(identity));
+}
+void OsdRenderer::InitializeGraphics(XrSession session,std::unique_ptr<OsdGraphics> graphics,std::string error,std::uint32_t max_layers,OsdDispatch api,Logger* logger,std::string identity) {
     std::scoped_lock lock(mutex_);ShutdownLocked();
     session_=session;max_layers_=max_layers;api_=api;logger_=logger;identity_=std::move(identity);world_anchored_=false;
     measurements_={};events_.clear();dropped_events_=0;report_start_=Clock::now();cadence_last_={};cadence_mode_=3;
-    std::string error;graphics_=CreateOsdGraphics(chain,error);
+    graphics_=std::move(graphics);
     context_lock_->Set(graphics_?graphics_->D3D11Device():nullptr);
     status_.available=graphics_!=nullptr;status_.message=graphics_?"Disabled":error.empty()?"OSD graphics binding unavailable":error;
     Event(false,"initialize api="+std::string(graphics_?graphics_->Name():"Unsupported")+" maxLayers="+std::to_string(max_layers_)+" status="+status_.message);
@@ -682,7 +692,7 @@ bool OsdRenderer::CreateResources() {
         " selected="+std::to_string(format)+" channels="+(rgba_?"RGBA":"BGRA"));
     XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     create.usageFlags=XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT|XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-    create.format=format; create.sampleCount=1; create.width=OsdBitmap::width; create.height=768;
+    create.format=format; create.sampleCount=1; create.width=OsdBitmap::width; create.height=OsdBitmap::texture_height;
     create.faceCount=1; create.arraySize=1; create.mipCount=1;
     result=api_.create(session_,&create,&swapchain_);
     if (XR_FAILED(result)) { Fail("OSD swapchain",result); return false; }
@@ -692,7 +702,7 @@ bool OsdRenderer::CreateResources() {
     space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW; space.poseInReferenceSpace.orientation.w=1;
     result=api_.create_space(session_,&space,&space_);
     if (XR_FAILED(result)) { Fail("OSD view space",result); return false; }
-    Event(false,"resources ready api="+std::string(graphics_->Name())+" format="+std::to_string(format)+" texture=960x768 usage=transfer-dst|color initializationCpuMs="+std::to_string(Milliseconds(initialization_start)));
+    Event(false,"resources ready api="+std::string(graphics_->Name())+" format="+std::to_string(format)+" texture=960x832 usage=transfer-dst|color initializationCpuMs="+std::to_string(Milliseconds(initialization_start)));
     return true;
 }
 void OsdRenderer::SetContextWaitHookForTest(std::function<void()> hook) { context_lock_->SetWaitHookForTest(std::move(hook)); }

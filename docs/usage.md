@@ -37,8 +37,8 @@ The **Home** tab is a status dashboard:
   **OpenXR Utilities** holds On-Screen Display, OpenXR Layers, and **Capture & Mirror**.
   Expand Capture & Mirror for the **Screenshots** and **Stabilized Mirror** pages. Its dot turns green
   when a screenshot binding is assigned or a mirror profile is enabled.
-- **OpenXR Enhancements** has two groups. **Performance** holds Quadviews, Turbo, and Frame
-  Generation. **Look and Feel** holds Depth and Pivot. Select a group heading to
+- **OpenXR Enhancements** has two groups. **Performance** holds Quadviews, Performance Crop, Turbo, and Frame
+  Generation. **Look and Feel** holds Depth, Pivot, and Sharpening & Color. Select a group heading to
   collapse or expand it; the sidebar remembers your choice. A green dot marks an enhancement with an
   enabled profile.
 - The bar at the bottom is the **save bar**. Changes you make are staged until you click **Save
@@ -1127,6 +1127,76 @@ About 0.55 GB per kept real frame at 6864x6908 per eye and 0.1 GB at 3000x3000, 
 them, plus its output images: about 3 to 4 GB in all at 6864x6908 per eye, and about 4 to 5 GB
 for Direct3D 11 and Vulkan games, whose bridge keeps a shared copy of the game's images. See
 [Video memory](#video-memory).
+
+### Performance Crop
+
+Performance Crop trims the edges of each eye's view that you rarely look at and asks the game to
+render a smaller image to match. It reduces the field of view and pixel budget requested from the
+game. Performance gains depend on the game honoring OpenXR's recommended view size and on the game
+being GPU-bound.
+
+How it works: VectorXR narrows each eye's projection in `xrLocateViews` and lowers the recommended
+image size from `xrEnumerateViewConfigurationViews` by the same share. VectorXR never changes the
+size of the images the game creates, so it works across Direct3D 11, Direct3D 12, and Vulkan.
+
+**Settings** (per application, on the **Performance Crop** page):
+
+- **Top** and **Bottom**: the share of each eye's image cut from the top and bottom edges (0–40%).
+- **Outer edges**: the left eye's left edge and the right eye's right edge, toward the sides of the headset.
+- **Nose side** (Advanced): the inner edge of each eye. Both eyes see this area, so trim carefully.
+- **Link top and bottom** moves Top and Bottom together.
+- Presets: **Mild**, **Cockpit**, and **Sim Racing**.
+
+**Restart required for the crop edges.** VectorXR latches the cropped FOV when the game first queries
+its view sizes and keeps it for the session so the narrower view always matches the swapchains the
+game created. Changes saved while a game runs show as **Restart the game to apply** in the running-games
+status.
+
+**With VectorXR Quadviews.** In Direct3D 11 and Direct3D 12 games where VectorXR synthesizes and
+composes quad views, the crop applies to the peripheral eyes while keeping the focus views inside the
+cropped boundary; composition, Frame Generation, and their video memory all follow the smaller cropped
+size.
+
+**Fill the cropped area** (optional, per profile, applies live). Instead of black borders, VectorXR
+can composite a fill layer around the cropped opening:
+
+- **Picture**: **Helmet**, **Visor**, **Racing halo**, **Plain color**, or **Your own picture** (PNG).
+- **Tint**, **Opacity**, **Brightness**, **Edge softness**, and **Corner rounding** (0 = cropped
+  rectangle, 100 = oval visor opening), plus **Fit** (**Stretch**, **Cover**, **Contain**) for custom PNGs.
+- Works across Direct3D 11, Direct3D 12, and Vulkan, aligns with Depth convergence, and carries onto
+  every generated frame when Frame Generation is active. It is excluded from screenshots and the
+  stabilized mirror window.
+
+In `settings.json`, `modules.crop` holds `enabled`, `defaults`, and `profiles` (`top`, `bottom`,
+`outer`, `inner`, and the optional fill fields).
+
+### Sharpening & Color
+
+Sharpening & Color sharpens the game's image and adjusts brightness, contrast, saturation, and RGB
+color balance per game before the frame reaches the headset.
+
+**Settings** (per application, on the **Sharpening & Color** page; each runs from 0 to 100):
+
+- **Sharpness**: contrast-adaptive sharpening (CAS), 0 off to 100 strongest (30–50 is a good starting point).
+- **Brightness**, **Contrast**, **Saturation**, and **Red / Green / Blue** color balance: 50 is neutral.
+
+With every slider at its neutral value, nothing runs and no extra GPU resources are allocated.
+
+**Applies live without restarting.** Save while a game is running and the next frames reflect the new
+values immediately.
+
+**Works with**
+
+- **Direct3D 11 and Direct3D 12** games (non-multisampled primary projection views). Vulkan games are
+  not yet supported and pass through untouched.
+- **Frame Generation:** applied *before* Frame Generation captures the frame (and inline when Frame
+  Generation composes Quadviews), so real and generated frames match identically whether Frame
+  Generation is generating, paused, or standing by.
+- **Depth, Pivot, Quadviews, Performance Crop, Turbo, and Screenshots:** screenshots save the processed
+  image, while the On-Screen Display and other overlays remain unaffected.
+
+In `settings.json`, `modules.image` holds `enabled`, `defaults`, and `profiles` (`sharpness`,
+`brightness`, `contrast`, `saturation`, `gainRed`, `gainGreen`, and `gainBlue`).
 
 ## On-Screen Display
 

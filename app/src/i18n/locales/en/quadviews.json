@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "Diagnostic Visualization Toggle",
-      "description": "Show or hide the Quadviews calibration view while in-game. It starts hidden each session and is available only when VectorXR synthesizes Quadviews through its D3D11 compositor.",
+      "description": "Show or hide the Quadviews calibration view while in-game. It starts hidden each session and is available only when VectorXR synthesizes Quadviews through its D3D11/D3D12 compositor.",
       "noneText": "No in-headset shortcut assigned. You can still control the visualization from the Quadviews page."
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "Diagnostic Visualization",
       "emulation": "On headsets without physical quad-view support through bi-panel displays (e.g. Quest Pro, Pimax Crystal), VectorXR Quadviews uses the standard emulation mode and all settings apply. These compatibility notes apply only to Varjo runtimes.",
       "diagnosticUnsupportedLead": "Diagnostic visualization is not currently supported on Varjo headsets.",
-      "diagnosticUnsupported": "{lead} Varjo's runtime owns the native quad-view composition, so VectorXR's synthesized D3D11 compositor does not run there."
+      "diagnosticUnsupported": "{lead} Varjo's runtime owns the native quad-view composition, so VectorXR's synthesized D3D11/D3D12 compositor does not run there."
     }
   },
   "fields": {

@@ -43,6 +43,11 @@
       "observed_one": "Se ha detectado {count} aplicación OpenXR.",
       "observed_other": "Se han detectado {count} aplicaciones OpenXR.",
       "none": "Todavía no se ha detectado ninguna aplicación OpenXR."
+    },
+    "layerConflicts": {
+      "label": "Capas OpenXR en conflicto",
+      "detail_one": "Hay {count} capa OpenXR potencialmente en conflicto activada ({layers}). Revisa la página Capas OpenXR.",
+      "detail_other": "Hay {count} capas OpenXR potencialmente en conflicto activadas ({layers}). Revisa la página Capas OpenXR."
     }
   },
   "overall": {

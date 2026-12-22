@@ -169,6 +169,7 @@ bool TurboProcessAlive(std::uint32_t pid, std::uint64_t created) {
 void TurboRecoveryGuard::Configure(std::filesystem::path root, TurboRecoveryRecord identity) {
     root_ = std::move(root);
     record_ = std::move(identity);
+    ++generation_;
     static std::atomic<std::uint64_t> sequence{0};
     own_path_ = root_ / (std::to_string(record_.process_id) + "-" +
         std::to_string(record_.process_created) + "-" + std::to_string(++sequence) + ".json");

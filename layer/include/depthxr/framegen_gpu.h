@@ -15,6 +15,8 @@
 
 namespace depthxr {
 
+class FrameGenTrace;
+
 // One swapchain image region, identified by its OpenXR swapchain. The
 // backend resolves native images itself through Track().
 struct FrameGenImage {
@@ -77,6 +79,7 @@ struct FrameGenAnalysisTiming {
     std::chrono::steady_clock::time_point hardware_end{};
     std::chrono::steady_clock::time_point end{};
     double hardware_call_ms{0.0}; // CPU time the optical flow hardware's execute calls took
+    std::uint64_t capture_mark{0}; // fence value whose timestamp supplied capture_end
 };
 
 struct FrameGenMemoryBudget {
@@ -280,6 +283,8 @@ class FrameGenGpu {
     // copies, then copies into the output swapchains). Empty where the
     // backend cannot profile.
     virtual void SetProfiling(bool /*on*/) {}
+    // Optional session diagnostic trace, owned by the presenter and outliving the backend.
+    virtual void SetQueueTrace(FrameGenTrace* /*trace*/) {}
     virtual std::vector<double> PassMilliseconds() const { return {}; }
     // Direct3D 12 draws a view's generated frames straight into the output
     // images when it can (on by default); off writes them by compute and
@@ -293,6 +298,11 @@ class FrameGenGpu {
     // repeated (Direct3D 12, while it draws generated frames straight into
     // the outputs). Without it, outputs are the frame's own size.
     virtual bool SupportsEdgeFill() const { return false; }
+    // Whether the frames written just in time (Synthesize, SynthesizeStale,
+    // SynthesizeComposed, SynthesizeComposedStale) get FrameGenTuning::color:
+    // Direct3D 12 drawing straight into the output images. The eyes composed
+    // from quad views get its sharpening as well.
+    virtual bool AppliesOutputColor() const { return false; }
     // Edge fill: whether the last Execute, Synthesize, SynthesizeStale or
     // SynthesizeComposed(Stale) drew the margin of every output it wrote
     // that has one. False when an output was written by the copy fallback
@@ -303,6 +313,13 @@ class FrameGenGpu {
     // Tests: the draws of generated frames into the output images recorded
     // so far (DrawsOutputs; frames drawn together count once).
     virtual std::uint64_t DrawsForTest() const { return 0; }
+    // Of those and the compose draws, the ones given an output color.
+    virtual std::uint64_t ColoredDrawsForTest() const { return 0; }
+    // The compose draws given Sharpening & Color's sharpening.
+    virtual std::uint64_t SharpenedDrawsForTest() const { return 0; }
+    // Separate counters for P2 compute-shader vs pixel-shader compose sharpening.
+    virtual std::uint64_t ComposeSharpenCsDispatches() const { return 0; }
+    virtual std::uint64_t ComposeSharpenPsDraws() const { return 0; }
     // Tests: the shading-rate images (variable-rate shading of those draws)
     // recorded so far; a real frame's frames written just in time share one
     // per view.
@@ -322,6 +339,24 @@ class FrameGenGpu {
     // Tests: the last analysis used the optional multi-view hardware atlas,
     // rather than the supported per-view fallback.
     virtual bool UsesHardwareAtlasForTest() const { return false; }
+    // Tests and research: the next Execute takes `xy` as `view`'s optical
+    // flow vectors in place of the hardware's, which is not asked for that
+    // view: S10.5 half-resolution pixels from the newest frame to the
+    // previous one, x and y per cell of four half-resolution texels row by
+    // row (`cells`: the size of the hardware's vector image for the view).
+    // `as_rendered`: measured between the two frames as rendered (kFlowUnpack
+    // takes the head movement out, FrameGenViewRequest::hardware_raw); else
+    // between the images kFlowPack gives the hardware. One Execute only,
+    // which matches on a session per view (no atlas) and fails where it does
+    // not measure that view on the hardware. Waits for the GPU. Direct3D 12
+    // only.
+    virtual bool SetHardwareFlowForTest(std::size_t /*view*/, const std::vector<std::int16_t>& /*xy*/,
+                                        FrameGenExtent /*cells*/, bool /*as_rendered*/) {
+        return false;
+    }
+    // Tests: the last Execute unpacked `view`'s hardware vectors as measured
+    // between the frames as rendered (ReadTexture's kHardwareFlow gives them).
+    virtual bool HardwareFlowAsRenderedForTest(std::size_t /*view*/) const { return false; }
     // Tests: the engine motion vectors' convention locked from now on
     // (FrameGenEngineValidator::LockForTest). Direct3D 12 only.
     virtual void LockEngineForTest(const FrameGenEngineConvention& /*convention*/) {}
@@ -336,7 +371,8 @@ class FrameGenGpu {
     // Research: one of `view`'s working textures as the last Execute left
     // it ("newest" names what that Execute wrote), as floats, `channels` per
     // texel row by row (packed half pairs, such as the eye-shift map, as
-    // two). Waits for the GPU. Direct3D 12 only.
+    // two; the optical flow hardware's vectors as their S10.5 integers).
+    // Waits for the GPU. Direct3D 12 only.
     virtual bool ReadTexture(std::size_t /*view*/, FrameGenTexture /*texture*/, std::vector<float>& /*values*/,
                              FrameGenExtent& /*extent*/, std::uint32_t& /*channels*/) {
         return false;
@@ -394,6 +430,9 @@ class FrameGenGpu {
     // output image per view instead of one per generated frame, and a frame
     // the next real one is late for is made when that is known.
     virtual bool SupportsJustInTime() const { return false; }
+    // True when backed by a software rasterizer (WARP) whose CPU-emulated
+    // analyses legitimately exceed a hardware refresh slice.
+    virtual bool SoftwareAdapter() const { return false; }
     // Writes one generated frame per view from analyzed real frame `frame`
     // (FrameGenExecuteResult::frame) at `fraction` in `mode`: between it and
     // the real frame before it, or past it (from a frame analyzed for
@@ -450,6 +489,15 @@ class FrameGenGpu {
     // them anything submitted after them to the same queue. (Its exact copy
     // only needs its capture.)
     virtual bool Measured(std::uint64_t /*frame*/) const { return true; }
+    // Work-fence mark identifying `frame`'s motion measurement (0: unavailable).
+    // Under the caller's GPU lock.
+    virtual std::uint64_t MeasuredMark(std::uint64_t /*frame*/) const { return 0; }
+    // High-resolution bounded wait for an in-flight motion measurement whose
+    // capture is already complete. Thread-safe without the caller's GPU lock.
+    virtual bool WaitMeasuredUntil(std::uint64_t /*mark*/, std::chrono::steady_clock::time_point /*deadline*/,
+                                   void* /*timer*/) const {
+        return true;
+    }
     // Whether its images' capture has run on the GPU by now: its exact copy
     // written before then waits for that (and the game's frame before it).
     virtual bool Captured(std::uint64_t /*frame*/) const { return true; }
@@ -468,6 +516,15 @@ class FrameGenGpu {
     // Blocks the calling thread until CaptureReached(mark) or `timeout`;
     // false on timeout. Thread-safe like CaptureReached; one caller at a time.
     virtual bool WaitCapture(std::uint64_t /*mark*/, std::chrono::milliseconds /*timeout*/) const { return true; }
+    // High-resolution deadline wait for application pacing. A timeout confers
+    // no right to read or recycle an image. `timer` is the caller's private
+    // high-resolution waitable timer HANDLE (optional).
+    virtual bool WaitCaptureUntil(std::uint64_t mark, std::chrono::steady_clock::time_point deadline,
+                                  void* /*timer*/) const {
+        const auto now = std::chrono::steady_clock::now();
+        return now < deadline ? WaitCapture(mark, std::chrono::ceil<std::chrono::milliseconds>(deadline - now))
+                              : CaptureReached(mark);
+    }
 };
 
 // Direct3D 12 queue substitution (FrameGenQueueSubstitution): the runtime was
@@ -502,9 +559,13 @@ extern const std::array<Blob, kFrameGenPassCount> kSpirv;
 // kFrameGenSharpenShift): the one writing n frames at kComposeDrawShader + n;
 // then with the prop hold (research, kFrameGenFlagPropHold) at
 // kComposeDrawShader + kFrameGenMaxGenerated + n, and with both at
-// kComposeDrawShader + 2 * kFrameGenMaxGenerated + n.
-inline constexpr std::size_t kDrawShaderCount = 2 + 4 * kFrameGenMaxGenerated;
+// kComposeDrawShader + 2 * kFrameGenMaxGenerated + n; then with the two layers
+// (research, kFrameGenFlagLayers) at kComposeDrawShader + 3 *
+// kFrameGenMaxGenerated + n. Last, the compose pixel shader that also gives
+// the eye Sharpening & Color's sharpening (kComposeSharpenDrawShader).
+inline constexpr std::size_t kDrawShaderCount = 3 + 5 * kFrameGenMaxGenerated;
 inline constexpr std::size_t kComposeDrawShader = 1 + kFrameGenMaxGenerated;
+inline constexpr std::size_t kComposeSharpenDrawShader = kDrawShaderCount - 1;
 extern const std::array<Blob, kDrawShaderCount> kDxbcDraw;
 } // namespace framegen_shaders
 

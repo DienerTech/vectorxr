@@ -8,6 +8,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "depthxr/framegen_vulkan_bridge.h"
+#include "depthxr/framegen_trace.h"
 
 #include "depthxr/config_path.h"
 #include "depthxr/framegen_plan.h"
@@ -321,8 +322,11 @@ struct VulkanBridge::Impl {
         // The same copy from the swapchain's late depth (LateDepth::resource)
         // instead of the twin, recorded when first needed.
         ComPtr<ID3D12GraphicsCommandList> late;
+        // Only with queue tracing. A stamp on the same queue immediately
+        // before its cross-API wait, resolved once the copy is complete.
+        ComPtr<ID3D12GraphicsCommandList> before_wait;
         UINT64 done{0};          // the done value after its last execution
-        std::uint32_t query{0};  // its two timestamps' first index
+        std::uint32_t query{0};  // first stamp in this recording
         bool timed{false};       // executed, its timestamps not read yet
     };
     struct Image {
@@ -421,6 +425,7 @@ struct VulkanBridge::Impl {
         std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
         std::vector<ComPtr<ID3D12GraphicsCommandList>> lists; // by image: its twin into `resource`
         std::vector<UINT64> list_done;                        // by image: its list's last execution's done value
+        UINT64 last_done{0}; // highest done value referencing `resource` (late.lists or copy.late)
         bool resource_failed{false};
         std::optional<std::uint32_t> handed; // the image the last hand-over named
         bool fresh{false};                   // `resource` holds a copy no hand-over took yet
@@ -486,6 +491,10 @@ struct VulkanBridge::Impl {
         bool hand_back{false};
         bool motion{false};        // MarkMotion
         bool game_acquires{false}; // the game acquired an image of it
+        // Mode::kPrivate swapchains submit nothing on ordinary releases, so
+        // last_serial does not cover rendering after the first acquire. Set on
+        // Acquire and cleared only when a teardown marker submit covers it.
+        bool private_unfenced{false};
         std::uint64_t hand_backs{0};
         std::uint64_t unmatched_releases{0}; // releases with nothing acquired
         std::uint64_t failed_submits{0};
@@ -592,8 +601,14 @@ struct VulkanBridge::Impl {
     std::uint64_t next_skip_report{1}; // skipped copies are reported at 1, 10, 100...
     std::uint64_t next_failure_report{1};
     std::uint64_t next_unfenced_report{1};
+    struct PendingRetire {
+        Swapchain chain;
+        std::uint64_t serial{0};
+        bool serial_stamped{false};
+    };
     std::unordered_map<XrSwapchain, Swapchain> swapchains;
     std::vector<Swapchain> retired; // removed while either queue may still have used them
+    std::vector<PendingRetire> pending_retire; // removed private swapchains awaiting a later game_queue fence or End
     std::uint32_t swapchains_added{0};
     std::uint64_t releases{0};
     std::uint64_t copies{0};
@@ -616,6 +631,10 @@ struct VulkanBridge::Impl {
     double copy_gpu_us_window_max{0.0};
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&)> info_log;
+    FrameGenTrace* queue_trace{nullptr};
+    // Ordinarily just the CopyResource pair. Diagnostics add a stamp before
+    // the queue wait plus one at each end of the list including transitions.
+    UINT CopyStride() const { return queue_trace ? 5u : 2u; }
 
     XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
@@ -813,8 +832,59 @@ struct VulkanBridge::Impl {
         ++submits;
         if (fence) {
             in_flight.push_back({fence, serial});
+            for (PendingRetire& pending : pending_retire) {
+                if (!pending.serial_stamped) {
+                    pending.serial = std::max(serial, pending.chain.last_serial);
+                    pending.serial_stamped = true;
+                }
+            }
         }
         return VK_SUCCESS;
+    }
+
+    // Releases `LateDepth::resource` and its D3D12 copy lists once disengaged
+    // and the bridge queue has finished every execution that referenced them.
+    void ReapLateResource(Swapchain& chain) {
+        LateDepth& late = chain.late;
+        if (late.engaged || !late.resource || !done) {
+            return;
+        }
+        if (done->GetCompletedValue() < late.last_done) {
+            return;
+        }
+        late.resource.Reset();
+        late.allocators.clear();
+        late.lists.clear();
+        late.list_done.clear();
+        late.bytes = 0;
+        late.last_done = 0;
+        for (Image& image : chain.images) {
+            for (Copy& copy : image.copies) {
+                copy.late.Reset();
+            }
+        }
+    }
+
+    // Destroys deferred private swapchains whose subsequent game_queue fence
+    // has completed (holding `mutex`). Never touches game_queue.
+    void ReapPendingRetire() {
+        for (auto& [handle, chain] : swapchains) {
+            ReapLateResource(chain);
+        }
+        if (pending_retire.empty() || !device) {
+            return;
+        }
+        PollFences();
+        auto it = pending_retire.begin();
+        while (it != pending_retire.end()) {
+            if (lost || (it->serial_stamped && completed_serial >= it->serial &&
+                         completed_serial >= required_teardown_serial)) {
+                DestroyVulkan(it->chain);
+                it = pending_retire.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     // Waits (bounded) until the game's queue finished every submission up to
@@ -856,8 +926,26 @@ struct VulkanBridge::Impl {
                 continue;
             }
             copy.timed = false;
-            const UINT64 begin = chain.stamp_data[copy.query];
-            const UINT64 end = chain.stamp_data[copy.query + 1];
+            const UINT64* stamps = chain.stamp_data + copy.query;
+            const UINT copy_begin = copy.before_wait ? 2 : 0;
+            const UINT64 begin = stamps[copy_begin];
+            const UINT64 end = stamps[copy_begin + 1];
+            if (copy.before_wait && queue_trace && queue_trace->Enabled() && timestamp_frequency) {
+                UINT64 gpu{}, cpu{};
+                LARGE_INTEGER hz{};
+                if (QueryPerformanceFrequency(&hz) &&
+                    FrameGenTrace::Calibrate(queue_trace, FrameGenTrace::QueueClock::Bridge, gpu, cpu,
+                        [&](auto* g, auto* c) { return SUCCEEDED(queue->GetClockCalibration(g, c)); })) {
+                    auto ns = [&](UINT64 stamp) {
+                        const double seconds = static_cast<double>(cpu) / static_cast<double>(hz.QuadPart) +
+                                               (static_cast<double>(stamp) - static_cast<double>(gpu)) /
+                                                   static_cast<double>(timestamp_frequency);
+                        return static_cast<std::int64_t>(seconds * 1e9);
+                    };
+                    queue_trace->Record("gpu.bridge", copy.done, ns(stamps[0]), ns(stamps[1]), ns(begin), ns(end),
+                                        ns(stamps[4]));
+                }
+            }
             if (end >= begin && timestamp_frequency) {
                 AddSample(copy_gpu_us, next_copy_sample, copy_gpu_us_window_max,
                           static_cast<double>(end - begin) * 1e6 / static_cast<double>(timestamp_frequency));
@@ -928,6 +1016,7 @@ struct VulkanBridge::Impl {
             image.runtime.Detach();
             for (Copy& copy : image.copies) {
                 copy.list.Detach();
+                copy.before_wait.Detach();
                 copy.late.Detach();
                 copy.allocator.Detach();
             }
@@ -1441,6 +1530,16 @@ struct VulkanBridge::Impl {
             return false;
         }
         copy.query = query;
+        if (queue_trace && chain.timestamps) {
+            // Optional instrumentation cannot turn a working copy into a
+            // failure. Each recording is reused only after its done fence.
+            ComPtr<ID3D12GraphicsCommandList> marker;
+            if (SUCCEEDED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copy.allocator.Get(),
+                                                      nullptr, IID_PPV_ARGS(&marker)))) {
+                marker->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query);
+                if (SUCCEEDED(marker->Close())) copy.before_wait = std::move(marker);
+            }
+        }
         return RecordCopyList(chain, image, copy, image.twin.Get(), copy.list, reason);
     }
 
@@ -1455,7 +1554,8 @@ struct VulkanBridge::Impl {
             reason = Failure("Creating the bridge's copy commands", hr);
             return false;
         }
-        const std::uint32_t query = copy.query;
+        const std::uint32_t query = copy.query + (copy.before_wait ? 2u : 0u);
+        if (copy.before_wait) list->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query + 1);
         const bool depth = chain.plan.mode == Mode::kTwinDepth;
         D3D12_RESOURCE_BARRIER barriers[2]{};
         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1483,8 +1583,9 @@ struct VulkanBridge::Impl {
         }
         list->ResourceBarrier(count, barriers);
         if (chain.timestamps) {
-            list->ResolveQueryData(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query, 2, chain.stamps.Get(),
-                                   query * sizeof(UINT64));
+            if (copy.before_wait) list->EndQuery(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query + 4);
+            list->ResolveQueryData(chain.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, copy.query,
+                                   copy.before_wait ? 5u : 2u, chain.stamps.Get(), copy.query * sizeof(UINT64));
         }
         hr = list->Close();
         if (FAILED(hr)) {
@@ -1509,7 +1610,7 @@ struct VulkanBridge::Impl {
         }
         if (image.copies.size() < kCopyRecordings) {
             std::string reason;
-            const auto query = static_cast<std::uint32_t>((index * kCopyRecordings + image.copies.size()) * 2);
+            const auto query = static_cast<std::uint32_t>((index * kCopyRecordings + image.copies.size()) * CopyStride());
             image.copies.emplace_back();
             if (RecordCopy(chain, image, image.copies.back(), query, reason)) {
                 return &image.copies.back();
@@ -1531,14 +1632,24 @@ struct VulkanBridge::Impl {
     // reaching `after`) and ahead of anything else queued there for the
     // image (Frame Generation's capture). Returns the done value it signals.
     UINT64 QueueCopy(Swapchain& chain, Image& image, Copy& copy, UINT64 after, bool late = false) {
-        queue->Wait(written.Get(), after);
+        if (copy.before_wait) {
+            ID3D12CommandList* marker[] = {copy.before_wait.Get()};
+            queue->ExecuteCommandLists(1, marker);
+        }
+        if (after != 0) {
+            queue->Wait(written.Get(), after);
+        }
         ID3D12CommandList* lists[] = {late ? copy.late.Get() : copy.list.Get()};
         queue->ExecuteCommandLists(1, lists);
         const UINT64 value = ++done_value;
         queue->Signal(done.Get(), value);
         copy.done = value;
         copy.timed = chain.stamp_data != nullptr;
-        image.done = value;
+        if (!late) {
+            image.done = value;
+        } else {
+            chain.late.last_done = std::max(chain.late.last_done, value);
+        }
         chain.last_done = value;
         ++chain.copies;
         ++copies;
@@ -2123,6 +2234,7 @@ struct VulkanBridge::Impl {
                 late.fresh = false;
                 late.streak = 0;
                 late.quiet = 0;
+                ReapLateResource(chain);
                 Info("the game's depth is taken at its hand-over again (" + name + ": " +
                      (at_end ? std::string("it is in its image at the frame's end")
                              : std::to_string(kLateQuietChecks) + " checks in a row found no depth either way") +
@@ -2267,6 +2379,7 @@ struct VulkanBridge::Impl {
         const UINT64 value = ++done_value;
         queue->Signal(done.Get(), value);
         late.list_done[*handed] = value;
+        late.last_done = std::max(late.last_done, value);
         image.done = value;
         chain.last_done = value;
         late.fresh = true;
@@ -2303,6 +2416,9 @@ VulkanBridge::~VulkanBridge() {
         }
         for (Impl::Swapchain& chain : impl_->retired) {
             Impl::DetachGpu(chain);
+        }
+        for (Impl::PendingRetire& pending : impl_->pending_retire) {
+            Impl::DetachGpu(pending.chain);
         }
         impl_->queue.Detach();
         impl_->written.Detach();
@@ -2360,6 +2476,7 @@ const XrSessionCreateInfo* VulkanBridge::Begin(XrInstance instance, const XrSess
     impl->queue_index = vulkan_binding.queueIndex;
     impl->log = log_;
     impl->info_log = info_log_;
+    impl->queue_trace = queue_trace_;
     Vulkan& vk = impl->vk;
 
     // The game's own vkGetInstanceProcAddr, else the loader's it already
@@ -2773,6 +2890,17 @@ void VulkanBridge::End() {
         for (Impl::Swapchain& chain : impl_->retired) {
             impl_->DestroyVulkan(chain);
         }
+        // Conformant OpenXR teardown (OpenXR 1.0 §9.2): before calling
+        // xrDestroySession, the application must ensure no GPU work referencing
+        // session swapchains remains in flight. Any unstamped pending_retire
+        // private depth swapchains (destroyed mid-session without a subsequent
+        // game_queue submit fence) are therefore safe to destroy here without
+        // touching the externally synchronized game_queue; mid-session destroys
+        // remain fenced via ReapPendingRetire().
+        for (Impl::PendingRetire& pending : impl_->pending_retire) {
+            impl_->DestroyVulkan(pending.chain);
+        }
+        impl_->pending_retire.clear();
         impl_->DestroySessionVulkan();
     } else {
         impl_->Log("the game's queue did not finish the bridge's submissions at teardown; their Vulkan objects are "
@@ -2787,6 +2915,9 @@ void VulkanBridge::End() {
         }
         for (Impl::Swapchain& chain : impl_->retired) {
             Impl::DetachGpu(chain);
+        }
+        for (Impl::PendingRetire& pending : impl_->pending_retire) {
+            Impl::DetachGpu(pending.chain);
         }
         impl_->queue.Detach();
         impl_->written.Detach();
@@ -2828,6 +2959,7 @@ void VulkanBridge::FrameEnded() {
     impl_->ReportDebugMessages();
     // A lost device shows in its fences too (no queue is touched).
     impl_->PollFences();
+    impl_->ReapPendingRetire();
     if (impl_->depth_probe) {
         const auto now = std::chrono::steady_clock::now();
         for (auto& [swapchain, chain] : impl_->swapchains) {
@@ -2908,6 +3040,34 @@ bool VulkanBridge::CheckSwapchain(const XrSwapchainCreateInfo& info, XrResult& r
     return true;
 }
 
+bool VulkanBridge::RuntimeCreateInfoForSession(const XrSwapchainCreateInfo& info, XrSwapchainCreateInfo& runtime,
+                                               std::string& reason, bool* private_depth_1x1) const {
+    if (private_depth_1x1) {
+        *private_depth_1x1 = false;
+    }
+    if (!RuntimeCreateInfo(info, runtime, reason)) {
+        return false;
+    }
+    if (!impl_) {
+        return true;
+    }
+    Impl::Plan plan;
+    XrResult refusal = XR_SUCCESS;
+    std::string plan_reason;
+    if (impl_->MakePlan(info, plan, refusal, plan_reason) && plan.mode == Impl::Mode::kPrivate &&
+        ReadResearchSwitch("VECTORXR_FRAMEGEN_PRIVATE_DEPTH_1X1") != "off") {
+        runtime.width = 1;
+        runtime.height = 1;
+        runtime.sampleCount = 1;
+        runtime.arraySize = 1;
+        runtime.mipCount = 1;
+        if (private_depth_1x1) {
+            *private_depth_1x1 = true;
+        }
+    }
+    return true;
+}
+
 bool VulkanBridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateInfo& info,
                                 PFN_xrEnumerateSwapchainImages enumerate, std::string& reason) {
     reason.clear();
@@ -2979,9 +3139,9 @@ bool VulkanBridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateIn
         return false;
     }
     if (plan.mode != Impl::Mode::kPrivate && impl.timestamp_frequency) {
-        // Two timestamps around each recording of each image's copy, read back
+        // Timestamps for each recording of each image's copy, read back
         // once the copy is done.
-        const UINT queries = count * static_cast<UINT>(kCopyRecordings) * 2;
+        const UINT queries = count * static_cast<UINT>(kCopyRecordings) * impl.CopyStride();
         D3D12_QUERY_HEAP_DESC heap_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, queries, 0};
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
         D3D12_RESOURCE_DESC buffer{};
@@ -3024,7 +3184,8 @@ bool VulkanBridge::AddSwapchain(XrSwapchain swapchain, const XrSwapchainCreateIn
         if (plan.mode != Impl::Mode::kPrivate) {
             image.copies.emplace_back();
             std::scoped_lock lock(impl.mutex);
-            if (!impl.RecordCopy(chain, image, image.copies.back(), i * kCopyRecordings * 2, why)) {
+            if (!impl.RecordCopy(chain, image, image.copies.back(),
+                                 static_cast<UINT>(i * kCopyRecordings) * impl.CopyStride(), why)) {
                 return fail(i, why);
             }
         }
@@ -3122,6 +3283,7 @@ void VulkanBridge::Acquired(XrSwapchain swapchain, std::uint32_t index) {
     }
     Impl& impl = *impl_;
     std::scoped_lock lock(impl.mutex);
+    impl.ReapPendingRetire();
     Impl::Swapchain* chain = impl.Find(swapchain);
     if (!chain) {
         return;
@@ -3144,6 +3306,9 @@ void VulkanBridge::Acquired(XrSwapchain swapchain, std::uint32_t index) {
     const Impl::Mode mode = chain->plan.mode;
     if (mode == Impl::Mode::kPrivate) {
         // Private images stay the game's: only their first use needs a layout.
+        // Rendering into the image happens after Acquire returns, and ordinary
+        // releases submit nothing on game_queue, so mark it unfenced.
+        chain->private_unfenced = true;
         if (image.state != Impl::State::kUndefined) {
             return;
         }
@@ -3192,6 +3357,7 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
     }
     Impl& impl = *impl_;
     std::scoped_lock lock(impl.mutex);
+    impl.ReapPendingRetire();
     Impl::Swapchain* chain = impl.Find(swapchain);
     if (!chain) {
         return true;
@@ -3200,7 +3366,7 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
     if (chain->acquired.empty()) {
         ++chain->unmatched_releases;
         ++impl.unmatched_releases;
-        return true;
+        return false;
     }
     const std::uint32_t index = chain->acquired.front();
     chain->acquired.pop_front();
@@ -3220,6 +3386,9 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
                 return false;
             }
             chain->last_serial = serial;
+            chain->private_unfenced = false;
+        } else {
+            chain->private_unfenced = true;
         }
         return true;
     }
@@ -3261,6 +3430,37 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
         if (wanted && late.step == Impl::LateDepth::Step::kIdle && now >= late.next && impl.MakeLateCheck(*chain)) {
             check = impl.LateRead(*chain, image, index, 0);
             if (check) late.next = now + impl.late_check_interval;
+        }
+    }
+    // Fast path when late depth is active and no probe/check needs to read the
+    // twin on game_queue: `copy->late` copies from `chain->late.resource` (written
+    // on the bridge's own D3D12 queue during LateAtAcquire) directly into
+    // `image.runtime`, never touching `image.twin`. Skip the Vulkan QFOT release,
+    // cross-API `written` wait, and QFOT hand-back acquire entirely (4 vkQueueSubmit
+    // calls + 4 cross-API semaphore syncs saved per stereo frame).
+    if (depth && chain->late.engaged && chain->late.fresh && chain->late.resource && !probe && !check) {
+        Impl::Copy* copy = impl.ReadyCopy(*chain, image, index);
+        if (!copy) {
+            ++chain->skipped_copies;
+            ++impl.skipped_copies;
+            if (ReportNow(impl.skipped_copies, impl.next_skip_report)) {
+                impl.Log("its queue is stalled; releases not copied into the runtime's images so far: " +
+                         std::to_string(impl.skipped_copies) + ".");
+            }
+            return false;
+        }
+        std::string why;
+        if (copy->late || impl.RecordCopyList(*chain, image, *copy, chain->late.resource.Get(), copy->late, why)) {
+            Impl::LateDepth& taken = chain->late;
+            taken.fresh = false;
+            taken.handed = index;
+            ++taken.used;
+            ++impl.late_copies;
+            impl.QueueCopy(*chain, image, *copy, 0, true);
+            // The twin never left the game's queue; mark handed_back so the next
+            // Acquired() does not issue an unnecessary first_acquire barrier.
+            image.handed_back = true;
+            return true;
         }
     }
     // The game's rendering into the image is handed to the bridge's queue...
@@ -3321,7 +3521,13 @@ bool VulkanBridge::Released(XrSwapchain swapchain, bool teardown) {
             ++impl.late_copies;
         }
     }
+    const bool trace = impl.queue_trace && impl.queue_trace->Enabled();
+    const auto queued = trace ? FrameGenTrace::Ns(std::chrono::steady_clock::now()) : 0;
     const UINT64 done = impl.QueueCopy(*chain, image, *copy, written, late);
+    if (trace) {
+        impl.queue_trace->Record("q.bridge", done, reinterpret_cast<std::uint64_t>(swapchain), index, written, queued,
+                                 impl.written->GetCompletedValue(), impl.done->GetCompletedValue());
+    }
     if (probe) {
         // ...and the runtime's image just after the copy.
         impl.QueueRuntimeProbe(*chain, image, index, serial, true);
@@ -3536,16 +3742,36 @@ bool VulkanBridge::RemoveSwapchain(XrSwapchain swapchain) {
     std::uint64_t last_serial = 0;
     {
         std::scoped_lock lock(impl_->mutex);
-        const Impl::Swapchain* chain = impl_->Find(swapchain);
-        if (!chain) {
+        impl_->ReapPendingRetire();
+        const auto it = impl_->swapchains.find(swapchain);
+        if (it == impl_->swapchains.end()) {
             return true;
         }
-        last_done = chain->last_done;
-        last_serial = chain->last_serial;
+        Impl::Swapchain& chain = it->second;
+        if (chain.plan.mode == Impl::Mode::kPrivate && chain.private_unfenced && !impl_->lost) {
+            // Ordinary releases of a private depth swapchain submit nothing on
+            // game_queue, so chain.last_serial does not cover rendering after
+            // its first acquire, and RemoveSwapchain must never touch game_queue
+            // outside Acquire/Release. Defer destroying its private Vulkan
+            // objects until a subsequent game_queue submission's fence completes
+            // (or End() retires them). The runtime's D3D12 swapchain is never
+            // touched by a private swapchain, so returning true lets the runtime
+            // release its handle immediately without error.
+            if (impl_->depth_probe) {
+                impl_->Info("depth probe: swapchain " + Hex(reinterpret_cast<std::uintptr_t>(swapchain)) +
+                            " destroyed (" + impl_->Describe(chain) + ", probes=" +
+                            std::to_string(chain.probe.probes) + ").");
+            }
+            impl_->pending_retire.push_back({std::move(chain), 0, false});
+            impl_->swapchains.erase(it);
+            return true;
+        }
+        last_done = chain.last_done;
+        last_serial = chain.last_serial;
         // The depth probe's read of the runtime's image runs on the bridge's
         // queue after the copy's "done" signal (or without a copy, the queue
         // stalled): its readback, list and allocator go with the swapchain.
-        probe_idle = chain->probe.idle;
+        probe_idle = chain.probe.idle;
     }
     const bool copied = WaitFence(impl_->done.Get(), last_done, kRetireWaitMs);
     const bool probed = copied && WaitFence(impl_->idle.Get(), probe_idle, kRetireWaitMs);
@@ -3557,6 +3783,16 @@ bool VulkanBridge::RemoveSwapchain(XrSwapchain swapchain) {
     }
     if (submitted) {
         Impl::Swapchain& chain = it->second;
+        // The last images may never be acquired again. This existing
+        // retire fence also covers their final timestamp resolves.
+        if (impl_->queue_trace && !impl_->lost && impl_->done) {
+            const auto completed = impl_->done->GetCompletedValue();
+            if (completed != UINT64_MAX) {
+                for (Impl::Image& image : chain.images) {
+                    impl_->ReadCopyTimes(chain, image, completed);
+                }
+            }
+        }
         if (chain.probe.pending) {
             // Both of its reads are done: the last probe is logged.
             impl_->FinishProbe(swapchain, chain);

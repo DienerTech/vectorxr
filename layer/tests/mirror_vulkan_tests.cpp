@@ -673,9 +673,9 @@ int Tests(Game& game, Game& bare) {
     std::unique_ptr<SubmittedImageGpu> gpu = MakeGpu(game, error);
     Expect(gpu != nullptr, "A Vulkan session's images are taken: " + error);
     Expect(std::string(gpu->Name()) == "Vulkan" && gpu->Api() == SubmittedImageApi::kVulkan && gpu->SupportsMirror() &&
-               !gpu->SupportsReadback() &&
+               !gpu->SupportsReadback() && !gpu->SupportsProcess() &&
                gpu->MirrorSourceUsage() == XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT && gpu->RequiredSourceUsage() == 0,
-           "The Vulkan object shows the mirror, asks for the copy usage and has no screenshot readback");
+           "The Vulkan object shows the mirror, asks for the copy usage and neither reads back nor processes");
 
     // Two eyes side by side in a two-layer image; the right eye of layer 1.
     constexpr std::uint32_t kWidth = 192, kHeight = 80, kEyeWidth = 96;

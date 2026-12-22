@@ -20,10 +20,11 @@ export function isNetworkPath(value: unknown): boolean {
   return !/^\\\\\?\\[A-Za-z]:(?:\\|$)/.test(path)
 }
 
-const pathKeys = new Set(['activateSound', 'deactivateSound'])
+const pathKeys = new Set(['imagePath', 'activateSound', 'deactivateSound'])
 
 // Returns a copy of the config without its network paths, and the paths left
-// out: the screenshot folder (back to the default folder), and every binding's sound files (back to the built-in
+// out: the screenshot folder (back to the default folder), a Performance Crop
+// fill's own picture, and every binding's sound files (back to the built-in
 // sounds).
 export function clearNetworkPaths(config: VectorXRConfig): { config: VectorXRConfig; cleared: ClearedImportPath[] } {
   const copy = JSON.parse(JSON.stringify(config)) as VectorXRConfig

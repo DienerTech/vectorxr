@@ -11,6 +11,8 @@
 
 namespace depthxr {
 
+class FrameGenTrace;
+
 // What the layer knows about the game's Vulkan device (XR_KHR_vulkan_enable2's
 // hooks record it, vulkan_enable_hooks.h).
 struct VulkanBridgeGame {
@@ -90,6 +92,8 @@ class VulkanBridge {
     // from several threads, a depth swapchain kept private); without it,
     // the log above.
     void SetInfoLog(std::function<void(const std::string&)> log);
+    // Set before Begin. The session's presenter outlives the bridge.
+    void SetQueueTrace(FrameGenTrace* trace) { queue_trace_ = trace; }
 
     // The Vulkan extensions the bridge needs on the game's instance and device:
     // XR_KHR_vulkan_enable's extension lists and XR_KHR_vulkan_enable2's create
@@ -190,6 +194,10 @@ class VulkanBridge {
     // with `reason` when the format has no DXGI equivalent.
     static bool RuntimeCreateInfo(const XrSwapchainCreateInfo& info, XrSwapchainCreateInfo& runtime,
                                   std::string& reason);
+    // Session-aware variant: shrinks upfront-known private depth swapchains to
+    // 1x1, sampleCount=1 (unless VECTORXR_FRAMEGEN_PRIVATE_DEPTH_1X1=off).
+    bool RuntimeCreateInfoForSession(const XrSwapchainCreateInfo& info, XrSwapchainCreateInfo& runtime,
+                                     std::string& reason, bool* private_depth_1x1 = nullptr) const;
     // After the runtime created `swapchain` from RuntimeCreateInfo(info):
     // makes an image for each of its images (`enumerate` is the runtime's).
     // `info` is the application's create info.
@@ -278,6 +286,7 @@ class VulkanBridge {
     std::unique_ptr<Impl> impl_;
     std::function<void(const std::string&)> log_;
     std::function<void(const std::string&)> info_log_;
+    FrameGenTrace* queue_trace_{nullptr};
     bool queried_d3d12_requirements_{false};
     bool keep_depth_private_{false};
 };

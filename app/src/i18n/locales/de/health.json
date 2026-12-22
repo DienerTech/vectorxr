@@ -43,6 +43,11 @@
       "observed_one": "{count} OpenXR-App erkannt.",
       "observed_other": "{count} OpenXR-Apps erkannt.",
       "none": "Es wurden noch keine OpenXR-Anwendungen erkannt."
+    },
+    "layerConflicts": {
+      "label": "Inkompatible OpenXR-Ebenen",
+      "detail_one": "{count} möglicherweise inkompatible OpenXR-Ebene ist aktiviert ({layers}). Prüfe die Seite OpenXR-Ebenen.",
+      "detail_other": "{count} möglicherweise inkompatible OpenXR-Ebenen sind aktiviert ({layers}). Prüfe die Seite OpenXR-Ebenen."
     }
   },
   "overall": {

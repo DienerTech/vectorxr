@@ -49,6 +49,13 @@
       "observed_many": "Zaobserwowano {count} aplikacji OpenXR.",
       "observed_other": "Zaobserwowano {count} aplikacji OpenXR.",
       "none": "Nie zaobserwowano jeszcze żadnych aplikacji OpenXR."
+    },
+    "layerConflicts": {
+      "label": "Konfliktowe warstwy OpenXR",
+      "detail_one": "Włączono {count} warstwę OpenXR mogącą powodować konflikt ({layers}). Sprawdź stronę Warstwy OpenXR.",
+      "detail_few": "Włączono {count} warstwy OpenXR mogące powodować konflikt ({layers}). Sprawdź stronę Warstwy OpenXR.",
+      "detail_many": "Włączono {count} warstw OpenXR mogących powodować konflikt ({layers}). Sprawdź stronę Warstwy OpenXR.",
+      "detail_other": "Włączono {count} warstwy OpenXR mogącej powodować konflikt ({layers}). Sprawdź stronę Warstwy OpenXR."
     }
   },
   "overall": {

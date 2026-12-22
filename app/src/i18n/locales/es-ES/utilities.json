@@ -1,7 +1,7 @@
 {
   "screenshots": {
     "heading": "Capturas de pantalla",
-    "intro": "Guarda la imagen de cada ojo tal como la renderizó el juego, a resolución completa, en un archivo PNG. El archivo se escribe en segundo plano, así que el juego no se detiene.",
+    "intro": "Guarda la imagen de cada ojo a resolución completa en un archivo PNG: el fotograma que renderizó el juego, con Nitidez y color aplicado si está activado. El archivo se escribe en segundo plano, así que el juego no se detiene.",
     "binding": {
       "label": "Hacer captura de pantalla",
       "description": "Guarda una captura de pantalla cada vez que se pulsa, en todos los juegos.",

@@ -18,7 +18,9 @@
     "pivotxr": "Pivot",
     "quadviews": "Quadviews",
     "turbo": "Turbo",
-    "framegen": "Frame Generation"
+    "framegen": "Frame Generation",
+    "crop": "Performance Crop",
+    "image": "Nitidez e cor"
   },
   "defaults": {
     "newProfile": "Novo perfil",

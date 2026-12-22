@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+use tauri::Manager;
 
 mod debug_sources;
 mod gpu_capabilities;
@@ -1057,6 +1058,136 @@ impl Default for FrameGenModuleConfig {
     }
 }
 
+// Performance Crop's fill: the picture shown in the area the crop cut away,
+// instead of black. style is helmet, visor, halo, color or image; tint is
+// "#RRGGBB"; opacity and softness are 0-100, brightness 0-200 (100 unchanged);
+// rounding is 0-100 (the opening's corners, from the cropped rectangle to an oval);
+// imagePath is a PNG's full path for the image style ("" for none); imageFit
+// is stretch, cover or contain. The layer rejects the file for a number out
+// of range, an unknown style or fit, or another form of tint, so
+// normalize_config repairs them (normalize_crop_fill).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CropFillSettings {
+    #[serde(default = "default_false")]
+    enabled: bool,
+    #[serde(default = "default_crop_fill_style")]
+    style: String,
+    #[serde(default = "default_crop_fill_tint")]
+    tint: String,
+    #[serde(default = "default_crop_fill_full")]
+    opacity: f64,
+    #[serde(default = "default_crop_fill_full")]
+    brightness: f64,
+    #[serde(default = "default_crop_fill_softness")]
+    softness: f64,
+    #[serde(default)]
+    rounding: f64,
+    #[serde(default)]
+    image_path: String,
+    #[serde(default = "default_crop_fill_fit")]
+    image_fit: String,
+}
+
+const CROP_FILL_STYLES: [&str; 5] = ["helmet", "visor", "halo", "color", "image"];
+const CROP_FILL_FITS: [&str; 3] = ["stretch", "cover", "contain"];
+
+fn default_crop_fill_style() -> String {
+    "helmet".into()
+}
+
+fn default_crop_fill_tint() -> String {
+    "#FFFFFF".into()
+}
+
+fn default_crop_fill_full() -> f64 {
+    100.0
+}
+
+fn default_crop_fill_softness() -> f64 {
+    30.0
+}
+
+fn default_crop_fill_fit() -> String {
+    "stretch".into()
+}
+
+impl Default for CropFillSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: default_crop_fill_style(),
+            tint: default_crop_fill_tint(),
+            opacity: default_crop_fill_full(),
+            brightness: default_crop_fill_full(),
+            softness: default_crop_fill_softness(),
+            rounding: 0.0,
+            image_path: String::new(),
+            image_fit: default_crop_fill_fit(),
+        }
+    }
+}
+
+// Brings a fill to what the layer accepts, as the app's own normalization
+// does: numbers into their range (not a number: the default), an unknown
+// style or fit back to the default, the tint to "#RRGGBB" in capitals (white
+// when it is not # and six hex digits).
+fn normalize_crop_fill(fill: &mut CropFillSettings) {
+    fn level(value: f64, maximum: f64, default: f64) -> f64 {
+        if value.is_finite() {
+            value.clamp(0.0, maximum)
+        } else {
+            default
+        }
+    }
+
+    if !CROP_FILL_STYLES.contains(&fill.style.as_str()) {
+        fill.style = default_crop_fill_style();
+    }
+    if !CROP_FILL_FITS.contains(&fill.image_fit.as_str()) {
+        fill.image_fit = default_crop_fill_fit();
+    }
+    let tint = fill.tint.trim();
+    let valid = tint.len() == 7
+        && tint.starts_with('#')
+        && tint[1..].chars().all(|digit| digit.is_ascii_hexdigit());
+    fill.tint = if valid {
+        tint.to_ascii_uppercase()
+    } else {
+        default_crop_fill_tint()
+    };
+    fill.opacity = level(fill.opacity, 100.0, default_crop_fill_full());
+    fill.brightness = level(fill.brightness, 200.0, default_crop_fill_full());
+    fill.softness = level(fill.softness, 100.0, default_crop_fill_softness());
+    fill.rounding = level(fill.rounding, 100.0, 0.0);
+    fill.image_path = fill.image_path.trim().to_string();
+}
+
+// Performance Crop: percentages of each eye image cut away, 0-40. The layer
+// rejects the file for an edge out of that range, so normalize_config brings
+// them into it (normalize_crop_settings). outer is the left eye's left and the
+// right eye's right edge, inner the nose side. `linked` is the app's
+// top-and-bottom-together control; the layer ignores it. `fill` is optional in
+// files: absent is off.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CropSettings {
+    #[serde(default)]
+    top: f64,
+    #[serde(default)]
+    bottom: f64,
+    #[serde(default)]
+    outer: f64,
+    #[serde(default)]
+    inner: f64,
+    #[serde(default)]
+    linked: bool,
+    #[serde(default)]
+    fill: CropFillSettings,
+}
+
+// A number brought into [minimum, maximum], as the app's page does it; not a
+// number: the default.
 fn bounded(value: f64, minimum: f64, maximum: f64, default: f64) -> f64 {
     if value.is_finite() {
         value.clamp(minimum, maximum)
@@ -1065,6 +1196,121 @@ fn bounded(value: f64, minimum: f64, maximum: f64, default: f64) -> f64 {
     }
 }
 
+// Brings a crop to what the layer accepts, as the app's own normalization
+// does: each edge into 0-40 with one decimal, and the fill.
+fn normalize_crop_settings(settings: &mut CropSettings) {
+    for edge in [&mut settings.top, &mut settings.bottom, &mut settings.outer, &mut settings.inner] {
+        *edge = (bounded(*edge, 0.0, 40.0, 0.0) * 10.0).round() / 10.0;
+    }
+    normalize_crop_fill(&mut settings.fill);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CropProfileConfig {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    application_ids: Vec<String>,
+    #[serde(default)]
+    settings: CropSettings,
+}
+
+// Optional in older configs: a missing `crop` block resolves to Off.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CropModuleConfig {
+    #[serde(default = "default_false")]
+    enabled: bool,
+    #[serde(default)]
+    defaults: CropSettings,
+    #[serde(default)]
+    profiles: Vec<CropProfileConfig>,
+}
+
+// Sharpening & Color: post-processing of the game's image. Every value is
+// 0-100 (the layer rejects the file otherwise, so normalize_config brings them
+// into it: normalize_image_settings). sharpness 0 is off; the others are
+// neutral at 50.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageSettings {
+    #[serde(default)]
+    sharpness: f64,
+    #[serde(default = "default_image_neutral")]
+    brightness: f64,
+    #[serde(default = "default_image_neutral")]
+    contrast: f64,
+    #[serde(default = "default_image_neutral")]
+    saturation: f64,
+    #[serde(default = "default_image_neutral")]
+    gain_red: f64,
+    #[serde(default = "default_image_neutral")]
+    gain_green: f64,
+    #[serde(default = "default_image_neutral")]
+    gain_blue: f64,
+}
+
+fn default_image_neutral() -> f64 {
+    50.0
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self {
+            sharpness: 0.0,
+            brightness: default_image_neutral(),
+            contrast: default_image_neutral(),
+            saturation: default_image_neutral(),
+            gain_red: default_image_neutral(),
+            gain_green: default_image_neutral(),
+            gain_blue: default_image_neutral(),
+        }
+    }
+}
+
+// Brings the values to what the layer accepts, as the app's own normalization
+// does: whole numbers from 0 to 100.
+fn normalize_image_settings(settings: &mut ImageSettings) {
+    settings.sharpness = bounded(settings.sharpness, 0.0, 100.0, 0.0).round();
+    for value in [
+        &mut settings.brightness,
+        &mut settings.contrast,
+        &mut settings.saturation,
+        &mut settings.gain_red,
+        &mut settings.gain_green,
+        &mut settings.gain_blue,
+    ] {
+        *value = bounded(*value, 0.0, 100.0, default_image_neutral()).round();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageProfileConfig {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    application_ids: Vec<String>,
+    #[serde(default)]
+    settings: ImageSettings,
+}
+
+// Optional in older configs: a missing `image` block resolves to Off.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ImageModuleConfig {
+    #[serde(default = "default_false")]
+    enabled: bool,
+    #[serde(default)]
+    defaults: ImageSettings,
+    #[serde(default)]
+    profiles: Vec<ImageProfileConfig>,
+}
 
 // Stabilized mirror window: the layer's own desktop window in the game's
 // process, showing one eye's image with head shake smoothed out, for streaming
@@ -1222,6 +1468,10 @@ struct VectorXRModules {
     turbo: TurboModuleConfig,
     #[serde(default)]
     framegen: FrameGenModuleConfig,
+    #[serde(default)]
+    crop: CropModuleConfig,
+    #[serde(default)]
+    image: ImageModuleConfig,
     #[serde(default)]
     mirror: MirrorModuleConfig,
     // Modules this app does not know (another edition's, or a later
@@ -1476,6 +1726,23 @@ struct RuntimeState {
     framegen_flow_mode: String,
     #[serde(default)]
     framegen_flow_reason: String,
+    // "off" | "active" | "full-size" | "pending" | "immutable" | "no-query" |
+    // "quadviews" | "layer-conflict" | "restart" | "not-stereo"; empty from
+    // layers without Performance Crop. The reason is English text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    crop_state: String,
+    #[serde(default)]
+    crop_reason: String,
+    // "off" | "pending" | "active" | "framegen" | "unsupported" | "failed";
+    // empty from layers without Sharpening & Color. The reason is English text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    image_state: String,
+    #[serde(default)]
+    image_reason: String,
+    // "off" | "pending" | "on" | "unavailable": whether the picture shown is
+    // sharpened. Absent from layers that do not report it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    image_sharpening: String,
     // "off" | "pending" | "active" | "hidden" | "unsupported" | "failed";
     // empty from layers without the stabilized mirror window. The reason is
     // English text.
@@ -1844,6 +2111,38 @@ fn normalize_config(mut config: VectorXRConfig) -> VectorXRConfig {
         profile.settings.artifact_suppression = profile.settings.artifact_suppression.clamp(0, 100);
         profile.settings.motion_limit_percent = profile.settings.motion_limit_percent.clamp(2, 25);
     }
+    normalize_crop_settings(&mut config.modules.crop.defaults);
+    for profile in &mut config.modules.crop.profiles {
+        normalize_crop_settings(&mut profile.settings);
+        if profile.name.trim().is_empty() {
+            let first_application = profile.application_ids.first().and_then(|application_id| {
+                config
+                    .applications
+                    .iter()
+                    .find(|application| &application.id == application_id)
+            });
+
+            profile.name = first_application
+                .map(|application| application.name.clone())
+                .unwrap_or_else(|| "New Profile".into());
+        }
+    }
+    normalize_image_settings(&mut config.modules.image.defaults);
+    for profile in &mut config.modules.image.profiles {
+        normalize_image_settings(&mut profile.settings);
+        if profile.name.trim().is_empty() {
+            let first_application = profile.application_ids.first().and_then(|application_id| {
+                config
+                    .applications
+                    .iter()
+                    .find(|application| &application.id == application_id)
+            });
+
+            profile.name = first_application
+                .map(|application| application.name.clone())
+                .unwrap_or_else(|| "New Profile".into());
+        }
+    }
     normalize_mirror_settings(&mut config.modules.mirror.defaults);
     for profile in &mut config.modules.mirror.profiles {
         normalize_mirror_settings(&mut profile.settings);
@@ -1865,20 +2164,18 @@ fn normalize_config(mut config: VectorXRConfig) -> VectorXRConfig {
 }
 
 fn resolve_config_path() -> PathBuf {
-    if let Ok(env_path) = env::var("VECTORXR_CONFIG_PATH") {
-        if !env_path.trim().is_empty() {
-            return PathBuf::from(env_path);
+    if let Ok(path) = env::var("VECTORXR_CONFIG_PATH") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
         }
     }
 
     #[cfg(target_os = "windows")]
-    {
-        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-            return PathBuf::from(local_app_data)
-                .join("VectorXR")
-                .join("config")
-                .join("settings.json");
-        }
+    if let Ok(root) = env::var("LOCALAPPDATA") {
+        return PathBuf::from(root)
+            .join("VectorXR")
+            .join("config")
+            .join("settings.json");
     }
 
     env::current_dir()
@@ -2209,16 +2506,6 @@ fn normalize_seen_apps_document(mut document: SeenAppsDocument) -> SeenAppsDocum
     document
 }
 
-fn ensure_default_file(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        return Ok(());
-    }
-
-    ensure_parent(path)?;
-    let json =
-        serde_json::to_string_pretty(&default_config()).map_err(|error| error.to_string())?;
-    write_text_safely(path, &json)
-}
 
 fn is_log_timestamp_suffix(value: &str) -> bool {
     value.len() == 15
@@ -2319,17 +2606,20 @@ fn read_log_preview(path: &Path) -> String {
 #[tauri::command]
 fn load_config() -> Result<ConfigEnvelope, String> {
     let path = resolve_config_path();
-    ensure_default_file(&path)?;
-
-    // Name the file: the app shows this text, and a JSON error's line and
-    // column mean nothing without it.
-    let content = fs::read_to_string(&path).map_err(|error| {
-        user_error(
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigEnvelope {
+                path: path.to_string_lossy().into_owned(),
+                config: default_config(),
+            });
+        }
+        Err(error) => return Err(user_error(
             "configRead",
             &[("path", path.to_string_lossy().into_owned()), ("detail", error.to_string())],
             format!("Unable to read {}: {error}", path.to_string_lossy()),
-        )
-    })?;
+        )),
+    };
     let config = normalize_config(parse_config(&content).map_err(|error| {
         user_error(
             "configParse",
@@ -3609,16 +3899,16 @@ mod tests {
             "version": 3,
             "laterTopLevel": {"kept": true},
             "modules": {
-                "crop": {"enabled": true, "defaults": {"top": 10}},
-                "framegen": {"defaults": {"predictionDampening": 50}},
+                "later": {"enabled": true, "defaults": {"top": 10}},
+                "framegen": {"defaults": {"laterSetting": 50}},
                 "mirror": {"defaults": {"width": 1280.0, "frameRate": -5}}
             }
         }"#;
         let config = super::normalize_config(super::parse_config(content).unwrap());
         let saved: serde_json::Value = serde_json::to_value(&config).unwrap();
         assert_eq!(saved["laterTopLevel"]["kept"], true);
-        assert_eq!(saved["modules"]["crop"]["defaults"]["top"], 10);
-        assert_eq!(saved["modules"]["framegen"]["defaults"]["predictionDampening"], 50);
+        assert_eq!(saved["modules"]["later"]["defaults"]["top"], 10);
+        assert_eq!(saved["modules"]["framegen"]["defaults"]["laterSetting"], 50);
         assert_eq!(saved["modules"]["mirror"]["defaults"]["width"], 1280);
         assert!(saved["modules"]["mirror"]["defaults"]["frameRate"].as_u64().unwrap() >= 1);
     }
@@ -4096,23 +4386,316 @@ mod tests {
     }
 
     #[test]
-    fn framegen_numbers_are_clamped_on_save() {
+    fn crop_defaults_and_round_trip() {
+        let defaults: super::CropModuleConfig = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.defaults.top, 0.0);
+        assert_eq!(defaults.defaults.bottom, 0.0);
+        assert_eq!(defaults.defaults.outer, 0.0);
+        assert_eq!(defaults.defaults.inner, 0.0);
+        assert!(!defaults.defaults.linked);
+        assert!(!defaults.defaults.fill.enabled);
+        assert!(defaults.profiles.is_empty());
+
+        // The layer parses exactly this shape; it must survive unchanged.
+        let fill_off = serde_json::json!({
+            "enabled": false, "style": "helmet", "tint": "#FFFFFF", "opacity": 100.0,
+            "brightness": 100.0, "softness": 30.0, "rounding": 0.0, "imagePath": "", "imageFit": "stretch"
+        });
+        let input = serde_json::json!({
+            "enabled": true,
+            "defaults": { "top": 5.0, "bottom": 8.0, "outer": 5.0, "inner": 0.0, "linked": false, "fill": fill_off },
+            "profiles": [{
+                "name": "DCS", "enabled": false, "applicationIds": ["dcs"],
+                "settings": {
+                    "top": 12.5, "bottom": 12.5, "outer": 10.0, "inner": 2.0, "linked": true,
+                    "fill": {
+                        "enabled": true, "style": "image", "tint": "#FFD0A0", "opacity": 80.0,
+                        "brightness": 150.0, "softness": 12.5, "rounding": 60.0,
+                        "imagePath": "D:\\Pictures\\visor.png",
+                        "imageFit": "cover"
+                    }
+                }
+            }]
+        });
+        let config: super::CropModuleConfig = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(config.profiles[0].settings.top, 12.5);
+        assert!(config.profiles[0].settings.linked);
+        assert_eq!(serde_json::to_value(config).unwrap(), input);
+
+        // Whole numbers from a hand-written file load too.
+        let integers: super::CropSettings =
+            serde_json::from_value(serde_json::json!({ "top": 5, "bottom": 12 })).unwrap();
+        assert_eq!(integers.top, 5.0);
+        assert_eq!(integers.bottom, 12.0);
+        assert_eq!(integers.outer, 0.0);
+
+        // Configs written before Performance Crop load with it off and save the defaults.
+        let old: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
+            "modules": { "framegen": { "enabled": true } }
+        }))
+        .unwrap();
+        assert!(!old.modules.crop.enabled);
+        let saved = serde_json::to_value(super::normalize_config(old)).unwrap();
+        assert_eq!(
+            saved["modules"]["crop"],
+            serde_json::json!({
+                "enabled": false,
+                "defaults": { "top": 0.0, "bottom": 0.0, "outer": 0.0, "inner": 0.0, "linked": false, "fill": fill_off },
+                "profiles": []
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(super::default_config()).unwrap()["modules"]["crop"],
+            saved["modules"]["crop"]
+        );
+
+        let unnamed: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
+            "modules": { "crop": { "profiles": [{ "name": " ", "applicationIds": ["dcs"] }] } }
+        }))
+        .unwrap();
+        let profile = &super::normalize_config(unnamed).modules.crop.profiles[0];
+        assert_eq!(profile.name, "DCS");
+        assert!(profile.enabled);
+        assert_eq!(profile.settings.outer, 0.0);
+    }
+
+    #[test]
+    fn crop_fill_defaults_round_trip_and_repair() {
+        // A crop block written before the fill loads with it off.
+        let old: super::CropSettings =
+            serde_json::from_value(serde_json::json!({ "top": 5, "outer": 10 })).unwrap();
+        let fill = &old.fill;
+        assert!(!fill.enabled);
+        assert_eq!(fill.style, "helmet");
+        assert_eq!(fill.tint, "#FFFFFF");
+        assert_eq!((fill.opacity, fill.brightness, fill.softness), (100.0, 100.0, 30.0));
+        assert_eq!(fill.rounding, 0.0);
+        assert_eq!(fill.image_path, "");
+        assert_eq!(fill.image_fit, "stretch");
+
+        // A partly written fill keeps what it has and takes the defaults for the rest.
+        let partial: super::CropFillSettings =
+            serde_json::from_value(serde_json::json!({ "enabled": true, "style": "halo", "opacity": 60 })).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.style, "halo");
+        assert_eq!((partial.opacity, partial.brightness, partial.softness), (60.0, 100.0, 30.0));
+
+        // Valid settings survive normalization unchanged.
+        let valid = serde_json::json!({
+            "enabled": true, "style": "visor", "tint": "#12ABEF", "opacity": 0.0, "brightness": 200.0,
+            "softness": 100.0, "rounding": 100.0, "imagePath": "\\\\server\\share\\frame.PNG",
+            "imageFit": "contain"
+        });
+        let mut fill: super::CropFillSettings = serde_json::from_value(valid.clone()).unwrap();
+        super::normalize_crop_fill(&mut fill);
+        assert_eq!(serde_json::to_value(&fill).unwrap(), valid);
+
+        // What the layer would reject the file for is repaired on the way through.
+        let broken: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
+            "modules": { "crop": {
+                "defaults": { "fill": {
+                    "enabled": true, "style": "bucket", "tint": "#abcdef", "opacity": 140,
+                    "brightness": -5, "softness": 250, "rounding": 140, "imagePath": "  D:\\a.png  ",
+                    "imageFit": "zoom"
+                } },
+                "profiles": [{ "name": "DCS", "applicationIds": ["dcs"], "settings": { "fill": {
+                    "style": "image", "tint": "red", "brightness": 260, "rounding": -3
+                } } }]
+            } }
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(super::normalize_config(broken)).unwrap();
+        assert_eq!(
+            saved["modules"]["crop"]["defaults"]["fill"],
+            serde_json::json!({
+                "enabled": true, "style": "helmet", "tint": "#ABCDEF", "opacity": 100.0, "brightness": 0.0,
+                "softness": 100.0, "rounding": 100.0, "imagePath": "D:\\a.png", "imageFit": "stretch"
+            })
+        );
+        assert_eq!(
+            saved["modules"]["crop"]["profiles"][0]["settings"]["fill"],
+            serde_json::json!({
+                "enabled": false, "style": "image", "tint": "#FFFFFF", "opacity": 100.0, "brightness": 200.0,
+                "softness": 30.0, "rounding": 0.0, "imagePath": "", "imageFit": "stretch"
+            })
+        );
+
+        // Not a number (which JSON cannot hold, but a struct can): the default.
+        let mut odd = super::CropFillSettings {
+            opacity: f64::NAN,
+            softness: f64::INFINITY,
+            rounding: f64::NAN,
+            ..Default::default()
+        };
+        super::normalize_crop_fill(&mut odd);
+        assert_eq!((odd.opacity, odd.softness, odd.rounding), (100.0, 30.0, 0.0));
+        // Seven bytes that are not # and six hex digits are not a colour.
+        let mut wide = super::CropFillSettings { tint: "#\u{e9}\u{e9}\u{e9}".into(), ..Default::default() };
+        super::normalize_crop_fill(&mut wide);
+        assert_eq!(wide.tint, "#FFFFFF");
+    }
+
+    #[test]
+    fn image_defaults_and_round_trip() {
+        let neutral = serde_json::json!({
+            "sharpness": 0.0, "brightness": 50.0, "contrast": 50.0, "saturation": 50.0,
+            "gainRed": 50.0, "gainGreen": 50.0, "gainBlue": 50.0
+        });
+        let defaults: super::ImageModuleConfig = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.enabled);
+        assert_eq!(serde_json::to_value(&defaults.defaults).unwrap(), neutral);
+        assert!(defaults.profiles.is_empty());
+
+        // The layer parses exactly this shape; it must survive unchanged.
+        let input = serde_json::json!({
+            "enabled": true,
+            "defaults": {
+                "sharpness": 40.0, "brightness": 55.0, "contrast": 60.0, "saturation": 45.0,
+                "gainRed": 50.0, "gainGreen": 48.0, "gainBlue": 52.0
+            },
+            "profiles": [{
+                "name": "DCS", "enabled": false, "applicationIds": ["dcs"],
+                "settings": {
+                    "sharpness": 100.0, "brightness": 0.0, "contrast": 50.0, "saturation": 0.0,
+                    "gainRed": 0.0, "gainGreen": 100.0, "gainBlue": 50.0
+                }
+            }]
+        });
+        let config: super::ImageModuleConfig = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(config.profiles[0].settings.sharpness, 100.0);
+        assert_eq!(config.profiles[0].settings.saturation, 0.0);
+        assert_eq!(serde_json::to_value(config).unwrap(), input);
+
+        // Whole numbers from a hand-written file load too; missing values are neutral.
+        let integers: super::ImageSettings =
+            serde_json::from_value(serde_json::json!({ "sharpness": 30, "gainBlue": 70 })).unwrap();
+        assert_eq!(integers.sharpness, 30.0);
+        assert_eq!(integers.gain_blue, 70.0);
+        assert_eq!(integers.brightness, 50.0);
+        assert_eq!(integers.gain_red, 50.0);
+
+        // Configs written before Sharpening & Color load with it off and save the defaults.
+        let old: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
+            "modules": { "crop": { "enabled": true } }
+        }))
+        .unwrap();
+        assert!(!old.modules.image.enabled);
+        let saved = serde_json::to_value(super::normalize_config(old)).unwrap();
+        assert_eq!(
+            saved["modules"]["image"],
+            serde_json::json!({ "enabled": false, "defaults": neutral, "profiles": [] })
+        );
+        assert_eq!(
+            serde_json::to_value(super::default_config()).unwrap()["modules"]["image"],
+            saved["modules"]["image"]
+        );
+
+        let unnamed: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
+            "modules": { "image": { "profiles": [{ "name": " ", "applicationIds": ["dcs"] }] } }
+        }))
+        .unwrap();
+        let profile = &super::normalize_config(unnamed).modules.image.profiles[0];
+        assert_eq!(profile.name, "DCS");
+        assert!(profile.enabled);
+        assert_eq!(profile.settings.sharpness, 0.0);
+        assert_eq!(profile.settings.contrast, 50.0);
+    }
+
+    // A hand-edited file with values the layer rejects the whole file for is
+    // repaired when the app saves it, as the app's pages repair what they load.
+    #[test]
+    fn out_of_range_crop_image_mirror_and_framegen_values_are_brought_into_range() {
         let config: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
+            "version": 3,
             "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
             "modules": {
                 "framegen": {
                     "defaults": { "artifactSuppression": 150, "motionLimitPercent": 50 },
                     "profiles": [{ "name": "DCS", "applicationIds": ["dcs"], "settings": { "artifactSuppression": -10, "motionLimitPercent": 0 } }]
+                },
+                "crop": {
+                    "defaults": { "top": 55.0, "bottom": -3.0, "outer": 12.34, "inner": 40.0, "fill": { "opacity": 250.0 } },
+                    "profiles": [{ "name": "DCS", "applicationIds": ["dcs"], "settings": { "top": 1e9, "outer": 0.04 } }]
+                },
+                "image": {
+                    "defaults": { "sharpness": 130.0, "brightness": -20.0, "contrast": 49.6, "gainBlue": 1000.0 },
+                    "profiles": [{ "name": "DCS", "applicationIds": ["dcs"], "settings": { "sharpness": -1.0, "saturation": 100.4 } }]
+                },
+                "mirror": {
+                    "defaults": { "smoothing": 140.0, "margin": -2.0, "width": 100, "frameRate": 500, "eye": "both", "aspect": "3:2", "monitor": "x".repeat(65) },
+                    "profiles": [{ "name": "DCS", "applicationIds": ["dcs"], "settings": { "smoothing": 12.6, "margin": 41.0, "width": 9000, "frameRate": 1 } }]
                 }
             }
         }))
         .unwrap();
         let saved = serde_json::to_value(super::normalize_config(config)).unwrap();
-        let framegen = &saved["modules"]["framegen"];
-        assert_eq!(framegen["defaults"]["artifactSuppression"], 100);
-        assert_eq!(framegen["defaults"]["motionLimitPercent"], 25);
-        assert_eq!(framegen["profiles"][0]["settings"]["artifactSuppression"], 0);
-        assert_eq!(framegen["profiles"][0]["settings"]["motionLimitPercent"], 2);
+        let modules = &saved["modules"];
+
+        assert_eq!(modules["framegen"]["defaults"]["artifactSuppression"], 100);
+        assert_eq!(modules["framegen"]["defaults"]["motionLimitPercent"], 25);
+        assert_eq!(modules["framegen"]["profiles"][0]["settings"]["artifactSuppression"], 0);
+        assert_eq!(modules["framegen"]["profiles"][0]["settings"]["motionLimitPercent"], 2);
+
+        let crop = &modules["crop"]["defaults"];
+        assert_eq!((&crop["top"], &crop["bottom"], &crop["outer"], &crop["inner"]), (&40.0.into(), &0.0.into(), &12.3.into(), &40.0.into()));
+        assert_eq!(crop["fill"]["opacity"], 100.0);
+        let crop = &modules["crop"]["profiles"][0]["settings"];
+        assert_eq!((&crop["top"], &crop["outer"]), (&40.0.into(), &0.0.into()));
+
+        let image = &modules["image"]["defaults"];
+        assert_eq!(image["sharpness"], 100.0);
+        assert_eq!(image["brightness"], 0.0);
+        assert_eq!(image["contrast"], 50.0);
+        assert_eq!(image["saturation"], 50.0);
+        assert_eq!(image["gainBlue"], 100.0);
+        let image = &modules["image"]["profiles"][0]["settings"];
+        assert_eq!((&image["sharpness"], &image["saturation"]), (&0.0.into(), &100.0.into()));
+
+        let mirror = &modules["mirror"]["defaults"];
+        assert_eq!(mirror["smoothing"], 100.0);
+        assert_eq!(mirror["margin"], 0.0);
+        assert_eq!(mirror["width"], 320);
+        assert_eq!(mirror["frameRate"], 120);
+        assert_eq!(mirror["eye"], "left");
+        assert_eq!(mirror["aspect"], "16:9");
+        assert_eq!(mirror["monitor"], "");
+        let mirror = &modules["mirror"]["profiles"][0]["settings"];
+        assert_eq!(mirror["smoothing"], 13.0);
+        assert_eq!(mirror["margin"], 40.0);
+        assert_eq!(mirror["width"], 3840);
+        assert_eq!(mirror["frameRate"], 15);
+
+        // Values in range are left exactly as they are.
+        let valid = serde_json::json!({
+            "version": 3,
+            "modules": {
+                "crop": { "defaults": { "top": 12.5, "bottom": 0.0, "outer": 40.0, "inner": 2.0 } },
+                "image": { "defaults": { "sharpness": 35.0, "brightness": 50.0, "contrast": 0.0, "saturation": 100.0 } },
+                "mirror": { "defaults": {
+                    "smoothing": 0.0, "margin": 40.0, "width": 3840, "frameRate": 15, "eye": "right",
+                    "aspect": "21:9", "fillMonitor": true, "monitor": "\\\\.\\DISPLAY2"
+                } }
+            }
+        });
+        let config: super::VectorXRConfig = serde_json::from_value(valid.clone()).unwrap();
+        let saved = serde_json::to_value(super::normalize_config(config)).unwrap();
+        for (module, keys) in [
+            ("crop", &["top", "bottom", "outer", "inner"][..]),
+            ("image", &["sharpness", "brightness", "contrast", "saturation"][..]),
+            ("mirror", &["smoothing", "margin", "width", "frameRate", "eye", "aspect", "fillMonitor", "monitor"][..]),
+        ] {
+            for key in keys {
+                assert_eq!(saved["modules"][module]["defaults"][key], valid["modules"][module]["defaults"][key], "{module}.{key}");
+            }
+        }
     }
 
     #[test]
@@ -4181,7 +4764,7 @@ mod tests {
         let old: super::VectorXRConfig = serde_json::from_value(serde_json::json!({
             "version": 3,
             "applications": [{ "id": "dcs", "name": "DCS", "enabled": true, "match": { "exe": "DCS.exe" } }],
-            "modules": { "framegen": { "enabled": true } }
+            "modules": { "image": { "enabled": true } }
         }))
         .unwrap();
         assert!(!old.modules.mirror.enabled);
@@ -4268,6 +4851,11 @@ mod tests {
         value["state"]["framegenFlow"] = "shader".into();
         value["state"]["framegenFlowMode"] = "auto".into();
         value["state"]["framegenFlowReason"] = "hardware late".into();
+        value["state"]["cropState"] = "full-size".into();
+        value["state"]["cropReason"] = "The game kept full-size images".into();
+        value["state"]["imageState"] = "framegen".into();
+        value["state"]["imageReason"] = "Frame Generation applies the colour settings".into();
+        value["state"]["imageSharpening"] = "unavailable".into();
         value["state"]["mirrorState"] = "hidden".into();
         value["state"]["mirrorReason"] = "The window was closed".into();
         value["quadviewsDimensions"] = serde_json::json!([{"width": 1000, "height": 900, "allocatedWidth": 1200, "allocatedHeight": 1000}]);
@@ -4284,6 +4872,14 @@ mod tests {
         assert_eq!(current.state.framegen_flow_mode, "auto");
         assert_eq!(current.state.framegen_flow_reason, "hardware late");
         assert!(old.state.framegen_flow.is_empty());
+        assert_eq!(current.state.crop_state, "full-size");
+        assert_eq!(current.state.crop_reason, "The game kept full-size images");
+        assert!(old.state.crop_state.is_empty() && old.state.crop_reason.is_empty());
+        assert_eq!(current.state.image_state, "framegen");
+        assert_eq!(current.state.image_reason, "Frame Generation applies the colour settings");
+        assert!(old.state.image_state.is_empty() && old.state.image_reason.is_empty());
+        assert_eq!(current.state.image_sharpening, "unavailable");
+        assert!(old.state.image_sharpening.is_empty());
         assert_eq!(current.state.mirror_state, "hidden");
         assert_eq!(current.state.mirror_reason, "The window was closed");
         assert!(old.state.mirror_state.is_empty() && old.state.mirror_reason.is_empty());
@@ -4292,10 +4888,11 @@ mod tests {
         // absent, not an empty string, and a reported one is there.
         let old_state = serde_json::to_value(&old.state).unwrap();
         let current_state = serde_json::to_value(&current.state).unwrap();
-        for key in ["framegenState", "mirrorState"] {
+        for key in ["framegenState", "cropState", "imageState", "imageSharpening", "mirrorState"] {
             assert!(old_state.get(key).is_none(), "{key} from an older layer");
             assert!(current_state.get(key).is_some_and(|state| state.is_string()), "{key} from this layer");
         }
+        assert_eq!(current_state["cropState"], "full-size");
         assert_eq!(current.quadviews_dimensions[0].allocated_width, 1200);
     }
 
@@ -4822,6 +5419,15 @@ fn main() {
         .manage(tray::TrayState::default())
         .on_window_event(tray::on_window_event)
         .setup(move |app| {
+            if tray::started_in_tray() {
+                let state = app.state::<tray::TrayState>();
+                if let Err(error) = tray::set_tray_mode(app.handle(), &state, tray::TrayMode::On) {
+                    eprintln!("Failed to initialize tray icon on startup: {error}");
+                    tray::show_main_window(app.handle());
+                }
+            } else {
+                tray::show_main_window(app.handle());
+            }
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.listen(move || {
@@ -4866,7 +5472,9 @@ fn main() {
             delete_openxr_layer,
             play_test_sound,
             tray::configure_tray,
-            tray::update_tray_status
+            tray::update_tray_status,
+            tray::get_launch_with_windows,
+            tray::set_launch_with_windows
         ])
         .run(tauri::generate_context!())
         .expect("failed to run VectorXR Tauri app");

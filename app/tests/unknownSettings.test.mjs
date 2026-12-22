@@ -7,16 +7,16 @@ import { defaultConfig, normalizeConfig } from '../src/lib/model.ts'
 test('settings the app does not know are kept through normalization', () => {
   const config = JSON.parse(JSON.stringify(defaultConfig()))
   config.laterTopLevel = { kept: true }
-  config.modules.crop = { enabled: true, defaults: { top: 10 } }
-  config.modules.framegen.defaults.predictionDampening = 50
+  config.modules.later = { enabled: true, defaults: { top: 10 } }
+  config.modules.framegen.defaults.laterSetting = 50
   config.modules.framegen.profiles = [
-    { name: 'DCS', enabled: true, applicationIds: [], settings: { ...config.modules.framegen.defaults, predictionDampening: 25 } },
+    { name: 'DCS', enabled: true, applicationIds: [], settings: { ...config.modules.framegen.defaults, laterSetting: 25 } },
   ]
   const normalized = normalizeConfig(config)
   assert.deepEqual(normalized.laterTopLevel, { kept: true })
-  assert.deepEqual(normalized.modules.crop, { enabled: true, defaults: { top: 10 } })
-  assert.equal(normalized.modules.framegen.defaults.predictionDampening, 50)
-  assert.equal(normalized.modules.framegen.profiles[0].settings.predictionDampening, 25)
+  assert.deepEqual(normalized.modules.later, { enabled: true, defaults: { top: 10 } })
+  assert.equal(normalized.modules.framegen.defaults.laterSetting, 50)
+  assert.equal(normalized.modules.framegen.profiles[0].settings.laterSetting, 25)
   // Known settings are still normalized, not copied as they are.
   const off = JSON.parse(JSON.stringify(defaultConfig()))
   off.modules.framegen.defaults.extendHeadPrediction = false

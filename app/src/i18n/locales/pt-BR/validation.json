@@ -28,6 +28,12 @@
     "aspect": "{field} deve ser {values}",
     "monitor": "{field} deve ser um texto de até {max} caracteres"
   },
+  "cropFill": {
+    "style": "{field} deve ser helmet, visor, halo, color ou image",
+    "fit": "{field} deve ser stretch, cover ou contain",
+    "tint": "{field} deve ser uma cor como #RRGGBB",
+    "imagePath": "{field} deve ser o caminho completo de um arquivo PNG, como D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} deve incluir pelo menos uma tecla",
     "chordUnsupportedKey": "{field} contém uma tecla sem suporte: {key}",
@@ -71,11 +77,14 @@
   "version": "version deve ser igual a {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo e Frame Generation estão ambos ligados para {targets}. A Frame Generation assume o ritmo de quadros; o Turbo fica desligado nas sessões em que a Frame Generation é executada.",
+    "cropQuadviewsOverlap": "Performance Crop e Quadviews estão ambos ligados para {targets}. Em jogos Direct3D 11 ou 12, o Performance Crop corta as visões periféricas. Fica desligado com as visões quádruplas próprias de um headset (Varjo) e em outros jogos com o Quadviews ligado.",
     "mirrorFillNoMonitorDefault": "Janela de espelho estabilizada: \"Preencher um monitor\" está ligado no perfil padrão sem nenhum monitor escolhido. O espelho abre como uma janela normal até que um seja escolhido.",
     "mirrorFillNoMonitorProfile": "Janela de espelho estabilizada: \"Preencher um monitor\" está ligado no perfil {profile} sem nenhum monitor escolhido. O espelho abre como uma janela normal até que um seja escolhido.",
     "moreApplications_one": "mais {count}",
     "moreApplications_other": "mais {count}",
-    "applicationsWithoutProfile": "aplicativos sem perfil personalizado"
+    "applicationsWithoutProfile": "aplicativos sem perfil personalizado",
+    "cropDefaultProfile": "o perfil padrão",
+    "cropFillImageMissing": "O preenchimento do Performance Crop está definido para sua própria imagem em {targets}, mas nenhum PNG foi escolhido. A área cortada continua preta até você escolher um."
   },
   "store": {
     "loadBlocked": "Não foi possível carregar as configurações, então o salvamento está desligado para preservar o arquivo no disco: {error}. Corrija o arquivo e reabra o VectorXR, importe uma configuração ou redefina para o padrão.",

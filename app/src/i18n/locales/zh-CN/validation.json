@@ -28,6 +28,12 @@
     "aspect": "{field} 必须为 {values}",
     "monitor": "{field} 必须是不超过 {max} 个字符的文本"
   },
+  "cropFill": {
+    "style": "{field} 必须是 helmet、visor、halo、color 或 image",
+    "fit": "{field} 必须是 stretch、cover 或 contain",
+    "tint": "{field} 必须是 #RRGGBB 这样的颜色",
+    "imagePath": "{field} 必须是 PNG 文件的完整路径，例如 D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} 必须至少包含一个键",
     "chordUnsupportedKey": "{field} 包含不受支持的键：{key}",
@@ -71,10 +77,13 @@
   "version": "version 必须等于 {version}",
   "warnings": {
     "turboFrameGenOverlap": "{targets} 同时开启了 Turbo 和 Frame Generation。Frame Generation 会接管帧节奏控制；在运行 Frame Generation 的会话中，Turbo 保持关闭。",
+    "cropQuadviewsOverlap": "{targets} 同时开启了 Performance Crop 和 Quadviews。在 Direct3D 11 或 12 游戏中，Performance Crop 裁剪周边视图。使用头显自带的四视图（Varjo）时，以及在其他开启 Quadviews 的游戏中，它保持关闭。",
     "mirrorFillNoMonitorDefault": "防抖镜像窗口：默认配置文件中已开启“铺满显示器”，但未选择显示器。在选择显示器之前，镜像会以普通窗口打开。",
     "mirrorFillNoMonitorProfile": "防抖镜像窗口：配置文件 {profile} 中已开启“铺满显示器”，但未选择显示器。在选择显示器之前，镜像会以普通窗口打开。",
     "moreApplications_other": "另外 {count} 个",
-    "applicationsWithoutProfile": "没有自定义配置文件的应用程序"
+    "applicationsWithoutProfile": "没有自定义配置文件的应用程序",
+    "cropDefaultProfile": "默认配置文件",
+    "cropFillImageMissing": "{targets} 中的 Performance Crop 填充设置为自己的图片，但尚未选择 PNG。在选择之前，裁剪区域保持黑色。"
   },
   "store": {
     "loadBlocked": "无法加载设置，因此已关闭保存以保留磁盘上的文件：{error}。请修复该文件后重新打开 VectorXR、导入配置，或重置为默认值。",

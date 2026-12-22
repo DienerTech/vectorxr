@@ -43,6 +43,11 @@
       "observed_one": "{count} OpenXR app observed.",
       "observed_other": "{count} OpenXR apps observed.",
       "none": "No OpenXR applications have been observed yet."
+    },
+    "layerConflicts": {
+      "label": "Conflicting OpenXR layers",
+      "detail_one": "{count} potentially conflicting OpenXR layer is enabled ({layers}). Review the OpenXR Layers page.",
+      "detail_other": "{count} potentially conflicting OpenXR layers are enabled ({layers}). Review the OpenXR Layers page."
     }
   },
   "overall": {

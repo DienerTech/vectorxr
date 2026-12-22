@@ -28,6 +28,12 @@
     "aspect": "{field} musi mieć wartość {values}",
     "monitor": "{field} musi być tekstem o długości najwyżej {max} znaków"
   },
+  "cropFill": {
+    "style": "{field} musi mieć wartość helmet, visor, halo, color lub image",
+    "fit": "{field} musi mieć wartość stretch, cover lub contain",
+    "tint": "{field} musi być kolorem w postaci #RRGGBB",
+    "imagePath": "{field} musi być pełną ścieżką pliku PNG, na przykład D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} musi zawierać co najmniej jeden klawisz",
     "chordUnsupportedKey": "{field} zawiera nieobsługiwany klawisz: {key}",
@@ -71,13 +77,16 @@
   "version": "version musi być równe {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo i Frame Generation są włączone jednocześnie dla: {targets}. Frame Generation przejmuje taktowanie klatek; Turbo pozostaje wyłączone w sesjach, w których działa Frame Generation.",
+    "cropQuadviewsOverlap": "Performance Crop i Quadviews są włączone jednocześnie dla: {targets}. W grach Direct3D 11 lub 12 Performance Crop przycina widoki peryferyjne. Pozostaje wyłączone z własnymi poczwórnymi widokami gogli (Varjo) oraz w innych grach z włączonym Quadviews.",
     "mirrorFillNoMonitorDefault": "Stabilizowane okno podglądu: opcja „Wypełnij monitor” jest włączona w profilu domyślnym, ale nie wybrano monitora. Podgląd otwiera się jako zwykłe okno, dopóki monitor nie zostanie wybrany.",
     "mirrorFillNoMonitorProfile": "Stabilizowane okno podglądu: opcja „Wypełnij monitor” jest włączona w profilu {profile}, ale nie wybrano monitora. Podgląd otwiera się jako zwykłe okno, dopóki monitor nie zostanie wybrany.",
     "moreApplications_one": "jeszcze {count}",
     "moreApplications_few": "jeszcze {count}",
     "moreApplications_many": "jeszcze {count}",
     "moreApplications_other": "jeszcze {count}",
-    "applicationsWithoutProfile": "aplikacje bez profilu niestandardowego"
+    "applicationsWithoutProfile": "aplikacje bez profilu niestandardowego",
+    "cropDefaultProfile": "profil domyślny",
+    "cropFillImageMissing": "Wypełnienie Performance Crop jest ustawione na własny obraz w: {targets}, ale nie wybrano pliku PNG. Odcięty obszar pozostaje czarny, dopóki go nie wybierzesz."
   },
   "store": {
     "loadBlocked": "Nie można załadować ustawień, więc zapisywanie jest wyłączone, aby zachować plik na dysku: {error}. Napraw plik i ponownie otwórz VectorXR, zaimportuj konfigurację lub przywróć wartości domyślne.",

@@ -28,6 +28,12 @@
     "aspect": "{field} must be {values}",
     "monitor": "{field} must be text of at most {max} characters"
   },
+  "cropFill": {
+    "style": "{field} must be helmet, visor, halo, color, or image",
+    "fit": "{field} must be stretch, cover, or contain",
+    "tint": "{field} must be a color like #RRGGBB",
+    "imagePath": "{field} must be the full path of a PNG file, such as D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} must include at least one key",
     "chordUnsupportedKey": "{field} contains unsupported key: {key}",
@@ -71,11 +77,14 @@
   "version": "version must equal {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo and Frame Generation are both on for {targets}. Frame Generation takes over frame pacing; Turbo stays off in sessions where Frame Generation runs.",
+    "cropQuadviewsOverlap": "Performance Crop and Quadviews are both on for {targets}. In Direct3D 11 or 12 games the crop trims the peripheral views. It stays off with a headset's own quad views (Varjo) and in other games with Quadviews on.",
     "mirrorFillNoMonitorDefault": "Stabilized mirror window: Fill a monitor is on in the Default Profile with no monitor chosen. The mirror opens as a normal window until one is picked.",
     "mirrorFillNoMonitorProfile": "Stabilized mirror window: Fill a monitor is on in the profile {profile} with no monitor chosen. The mirror opens as a normal window until one is picked.",
     "moreApplications_one": "{count} more",
     "moreApplications_other": "{count} more",
-    "applicationsWithoutProfile": "applications without a custom profile"
+    "applicationsWithoutProfile": "applications without a custom profile",
+    "cropDefaultProfile": "the Default Profile",
+    "cropFillImageMissing": "The Performance Crop fill is set to your own picture in {targets}, but no PNG is chosen. The cropped area stays black until you choose one."
   },
   "store": {
     "loadBlocked": "Settings could not be loaded, so saving is off to keep the file on disk: {error}. Fix the file and reopen VectorXR, import a config, or reset to defaults.",

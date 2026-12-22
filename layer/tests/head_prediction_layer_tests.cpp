@@ -147,6 +147,8 @@ struct FakeRuntime {
     // False: the runtime cannot locate the views yet (PimaxXR before its first
     // valid head pose): flags 0 and the views left as they were.
     inline static bool views_valid = true;
+    inline static XrTime future_block_threshold = 0;
+    inline static int future_block_delay_ms = 0;
 
     static XrPosef EyeOffset(uint32_t eye) {
         const double half = Radians(eye == 0 ? cant_degrees : -cant_degrees) / 2.0;
@@ -170,6 +172,9 @@ struct FakeRuntime {
 
     static XrResult XRAPI_CALL LocateViews(XrSession, const XrViewLocateInfo* info, XrViewState* state,
                                            uint32_t capacity, uint32_t* count, XrView* views) {
+        if (future_block_delay_ms > 0 && info && info->displayTime > future_block_threshold) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(future_block_delay_ms));
+        }
         ++locates;
         *count = 2;
         if (state) {
@@ -228,11 +233,25 @@ public:
         layer.framegen_owns_pacing_.store(framegen, std::memory_order_release);
         FakeRuntime::now = 2'000 * kMs;
         FakeRuntime::limit = 20 * kMs;
+        FakeRuntime::future_block_threshold = 0;
+        FakeRuntime::future_block_delay_ms = 0;
         FakeRuntime::degrees_per_second = 120.0;
         FakeRuntime::cant_degrees = 0.0;
         FakeRuntime::views_valid = true;
         FakeRuntime::locates = 0;
     }
+
+    static void SetRuntimeWaitHorizon(XrTime horizon) {
+        Layer().runtime_latest_wait_prediction_.store(horizon, std::memory_order_release);
+    }
+    static bool RuntimeBlocksFutureLocates() {
+        return Layer().runtime_blocks_future_locates_.load(std::memory_order_acquire);
+    }
+    static bool RuntimeAcceptsFutureLocates() {
+        return Layer().runtime_accepts_future_locates_.load(std::memory_order_acquire);
+    }
+    static bool LimitSettled() { return Layer().head_prediction_limit_.Settled(); }
+    static int LimitProbes() { return Layer().head_prediction_limit_.Probes(); }
 
     static bool QuadFrameCached(XrTime time) {
         OpenXrLayer::QuadViewsFrameState frame;
@@ -241,7 +260,9 @@ public:
     }
     static XrTime EyeOffsetsTime() { return Layer().cached_eye_offsets_display_time_; }
     static bool EnsureEyeOffsets(XrTime time) {
-        return Layer().EnsureEyeOffsets(kSession, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, time, 2);
+        auto& layer = Layer();
+        std::unique_lock<std::mutex> lock(layer.mutex_);
+        return layer.EnsureEyeOffsets(lock, kSession, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, time, 2);
     }
 
     // Emulated quad views from the stand-in's stereo eyes, the focus held
@@ -252,6 +273,7 @@ public:
         layer.resolved_settings_.quadviews.enabled = true;
         layer.resolved_settings_.quadviews.tracking_mode = QuadViewsTrackingMode::Head;
         layer.quadviews_session_active_ = true;
+        layer.application_can_select_quad_views_ = true;
         layer.d3d11_graphics_extension_requested_ = true;
         layer.varjo_compatible_quadviews_active_ = false;
         layer.quadviews_smoothed_focus_yaw_radians_ = focus_yaw;
@@ -735,6 +757,55 @@ void ViewsAndSpaceLocatesOfOneDisplayTimeShareOneHead() {
     Peer::Finish();
 }
 
+void ProbeDefersPastWaitHorizonUntilFutureLocateConfirmed() {
+    // P6: when a runtime wait horizon is known and no fast future app locate
+    // has been observed yet, the internal prediction probe (up to +100 ms) must
+    // defer rather than risk blocking on a runtime that blocks future locates,
+    // and must NOT record an invalid limit. Once a normal app future locate
+    // returns promptly, all 13 probe samples run and settle cleanly.
+    Peer::Reset();
+    Peer::SetRuntimeWaitHorizon(FakeRuntime::now + 11 * kMs);
+    FakeRuntime::locates = 0;
+    // App locate within horizon (pose_time <= last_wait): probe must defer.
+    (void)Peer::ViewsHead(FakeRuntime::now + 11 * kMs);
+    Expect(FakeRuntime::locates == 1,
+           "P6: probe must defer when wait horizon is below +100 ms and future locates are unconfirmed (locates=" +
+               std::to_string(FakeRuntime::locates) + ")");
+    Expect(!Peer::LimitSettled() && Peer::LimitProbes() == 0,
+           "P6: deferred probe must not record an invalid prediction limit");
+
+    // Normal app locate past the wait horizon returning promptly (< 4 ms)
+    // proves the runtime allows future locates -> subsequent probe runs all 13 samples.
+    (void)Peer::ViewsHead(FakeRuntime::now + 30 * kMs);
+    Expect(Peer::RuntimeAcceptsFutureLocates() && !Peer::RuntimeBlocksFutureLocates(),
+           "P6: fast future app locate must confirm runtime accepts future locates");
+    FakeRuntime::locates = 0;
+    (void)Peer::ViewsHead(FakeRuntime::now + 40 * kMs);
+    Expect(FakeRuntime::locates >= 14 && Peer::LimitProbes() >= 1,
+           "P6: confirmed allowing runtime must run full 13-sample prediction probe (locates=" +
+               std::to_string(FakeRuntime::locates) + ")");
+    Peer::Finish();
+}
+
+void BlockingFutureLocateDisablesPredictionProbeWithoutInvalidLimit() {
+    // P6: if a runtime blocks on future locates (>= 4 ms), the layer latches
+    // runtime_blocks_future_locates_ and skips further prediction probes
+    // without recording an invalid limit.
+    Peer::Reset();
+    Peer::SetRuntimeWaitHorizon(FakeRuntime::now + 11 * kMs);
+    FakeRuntime::future_block_threshold = FakeRuntime::now + 11 * kMs;
+    FakeRuntime::future_block_delay_ms = 10;
+    (void)Peer::ViewsHead(FakeRuntime::now + 30 * kMs);
+    FakeRuntime::future_block_delay_ms = 0;
+    Expect(Peer::RuntimeBlocksFutureLocates(),
+           "P6: blocked future locate must mark runtime as blocking future locates");
+    FakeRuntime::locates = 0;
+    (void)Peer::ViewsHead(FakeRuntime::now + 40 * kMs);
+    Expect(FakeRuntime::locates == 1 && !Peer::LimitSettled() && Peer::LimitProbes() == 0,
+           "P6: blocking runtime must skip prediction probe without recording an invalid limit");
+    Peer::Finish();
+}
+
 struct Scenario {
     const char* name;
     std::function<void()> run;
@@ -762,6 +833,10 @@ int main() {
          ViewsAndSpaceLocatesOfOneDisplayTimeShareOneHead},
         {"canted eyes place the inset through each eye", CantedEyesPlaceTheInsetThroughEachEye},
         {"views the runtime did not locate are left alone", ViewsTheRuntimeDidNotLocateAreLeftAlone},
+        {"probe defers past wait horizon until future locate confirmed",
+         ProbeDefersPastWaitHorizonUntilFutureLocateConfirmed},
+        {"blocking future locate disables prediction probe without invalid limit",
+         BlockingFutureLocateDisablesPredictionProbeWithoutInvalidLimit},
     };
     int failures = 0;
     for (const Scenario& scenario : scenarios) {

@@ -16,7 +16,7 @@ import {
 import { errorText } from '../lib/errors'
 import { t } from '../i18n/index.ts'
 import { createTaskQueue } from '../lib/taskQueue'
-import { cloneConfig, createApplication, createFrameGenProfile, createMirrorProfile, createProfile, createPivotProfile, createQuadViewsProfile, duplicatePivotProfile as clonePivotProfile, createTurboProfile, defaultConfig, defaultProfileName, isDefaultProfileName } from '../lib/model'
+import { cloneConfig, createApplication, createCropProfile, createFrameGenProfile, createImageProfile, createMirrorProfile, createProfile, createPivotProfile, createQuadViewsProfile, duplicatePivotProfile as clonePivotProfile, createTurboProfile, defaultConfig, defaultProfileName, isDefaultProfileName } from '../lib/model'
 import type { AppTab, ModuleId, RuntimePacingObservation, TurboMetricsSession, VectorXRConfig } from '../lib/model'
 
 interface StoreState {
@@ -246,13 +246,17 @@ export function useConfigStore() {
   // the app running): pick that up when nothing is edited here.
   function reloadIfChanged() {
     return queueSave(async () => {
-      if (state.loading || state.saving || state.loadError || isDirty.value) {
+      if (state.loading || state.saving || isDirty.value) {
         return
       }
       try {
-        const disk = (await loadConfigEnvelope()).config
+        const { config: disk, path } = await loadConfigEnvelope()
+        state.path = path
         const read = JSON.stringify(disk)
-        if (!lastDisk || read === lastDisk || isDirty.value) {
+        if (isDirty.value) return
+        const recovering = !!state.loadError
+        state.loadError = ''
+        if (!recovering && (!lastDisk || read === lastDisk)) {
           lastDisk ||= read
           return
         }
@@ -260,8 +264,9 @@ export function useConfigStore() {
         state.config = cloneConfig(disk)
         state.originalConfig = cloneConfig(disk)
         state.status = t('validation.store.reloadedFromDisk')
-      } catch {
-        // Reported by the next load or save.
+      } catch (error) {
+        state.loadError = errorText(error, t('validation.store.loadConfigFailed'))
+        state.status = loadBlockedStatus()
       }
     })
   }
@@ -440,6 +445,52 @@ export function useConfigStore() {
     }
   }
 
+  function addCropProfile() {
+    const defaultApplicationId = state.config.applications[0]?.id
+    state.config.modules.crop.profiles.push(
+      createCropProfile(state.config.modules.crop.defaults, defaultApplicationId ? [defaultApplicationId] : []),
+    )
+  }
+
+  function removeCropProfile(index: number) {
+    state.config.modules.crop.profiles.splice(index, 1)
+  }
+
+  function syncCropProfileName(index: number) {
+    const profile = state.config.modules.crop.profiles[index]
+    if (!profile) {
+      return
+    }
+
+    if (!profile.name.trim() || isDefaultProfileName(profile.name)) {
+      const firstApplication = state.config.applications.find((application) => application.id === profile.applicationIds[0])
+      profile.name = firstApplication?.name || defaultProfileName()
+    }
+  }
+
+  function addImageProfile() {
+    const defaultApplicationId = state.config.applications[0]?.id
+    state.config.modules.image.profiles.push(
+      createImageProfile(state.config.modules.image.defaults, defaultApplicationId ? [defaultApplicationId] : []),
+    )
+  }
+
+  function removeImageProfile(index: number) {
+    state.config.modules.image.profiles.splice(index, 1)
+  }
+
+  function syncImageProfileName(index: number) {
+    const profile = state.config.modules.image.profiles[index]
+    if (!profile) {
+      return
+    }
+
+    if (!profile.name.trim() || isDefaultProfileName(profile.name)) {
+      const firstApplication = state.config.applications.find((application) => application.id === profile.applicationIds[0])
+      profile.name = firstApplication?.name || defaultProfileName()
+    }
+  }
+
   function addMirrorProfile() {
     const defaultApplicationId = state.config.applications[0]?.id
     state.config.modules.mirror.profiles.push(
@@ -490,6 +541,12 @@ export function useConfigStore() {
     } else if (moduleId === 'framegen') {
       state.config.modules.framegen.profiles.push(createFrameGenProfile(state.config.modules.framegen.defaults, applicationIds))
       syncFrameGenProfileName(state.config.modules.framegen.profiles.length - 1)
+    } else if (moduleId === 'crop') {
+      state.config.modules.crop.profiles.push(createCropProfile(state.config.modules.crop.defaults, applicationIds))
+      syncCropProfileName(state.config.modules.crop.profiles.length - 1)
+    } else if (moduleId === 'image') {
+      state.config.modules.image.profiles.push(createImageProfile(state.config.modules.image.defaults, applicationIds))
+      syncImageProfileName(state.config.modules.image.profiles.length - 1)
     } else {
       state.config.modules.quadviews.profiles.push(createQuadViewsProfile(state.config.modules.quadviews.defaults, applicationIds))
       syncQuadViewsProfileName(state.config.modules.quadviews.profiles.length - 1)
@@ -547,6 +604,12 @@ export function useConfigStore() {
     for (const profile of state.config.modules.framegen.profiles) {
       profile.applicationIds = profile.applicationIds.filter((id) => id !== application.id)
     }
+    for (const profile of state.config.modules.crop.profiles) {
+      profile.applicationIds = profile.applicationIds.filter((id) => id !== application.id)
+    }
+    for (const profile of state.config.modules.image.profiles) {
+      profile.applicationIds = profile.applicationIds.filter((id) => id !== application.id)
+    }
     for (const profile of state.config.modules.mirror.profiles) {
       profile.applicationIds = profile.applicationIds.filter((id) => id !== application.id)
     }
@@ -585,6 +648,12 @@ export function useConfigStore() {
     addFrameGenProfile,
     removeFrameGenProfile,
     syncFrameGenProfileName,
+    addCropProfile,
+    removeCropProfile,
+    syncCropProfileName,
+    addImageProfile,
+    removeImageProfile,
+    syncImageProfileName,
     addMirrorProfile,
     removeMirrorProfile,
     syncMirrorProfileName,

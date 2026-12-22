@@ -66,8 +66,25 @@ public:
 namespace {
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 std::string Read(const std::filesystem::path& path) {
+#ifdef _WIN32
+    // Share delete so polling readers in tests do not cause spurious Windows
+    // sharing violations against concurrent snapshot rotation.
+    const HANDLE handle = CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    std::string contents;
+    char buffer[8192];
+    DWORD bytes = 0;
+    while (ReadFile(handle, buffer, sizeof(buffer), &bytes, nullptr) && bytes > 0) {
+        contents.append(buffer, bytes);
+    }
+    CloseHandle(handle);
+    return contents;
+#else
     std::ifstream file(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(file), {});
+#endif
 }
 std::string History(const std::filesystem::path& log) {
     return Read(depthxr::TurboTimingTrace::RecorderPath(log, 0)) +
@@ -303,6 +320,33 @@ void TestIncidentSnapshotsRotate(const std::filesystem::path& root) {
           "A later stall overwrote the earlier fault snapshot");
     Check(!std::filesystem::exists(depthxr::TurboTimingTrace::SnapshotPath(log, 2)),
           "Snapshot rotation created a snapshot without an incident");
+    trace.Stop();
+}
+void TestIncidentSnapshotPreservedWhileReaderHoldsLatest(const std::filesystem::path& root) {
+    depthxr::Logger logger;
+    logger.Initialize(root / "incident-locked.log");
+    logger.SetLevel(depthxr::LogLevel::Debug);
+    depthxr::TurboTimingTrace trace;
+    trace.Start(logger);
+    const auto log = logger.ActiveLogPath();
+    const auto latest = depthxr::TurboTimingTrace::SnapshotPath(log, 0);
+    const auto previous = depthxr::TurboTimingTrace::SnapshotPath(log, 1);
+    trace.Record("before.locked.fault", trace.NextId(), 21);
+    trace.Record("fault.begin", 0, -41);
+    Check(Wait([&] { return Read(latest).find("event=fault.begin a=-41") != std::string::npos; }),
+          "Locked reader test: fault did not freeze recorder history");
+    {
+        // Hold `latest` open with std::ifstream (no FILE_SHARE_DELETE on
+        // Windows) while a stall triggers rotation.
+        std::ifstream held(latest, std::ios::binary);
+        Check(held.is_open(), "Locked reader test: unable to hold latest snapshot open");
+        const auto call = trace.Watch("runtime.wait.locked");
+        depthxr::TurboTraceTestPeer::AgeCalls(trace);
+        Check(Wait([&] { return Read(latest).find("phase=stall") != std::string::npos; }),
+              "Locked reader test: stall did not update latest snapshot while held open");
+    }
+    Check(Read(previous).find("event=fault.begin a=-41") != std::string::npos,
+          "Locked reader test: rotating while latest was held open lost the earlier fault snapshot");
     trace.Stop();
 }
 // Games stop calling OpenXR while they load. Only an idle that follows a
@@ -692,6 +736,7 @@ int main(int argc, char** argv) {
         TestProducersNeverWait(root);
         TestDebugControlAndFailure(root);
         TestIncidentSnapshotsRotate(root);
+        TestIncidentSnapshotPreservedWhileReaderHoldsLatest(root);
         TestIdleSnapshotsNeedActivity(root);
         TestFrameGenSnapshotNames();
         TestFrameGenSnapshots(root);

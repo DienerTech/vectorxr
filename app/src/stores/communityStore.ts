@@ -113,10 +113,10 @@ export function createCommunityStore(
           credentials: 'omit',
           referrerPolicy: 'no-referrer',
         })
-        override = await overrideRead
         const response = await request
         if (!response.ok) throw new Error(`Community config HTTP ${response.status}`)
         const published: unknown = await response.json()
+        override = await overrideRead
         if (controller.signal.aborted) throw new Error('Community config timed out')
         const config = override && published && typeof published === 'object' ? { ...published, ...override } : override ?? published
         state.discordInvite = parseDiscordInvite(config)

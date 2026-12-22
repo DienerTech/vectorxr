@@ -1,0 +1,113 @@
+{
+  "title": "锐化与色彩",
+  "intro": "在游戏图像到达头显之前对其进行锐化，并调整亮度、对比度、饱和度和色彩平衡。可为所有游戏设置，也可按游戏设置。",
+  "liveNote": "保存后，更改立即在正在运行的游戏中生效，无需重启。",
+  "notes": {
+    "title": "须知",
+    "summary": "支持的游戏、开销和 Frame Generation",
+    "support": {
+      "label": "支持的游戏。",
+      "body": "{label} 适用于 D3D11 和 D3D12 游戏。暂不支持 Vulkan 游戏。"
+    },
+    "cost": {
+      "label": "少量开销。",
+      "body": "{label} 只要有设置不是中性值，每只眼睛就会占用少量 GPU 时间和显存。所有设置都为中性值时，不会运行任何处理。"
+    },
+    "framegen": {
+      "label": "使用 Frame Generation 时。",
+      "body": "{label} 图像在交给 Frame Generation 之前完成锐化和色彩调整，因此真实帧和生成帧保持一致，Frame Generation 暂停或待机时画面也不会变化。在 Frame Generation 自行合成 Quadviews 视图的情况下，由它对合成后的图像应用相同的锐化和色彩设置。"
+    },
+    "osd": {
+      "label": "屏幕显示。",
+      "body": "{label} 屏幕显示不受影响。"
+    },
+    "screenshots": {
+      "label": "截图。",
+      "body": "{label} 截图保存的是处理后的图像。"
+    }
+  },
+  "status": {
+    "heading": "正在运行的游戏",
+    "unavailable": "运行时状态暂时不可用。",
+    "noSession": "没有正在运行的 VR 应用程序"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "已生效",
+    "pending": "正在等待第一帧",
+    "framegen": "由 Frame Generation 应用",
+    "framegenNoSharpening": "色彩由 Frame Generation 应用 · 无锐化",
+    "unsupported": "此游戏的图形 API 不受支持",
+    "failed": "失败 · 显示的是游戏的原始图像",
+    "off": "关闭",
+    "needsLayer": "需要更新后的 VectorXR 层",
+    "unknown": "状态不可用"
+  },
+  "defaultProfile": {
+    "heading": "默认配置文件",
+    "appliesTo": "适用于没有已启用自定义配置文件的游戏",
+    "toggleOn": "默认配置文件已开启",
+    "toggleOff": "默认配置文件已关闭",
+    "offNote": "对没有自定义配置文件的游戏关闭。下方的自定义配置文件仍会为其游戏开启。"
+  },
+  "customProfiles": {
+    "heading": "自定义配置文件",
+    "description": "按游戏设置锐化和色彩。第一个匹配的已启用配置文件优先。",
+    "add": "添加配置文件",
+    "empty": "还没有自定义配置文件。添加配置文件以为某个游戏设置锐化和色彩。",
+    "duplicateApplication": "{application} 已被配置文件 {profile} 指定。第一个启用的配置文件优先。"
+  },
+  "summary": {
+    "none": "无效果",
+    "sharpening": "锐化 {value}",
+    "color": "已调整色彩",
+    "both": "锐化 {value} · 已调整色彩"
+  },
+  "fields": {
+    "neutralNote": "全部为中性值：图像保持原样，不会运行任何处理。",
+    "scaleNote": "每项设置的范围是 0 到 100。",
+    "resetAll": "全部重置",
+    "resetAllTitle": "将所有设置恢复为中性值",
+    "resetSetting": "重置{setting}",
+    "valueLabel": "{setting}，0 到 100",
+    "sharpening": {
+      "heading": "锐化"
+    },
+    "sharpness": {
+      "label": "锐度",
+      "help": "对比度自适应锐化。0 为关闭，100 为最强。",
+      "off": "关闭"
+    },
+    "frameGenNote": "也可与 Frame Generation 一起使用，包括 Frame Generation 自行合成 Quadviews 视图的情况。",
+    "sharpeningUnavailable": "{application} 中目前没有应用锐化：{reason}",
+    "sharpeningUnavailableNoReason": "{application} 中目前没有应用锐化。",
+    "color": {
+      "heading": "色彩"
+    },
+    "brightness": {
+      "label": "亮度",
+      "help": "50 为不变。调低使图像变暗，调高使图像变亮。"
+    },
+    "contrast": {
+      "label": "对比度",
+      "help": "50 为不变。0 使对比度减半，100 使其加倍。"
+    },
+    "saturation": {
+      "label": "饱和度",
+      "help": "50 为不变。0 为灰度，100 使色彩加倍。"
+    },
+    "balance": {
+      "heading": "色彩平衡",
+      "help": "每个颜色通道的强度。50 为不变；0 为一半，100 为 1.5 倍。"
+    },
+    "gainRed": {
+      "label": "红"
+    },
+    "gainGreen": {
+      "label": "绿"
+    },
+    "gainBlue": {
+      "label": "蓝"
+    }
+  }
+}

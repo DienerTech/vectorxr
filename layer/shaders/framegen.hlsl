@@ -67,6 +67,16 @@
 #define FG_SYNTH_PROP 1
 #define FG_SYNTH_SHARPEN 1
 #endif
+// The two layers (research, FG_FLAG_LAYERS; Direct3D 12) likewise
+// (FG_SYNTH_LAYERS): the SPIR-V build of these passes is the plain synthesis.
+#if defined(FG_PASS_SYNTHESIZE_UNORM8_LAYERS)
+#define FG_PASS_SYNTHESIZE_UNORM8 1
+#elif defined(FG_PASS_SYNTHESIZE_FLOAT16_LAYERS)
+#define FG_PASS_SYNTHESIZE_FLOAT16 1
+#endif
+#if (defined(FG_PASS_SYNTHESIZE_UNORM8_LAYERS) || defined(FG_PASS_SYNTHESIZE_FLOAT16_LAYERS)) && !defined(__spirv__)
+#define FG_SYNTH_LAYERS 1
+#endif
 
 #ifdef __spirv__
 #define FG_BIND(slot) [[vk::binding(slot, 0)]]
@@ -95,16 +105,60 @@ cbuffer FrameGenConstantBuffer : register(b0) {
 };
 #endif
 
-#if defined(FG_PASS_SYNTHESIZE_DRAW) || defined(FG_PASS_COMPOSE_DRAW)
+#if defined(FG_PASS_SYNTHESIZE_DRAW) || defined(FG_PASS_COMPOSE_DRAW) || defined(FG_PASS_COMPOSE_SHARPEN_CS)
 // Edge fill (Direct3D 12 draws, FrameGenImage::content): xy is where the
 // frame's own pixels start in the render target, which is wider than the
 // frame by a margin on each side. Every pixel of the margin repeats the
 // frame's nearest edge pixel, so a runtime that turns the frame toward the
 // head finds the edge smeared outward there instead of nothing (black). Zero
 // for an output the frame's own size.
+//
+// Sharpening & Color (image_postfx.h: FrameGenColor), for the frames written
+// just in time into the session's output images: g_color_gain is the gains
+// (rgb) and the contrast (w); g_color_offset the brightness (x), the
+// saturation (y) and what the values are (z): 0 leaves them as they are, 1
+// they are display-encoded, 2 linear (encoded to sRGB for the math and
+// decoded after). The math is postfx.hlsl's, so a frame Frame Generation
+// writes has the color the layer's own pass gives a game's frame.
+// g_color_offset.w is the sharpening of the eyes composed from quad views
+// (FG_PASS_COMPOSE_DRAW with FG_COMPOSE_SHARPEN, or FG_PASS_COMPOSE_SHARPEN_CS):
+// the weight each neighbour gets at full local amplitude (below 0).
+#ifdef __spirv__
+[[vk::binding(7, 0)]] cbuffer FrameGenFillBuffer {
+    uint4 g_fill;
+    float4 g_color_gain;
+    float4 g_color_offset;
+};
+#else
 cbuffer FrameGenFillBuffer : register(b1) {
     uint4 g_fill;
+    float4 g_color_gain;
+    float4 g_color_offset;
 };
+#endif
+
+float3 ApplyOutputColor(float3 value) {
+    float3 color = value;
+    [branch]
+    if (g_color_offset.z > 0.5) {
+        const bool linear_values = g_color_offset.z > 1.5;
+        if (linear_values) {
+            // Sign-kept and unclamped: half-float values outside 0..1 survive.
+            const float3 magnitude = abs(color);
+            color = sign(color) *
+                    lerp(1.055 * pow(magnitude, 1.0 / 2.4) - 0.055, 12.92 * magnitude, step(magnitude, 0.0031308));
+        }
+        color = (color * g_color_gain.rgb - 0.5) * g_color_gain.w + 0.5 + g_color_offset.x;
+        const float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+        color = lerp(luma.xxx, color, g_color_offset.y);
+        if (linear_values) {
+            const float3 magnitude = abs(color);
+            color = sign(color) *
+                    lerp(pow((magnitude + 0.055) / 1.055, 2.4), magnitude / 12.92, step(magnitude, 0.04045));
+        }
+    }
+    return color;
+}
 #endif
 
 #define FG_FLAG_SRGB_ENCODE 1u
@@ -212,6 +266,21 @@ cbuffer FrameGenFillBuffer : register(b1) {
 // plan runs synthesis as the passes built with FG_SYNTH_PROP then, so the
 // flag itself is not read; see Synthesize.
 #define FG_FLAG_PROP_HOLD 1048576u
+// Research (Direct3D 12, a view without depth; never with FG_FLAG_DEPTH): the
+// implicit near mask (FG_PASS_IMPLICIT_FUSE) is bound. FG_PASS_FILTER (input
+// 4): its near cells are cockpit content. Synthesis (input 5): they are
+// FG_FLAG_RESAMPLE_NEAR's near content. The mask only classifies content: no
+// pass moves a pixel by the depths behind it.
+#define FG_FLAG_IMPLICIT_NEAR 134217728u
+// Research (Direct3D 12, interpolating a view without depth; never with
+// FG_FLAG_DEPTH): synthesis draws head-fixed content (the cockpit) and the
+// world as two layers, the first in front (see Layers). In options.z: the
+// plan runs the passes built with FG_SYNTH_LAYERS for it alone, whose
+// options.z high half is free.
+#define FG_FLAG_LAYERS 65536u
+// Research (FG_PASS_FILTER, options.y): still and moving cells vote apart in
+// the median (see kFrameGenFlagFilterSplit).
+#define FG_FLAG_FILTER_SPLIT 1073741824u
 // The candidates' flags (FG_PASS_ENGINE_CONVERT; the nearest surface's in
 // bits 0-3 of its info, the farthest's in 4-7): not a vector (the capture's
 // sentinel), mapped behind the view, absent (a game that clears its vectors:
@@ -362,6 +431,30 @@ float DepthNearest(Texture2D<float4> depth, float2 uv) {
     const int2 texel = clamp(int2(uv * float2(width, height)), int2(0, 0), int2(width, height) - 1);
     return depth.Load(int3(texel, 0)).r;
 }
+
+#if !defined(__spirv__)
+// The implicit near mask's word per cell (FG_PASS_IMPLICIT_FUSE writes it,
+// kFrameGenImplicit*): bits 0-3 how sure the cell is near (0: not near), 4-5
+// this frame's fused class, 6-7 its stereo class, 8-9 its parallax class,
+// 10-15 the near votes and 16-21 the far votes carried over frames (eighths),
+// 22-31 the inverse depth the votes are carried with (1/128 per meter).
+#define FG_IMPLICIT_NEAR_MASK 15u
+#define FG_IMPLICIT_FUSED_SHIFT 4u
+#define FG_IMPLICIT_STEREO_SHIFT 6u
+#define FG_IMPLICIT_PARALLAX_SHIFT 8u
+#define FG_IMPLICIT_NEAR_VOTES_SHIFT 10u
+#define FG_IMPLICIT_FAR_VOTES_SHIFT 16u
+#define FG_IMPLICIT_INVERSE_SHIFT 22u
+
+// Whether the implicit near mask calls the content at `uv` near (the cell
+// under it).
+bool ImplicitNear(Texture2D<uint> mask, float2 uv) {
+    uint width, height;
+    mask.GetDimensions(width, height);
+    const int2 cell = clamp(int2(uv * float2(width, height)), int2(0, 0), int2(width, height) - 1);
+    return (mask.Load(int3(cell, 0)) & FG_IMPLICIT_NEAR_MASK) != 0u;
+}
+#endif
 
 #if defined(FG_PASS_LUMA) || (defined(FG_PASS_ENGINE_CONVERT) && !defined(__spirv__))
 // Previous-frame content nearer than this share of where the newest frame's
@@ -1425,11 +1518,16 @@ FG_BIND(4) FG_FORMAT("rgba16f") RWTexture2D<float4> g_flow_out : register(u0);
 
 #if !defined(__spirv__)
 // FG_FLAG_ENGINE: the cells' labels (FG_PASS_ENGINE_MERGE), Direct3D 12 only.
+// FG_FLAG_IMPLICIT_NEAR (never with it): the implicit near mask.
 Texture2D<uint> g_labels : register(t4);
 #endif
 // options.x with FG_FLAG_ENGINE: near content of its own movement keeps it
 // when extrapolating where it matches clearly (levers, a yoke, hands).
 #define FG_ENGINE_COCKPIT 1u
+// options.x with FG_FLAG_IMPLICIT_NEAR: the mask's near cells are held
+// without residual flow unless no motion matches clearly worse (frames the
+// head barely translated: kFrameGenImplicitFilterHold).
+#define FG_IMPLICIT_HOLD 2u
 
 // Research (FG_FLAG_FLOW_PRIOR): whether a cell of measured flow `flow` (w:
 // its cost with no motion) takes the motion predicted for it (`predicted`)
@@ -1507,7 +1605,13 @@ float4 Rigid(float4 flow, int2 cell, float2 pixels, bool prior, out bool rigid, 
     const float depth = DepthNearest(g_depth, uv);
     rigid = depth > 0.0 && depth < FG_RIGID_DEPTH;
     uint engine = 0u; // the class of a cell the game's vectors moved (0: none)
+    bool implicit = false; // cockpit by the implicit near mask (no depth)
 #if !defined(__spirv__)
+    [branch]
+    if ((g.options.y & FG_FLAG_IMPLICIT_NEAR) != 0u) {
+        implicit = ImplicitNear(g_labels, uv);
+        rigid = implicit;
+    }
     if ((g.options.y & FG_FLAG_ENGINE) != 0u) {
         const uint label = g_labels.Load(int3(cell, 0));
         const uint source = label & FG_ENGINE_LABEL_SOURCE;
@@ -1519,8 +1623,25 @@ float4 Rigid(float4 flow, int2 cell, float2 pixels, bool prior, out bool rigid, 
 #endif
     float4 result = flow;
     if (rigid) {
-        const bool keep = (g.options.y & FG_FLAG_EXTRAPOLATE) == 0u && zero >= 0.0 &&
-                          zero > flow.z * FG_RIGID_SHARE + FG_RIGID_MARGIN && length(flow.xy * pixels) > FG_RIGID_PIXELS;
+        bool keep = (g.options.y & FG_FLAG_EXTRAPOLATE) == 0u && zero >= 0.0 &&
+                    zero > flow.z * FG_RIGID_SHARE + FG_RIGID_MARGIN && length(flow.xy * pixels) > FG_RIGID_PIXELS;
+        // Cockpit by the implicit near mask: without depth only the head's
+        // rotation is taken out of the pair, so cockpit content keeps the
+        // parallax of the head's translation as measured flow, and holding
+        // it still would stop it at the real frame rate. It keeps its vector
+        // (the mask then only keeps the median's votes among cockpit cells),
+        // or with FG_IMPLICIT_HOLD (the plan sets it on frames the head
+        // barely translated) is held as cockpit with depth is: unless no
+        // motion matches clearly worse, when extrapolating too, by the
+        // stricter test the game's own near content is kept by there.
+        if (implicit) {
+            if ((g.options.x & FG_IMPLICIT_HOLD) == 0u) {
+                keep = true;
+            } else if ((g.options.y & FG_FLAG_EXTRAPOLATE) != 0u) {
+                keep = zero >= 0.0 && zero > flow.z * FG_ENGINE_KEEP_SHARE + FG_ENGINE_KEEP_MARGIN &&
+                       length(flow.xy * pixels) > FG_ENGINE_KEEP_PIXELS;
+            }
+        }
         if (!keep) {
             result = float4(0.0, 0.0, zero < 0.0 ? flow.z : min(flow.z, zero), 1.0);
         }
@@ -1646,6 +1767,35 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 thre
     for (int n = 0; n < 9; ++n) {
         samples[n] = g_group_samples[base + own_slot + (n / 3 - 1) * FG_FILTER_SPAN + n % 3 - 1];
     }
+    // Research (FG_FLAG_FILTER_SPLIT): where the 3x3 holds both still cells
+    // (residual motion up to options.x bits 8-15 quarter pixels) and moving
+    // ones (over twice that), a still cell and a moving one do not vote in
+    // each other's median (cells between go with either): without depth
+    // nothing tells a canopy strut's cells from the terrain's, and the
+    // median drags the cells beside the strut toward its stillness or the
+    // strut's toward the terrain's motion. 1 still, 2 moving, 0 between.
+    uint motion_kind[9];
+    [unroll]
+    for (int m = 0; m < 9; ++m) {
+        motion_kind[m] = 0u;
+    }
+    [branch]
+    if ((g.options.y & FG_FLAG_FILTER_SPLIT) != 0u) {
+        const float still_pixels = 0.25 * float((g.options.x >> 8) & 255u);
+        uint seen = 0u;
+        [unroll]
+        for (int q = 0; q < 9; ++q) {
+            const float moved = length(samples[q].xy * pixels);
+            motion_kind[q] = moved <= still_pixels ? 1u : moved > 2.0 * still_pixels ? 2u : 0u;
+            seen |= 1u << motion_kind[q];
+        }
+        if ((seen & 6u) != 6u) {
+            [unroll]
+            for (int u = 0; u < 9; ++u) {
+                motion_kind[u] = 0u;
+            }
+        }
+    }
     // The chosen sample carried along (the earliest of equal scores).
     float4 chosen = samples[4];
     float chosen_score = 1e30;
@@ -1654,10 +1804,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 thre
         float score = 0.0;
         [unroll]
         for (int j = 0; j < 9; ++j) {
-            const float weight = rigid[j] == rigid[4] ? 1.0 / (samples[j].z + 0.01) : 0.0;
+            const bool apart = (motion_kind[j] | motion_kind[4]) == 3u;
+            const float weight = rigid[j] == rigid[4] && !apart ? 1.0 / (samples[j].z + 0.01) : 0.0;
             score += weight * length((samples[c].xy - samples[j].xy) * aspect);
         }
-        if (rigid[c] == rigid[4] && score < chosen_score) {
+        if (rigid[c] == rigid[4] && (motion_kind[c] | motion_kind[4]) != 3u && score < chosen_score) {
             chosen_score = score;
             chosen = samples[c];
         }
@@ -1901,7 +2052,8 @@ float4 SampleResampled(Texture2D<float4> image, float2 uv) {
 // The content at the pixel (`uv`, in the newest view) or at the newest read
 // (`source`) is near, with depth in use (FG_FLAG_RESAMPLE_NEAR). Depth the
 // other eye disproved (negative) counts by its magnitude: it is still near
-// content, not unknown.
+// content, not unknown. Without depth, with the implicit near mask bound
+// (FG_FLAG_IMPLICIT_NEAR, input 5): near by the mask.
 bool NearContent(float2 uv, float2 source) {
     bool result = false;
     [branch]
@@ -1910,6 +2062,11 @@ bool NearContent(float2 uv, float2 source) {
         const float read = abs(DepthAt(source));
         result = (here > 0.0 && here < FG_RESAMPLE_NEAR) || (read > 0.0 && read < FG_RESAMPLE_NEAR);
     }
+#if !defined(__spirv__)
+    else if ((g.options.y & FG_FLAG_IMPLICIT_NEAR) != 0u) {
+        result = ImplicitNear(g_motion, uv) || ImplicitNear(g_motion, source);
+    }
+#endif
     return result;
 }
 
@@ -2060,6 +2217,308 @@ float CandidateError(float2 uv, float2 v, float step) {
     const float3 previous = Perceptual(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb);
     return MaxComponent(abs(newest - previous));
 }
+
+#if defined(FG_SYNTH_LAYERS)
+// Research (FG_FLAG_LAYERS): without depth nothing orders what a pixel shows.
+// The flow takes the head's rotation out, so content fixed in the head's
+// space (a cockpit; a DCS head moves well under a millimetre a frame, about
+// a pixel of parallax at arm's length) stands still between the two real
+// frames while the world moves. A block straddling a canopy strut and the
+// terrain behind it has two motions and one vector: at the strut's own
+// pixels a terrain vector can have both frames agree on terrain (and zero
+// motion carries the larger bias), so the terrain shows through the strut;
+// beside it the terrain's vector reads the strut in the frame where the
+// strut covers that terrain, and the blend's fallback (the newest frame)
+// shows the strut there. Layers decides per pixel, from the two real frames
+// alone:
+// - Still content in front: where zero motion has the frames agree within
+//   the plan's threshold (options.z bits 4-9, 0.005 a step), and no worse
+//   than the chosen vector's error plus the plan's margin (bits 10-15, offset
+//   by 32; 63: no margin test), the pixel shows it. Flat world content passes
+//   too, and shows as it is in both frames, which is what it looks like.
+// - The world behind it: where the chosen vector's frames disagree by more
+//   than FG_LAYER_DISAGREE, a candidate whose newest read lands on still
+//   content and whose previous read does not (the world there was covered
+//   by the newest frame) is shown from the previous frame alone; the other
+//   way round from the newest alone. Such a candidate costs FG_LAYER_SINGLE.
+//   Not with FG_FLAG_LAYERS_NOCOVER.
+// Returns Occlusion()'s kinds: 0, or 1 (newest alone) / 2 (previous alone)
+// with the vector in `v`; or 3, head-fixed content: the newest frame where
+// it is blended with the previous one where StillMap puts it; or,
+// extrapolating, 4: the previous frame alone where `v` had the content then.
+// `chosen` and `chosen_error` updated.
+#define FG_LAYER_STILL 0.04
+#define FG_LAYER_DISAGREE 0.08
+#define FG_LAYER_SINGLE 0.05
+#define FG_FLAG_LAYERS_NOCOVER 131072u
+#define FG_FLAG_LAYERS_STRICT 262144u
+#define FG_FLAG_LAYERS_WIDE 524288u
+#define FG_LAYER_RING 3
+#define FG_LAYER_WIDE_BIAS 0.02
+#define FG_LAYER_MOVING 1.0
+
+// Head-fixed content's distance for the test (meters): the plan hands
+// synthesis the head's translation in rot*.w with FG_FLAG_LAYERS, and content
+// this near moves by it as well as by the rotation (MSFS replays with the
+// depth withheld: the test passes 85-92% of the cockpit with it against
+// 78-89% by the rotation alone, and less of the world).
+#define FG_LAYER_DEPTH 0.7
+
+// Where the previous frame shows head-fixed content the newest shows at
+// newest_uv; false outside either view.
+bool StillMap(float2 newest_uv, out float2 previous_uv) {
+    const float3 direction = float3(lerp(g.fov_current.x, g.fov_current.y, newest_uv.x),
+                                    lerp(g.fov_current.z, g.fov_current.w, newest_uv.y), -1.0);
+    const float3 rotated = float3(dot(g.rot0.xyz, direction), dot(g.rot1.xyz, direction), dot(g.rot2.xyz, direction)) +
+                           float3(g.rot0.w, g.rot1.w, g.rot2.w) / FG_LAYER_DEPTH;
+    previous_uv = float2(0.0, 0.0);
+    if (rotated.z > -1e-4 || any(newest_uv < 0.0) || any(newest_uv > 1.0)) {
+        return false;
+    }
+    const float2 tangent = rotated.xy / -rotated.z;
+    previous_uv = float2((tangent.x - g.fov_previous.x) / (g.fov_previous.y - g.fov_previous.x),
+                         (tangent.y - g.fov_previous.z) / (g.fov_previous.w - g.fov_previous.z));
+    return all(previous_uv >= 0.0) && all(previous_uv <= 1.0);
+}
+
+// Zero motion's error at a point of the newest view: the newest frame there
+// against the previous frame where the head's movement put the same content,
+// as head-fixed content (at FG_LAYER_DEPTH) or as distant content (rotation
+// alone: the sky, haze, far terrain, which pass the test too and must not be
+// read with a cockpit's parallax). `near`: the head-fixed reading won.
+float StillError(float2 newest_uv, out bool near) {
+    near = false;
+    const float far_error = CandidateError(newest_uv, float2(0.0, 0.0), 1.0);
+    float2 previous_uv;
+    if (!StillMap(newest_uv, previous_uv)) {
+        return far_error;
+    }
+    const float3 newest = Perceptual(g_current.SampleLevel(g_linear, newest_uv, 0.0).rgb);
+    const float3 previous = Perceptual(g_previous.SampleLevel(g_linear, previous_uv, 0.0).rgb);
+    const float near_error = MaxComponent(abs(newest - previous));
+    near = near_error < far_error;
+    return min(near_error, far_error);
+}
+
+float StillError(float2 newest_uv) {
+    bool near;
+    return StillError(newest_uv, near);
+}
+
+int Layers(float2 uv, float step, float4 candidates[7], bool boundary, inout float4 chosen, inout float chosen_error,
+           out float2 v) {
+    v = float2(0.0, 0.0);
+    const float still_limit = 0.005 * float((g.options.z >> 4) & 63u);
+    const uint margin_steps = (g.options.z >> 10) & 63u;
+    if (!boundary) {
+        chosen_error = CandidateError(uv, chosen.xy, step);
+    }
+    bool near;
+    const float still_error = StillError(uv, near);
+    const float margin = margin_steps == 63u ? 1e4 : 0.005 * (float(margin_steps) - 32.0);
+    // Only where the chosen vector moves the pixel by more than
+    // FG_LAYER_MOVING: holding a sub-pixel vector still changes nothing a
+    // strut suffers from, and loses the slow world's measured motion.
+    const bool moving = length(chosen.xy * float2(g.size.xy)) > FG_LAYER_MOVING;
+    if (moving && still_error <= still_limit && still_error <= chosen_error + margin) {
+        chosen = float4(0.0, 0.0, candidates[1].z, 1.0);
+        chosen_error = still_error;
+        return near ? 3 : 0;
+    }
+    // Content fixed to the display (moving with the head's rotation exactly)
+    // was tried as a third hypothesis taken as the first is: on DCS replays it
+    // made every capture worse (215407 bad pixels 1.63 -> 1.97%) and nothing
+    // on them is drawn that way (the message banners are fixed in the
+    // cockpit's space), so it is not here.
+    if (chosen_error <= FG_LAYER_DISAGREE || (g.options.z & FG_FLAG_LAYERS_NOCOVER) != 0u) {
+        return 0;
+    }
+    const float2 pixels = float2(g.size.xy);
+    const bool extrapolate = (g.options.y & FG_FLAG_EXTRAPOLATE) != 0u;
+    int kind = 0;
+    float best = chosen_error;
+    // With FG_FLAG_LAYERS_WIDE, the vectors of the cells FG_LAYER_RING cells
+    // away in eight directions too: beside a strut the four block vectors
+    // around a pixel are often all the strut's, or mixed, and the world's own
+    // vector lies a few cells out. Those carry no bias of their own: they may
+    // win as plain vectors the two frames agree on (by FG_LAYER_WIDE_BIAS),
+    // or by the single-frame rule.
+    uint flow_width, flow_height;
+    g_flow.GetDimensions(flow_width, flow_height);
+    const int2 own_cell = clamp(int2(uv * float2(flow_width, flow_height)), int2(0, 0), int2(flow_width, flow_height) - 1);
+    const int count = (g.options.z & FG_FLAG_LAYERS_WIDE) != 0u ? 14 : 6;
+    [loop]
+    for (int k = 0; k < count; ++k) {
+        float4 candidate;
+        [branch]
+        if (k < 6) {
+            candidate = candidates[k];
+        } else {
+            const int r = k - 6;
+            const int2 direction = int2(r == 0 || r == 4 || r == 6 ? 1 : r == 2 || r == 5 || r == 7 ? -1 : 0,
+                                        r == 1 || r == 4 || r == 5 ? 1 : r == 3 || r == 6 || r == 7 ? -1 : 0);
+            candidate = g_flow.Load(int3(clamp(own_cell + FG_LAYER_RING * direction, int2(0, 0),
+                                               int2(flow_width, flow_height) - 1), 0));
+        }
+        const float2 c = candidate.xy;
+        if (length(c * pixels) < 0.5 || FG_LAYER_SINGLE >= best) {
+            continue;
+        }
+        [branch]
+        if (k >= 6) {
+            const float plain = CandidateError(uv, c, step) + FG_LAYER_WIDE_BIAS;
+            if (plain < best && plain - FG_LAYER_WIDE_BIAS <= FG_LAYER_DISAGREE) {
+                best = plain;
+                kind = 0;
+                chosen = candidate;
+                continue;
+            }
+        }
+        // A read lies on head-fixed content where zero motion explains the
+        // content there; with FG_FLAG_LAYERS_STRICT, and the candidate's own
+        // motion does not (flat world content passes the first test too).
+        const float2 newest_uv = uv + step * c;
+        bool covered_newest = StillError(newest_uv) <= FG_LAYER_STILL;
+        bool covered_previous = StillError(newest_uv - c) <= FG_LAYER_STILL;
+        [branch]
+        if ((g.options.z & FG_FLAG_LAYERS_STRICT) != 0u) {
+            covered_newest = covered_newest && CandidateError(newest_uv, c, 0.0) > FG_LAYER_STILL;
+            covered_previous = covered_previous && CandidateError(newest_uv - c, c, 0.0) > FG_LAYER_STILL;
+        }
+        // Extrapolating, the newest frame shows what it shows: only world
+        // content it hides behind head-fixed content is taken from the
+        // previous frame (kind 4: where the vector had it one interval
+        // before the newest frame).
+        if (covered_newest != covered_previous && (!extrapolate || covered_newest) &&
+            CandidateError(uv, c, step) > FG_LAYER_DISAGREE) {
+            best = FG_LAYER_SINGLE;
+            kind = extrapolate ? 4 : covered_newest ? 2 : 1;
+            v = c;
+            chosen = candidate;
+        }
+    }
+    chosen_error = kind != 0 ? 0.0 : min(chosen_error, best);
+    return kind;
+}
+
+// Research (FG_FLAG_EDGES, options.z; kFrameGenFlagEdges): per-pixel vector
+// choice at a motion boundary. A flow cell is 4 px or more a side and carries
+// one vector; where it straddles a canopy strut (still once the head's
+// rotation is out) and the terrain behind it (moving), the pixels beside the
+// strut take the strut's vector or a blend, and the four block vectors around
+// a pixel can all be the strut's. Each boundary pixel chooses among its usual
+// candidates, the 3x3 cells around its own cell (bias options.z bits 24-27)
+// and the cells two and three out each way along the direction in which
+// those vary most (bits 28-31), FG_EDGES_STEP a step, by how well the two real frames agree over a cross of five pixels
+// around it: at one pixel a wrong vector often agrees by chance (an alias
+// on texture, any vector on flat colour), and choosing among more vectors by
+// one pixel picks more of those (round 1's wider ring: bad pixels up 0.03 to
+// 0.06 points). Bits 22-23: where the usual choice's frames already agree
+// within FG_EDGES_KEEP's level at the pixel, it stays (a translucent banner
+// over still sky).
+// With FG_FLAG_EDGES_ONESIDED, interpolating, where even the chosen vector's
+// frames disagree (content one frame does not show), and the newest frame's
+// read shows something moving otherwise which that motion tracks exactly
+// there (an occluder: a translucent overlay, two motions in one colour, is
+// tracked by neither and is left alone), the content is being covered: the
+// previous frame alone (Occlusion's kind 2). Revealed content is the newest
+// frame's already (the blend falls back to it).
+#define FG_FLAG_EDGES 1048576u
+#define FG_FLAG_EDGES_ONESIDED 2097152u
+#define FG_EDGES_STEP 0.0025
+#define FG_EDGES_DISAGREE 0.08
+#define FG_EDGES_TRACKED 0.04
+
+// The two real frames' disagreement over the pixel and its four neighbours
+// (full resolution), as CandidateError's at each.
+float PatchError(float2 uv, float2 v, float step) {
+    const float2 texel = 1.0 / float2(g.size.xy);
+    float sum = CandidateError(uv, v, step);
+    sum += CandidateError(uv + float2(texel.x, 0.0), v, step);
+    sum += CandidateError(uv - float2(texel.x, 0.0), v, step);
+    sum += CandidateError(uv + float2(0.0, texel.y), v, step);
+    sum += CandidateError(uv - float2(0.0, texel.y), v, step);
+    return 0.2 * sum;
+}
+
+
+void Edges(float2 uv, float step, bool extrapolate, float4 candidates[7], inout float4 chosen, inout float chosen_error,
+           inout int occlusion, inout float2 occlusion_v) {
+    const uint keep = (g.options.z >> 22) & 3u;
+    [branch]
+    if (keep != 0u && chosen_error <= (keep == 1u ? 0.03 : keep == 2u ? 0.05 : 0.08)) {
+        return;
+    }
+    const float bias = FG_EDGES_STEP * float((g.options.z >> 24) & 15u);
+    const float far_bias = FG_EDGES_STEP * float(g.options.z >> 28);
+    // The usual candidates with their usual biases (Synthesize).
+    float best_score = 1e4;
+    float4 best = chosen;
+    [loop]
+    for (int k = 0; k < 7; ++k) {
+        const float score = PatchError(uv, candidates[k].xy, step) + (k == 0 ? 0.0 : k == 6 ? 0.03 : 0.01);
+        if (score < best_score) {
+            best_score = score;
+            best = candidates[k];
+        }
+    }
+    uint flow_width, flow_height;
+    g_flow.GetDimensions(flow_width, flow_height);
+    const int2 last = int2(flow_width, flow_height) - 1;
+    const int2 own = clamp(int2(uv * float2(flow_width, flow_height)), int2(0, 0), last);
+    // The four block vectors (Synthesize's candidates 2-5) are scored already.
+    const int2 block = int2(floor(uv * float2(flow_width, flow_height) - 0.5));
+    const float2 pixels = float2(g.size.xy);
+    const float2 own_v = g_flow.Load(int3(own, 0)).xy;
+    int2 across = int2(0, 0);
+    float most = -1.0;
+    [loop]
+    for (uint r = 0u; r < 9u; ++r) {
+        const int2 offset = int2(int(r % 3u) - 1, int(r / 3u) - 1);
+        const int2 cell = clamp(own + offset, int2(0, 0), last);
+        const float4 candidate = g_flow.Load(int3(cell, 0));
+        const float change = length((candidate.xy - own_v) * pixels);
+        if (r != 4u && change > most) {
+            most = change;
+            across = offset;
+        }
+        if (all(cell >= block) && all(cell <= block + 1)) {
+            continue;
+        }
+        const float score = PatchError(uv, candidate.xy, step) + bias;
+        if (score < best_score) {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    [loop]
+    for (int f = 0; f < 4; ++f) {
+        const int2 cell = clamp(own + (f < 2 ? 1 : -1) * (2 + (f & 1)) * across, int2(0, 0), last);
+        const float4 candidate = g_flow.Load(int3(cell, 0));
+        const float score = PatchError(uv, candidate.xy, step) + far_bias;
+        if (score < best_score) {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    chosen = best;
+    chosen_error = CandidateError(uv, chosen.xy, step);
+    [branch]
+    if (!extrapolate && (g.options.z & FG_FLAG_EDGES_ONESIDED) != 0u && occlusion == 0 &&
+        chosen_error > FG_EDGES_DISAGREE) {
+        const float2 landing = uv + step * chosen.xy;
+        if (all(landing >= 0.0) && all(landing <= 1.0)) {
+            const int2 cell = clamp(int2(landing * float2(flow_width, flow_height)), int2(0, 0), last);
+            const float2 there = g_flow.Load(int3(cell, 0)).xy;
+            const bool other = length((there - chosen.xy) * pixels) > max(1.5, 0.25 * length(chosen.xy * pixels));
+            if (other && CandidateError(landing, there, 0.0) <= FG_EDGES_TRACKED) {
+                occlusion = 2;
+                occlusion_v = chosen.xy;
+            }
+        }
+    }
+}
+#endif
 
 #if !defined(__spirv__)
 // The eye-shift map's offset at `texel` (map texels), none where it has none.
@@ -2340,6 +2799,20 @@ float4 Synthesize(float2 position, float fraction) {
 #endif
             }
         }
+#if defined(FG_SYNTH_LAYERS)
+        // Research: head-fixed content and the world as two layers (views
+        // without depth; the plan runs these passes then alone).
+        // Research: per-pixel vector choice at motion boundaries (views
+        // without depth; these passes alone).
+        [branch]
+        if (boundary && (g.options.z & FG_FLAG_EDGES) != 0u) {
+            Edges(uv, step, extrapolate, candidates, chosen, chosen_error, occlusion, occlusion_v);
+        }
+        [branch]
+        if ((g.options.z & FG_FLAG_LAYERS) != 0u) {
+            occlusion = Layers(uv, step, candidates, boundary, chosen, chosen_error, occlusion_v);
+        }
+#endif
 #if defined(FG_SYNTH_PROP)
         // Research (VECTORXR_FRAMEGEN_SYNTH_PROP=hold-still, the GB10 sweep's
         // stage P1; these passes run on still-world frames with depth alone): a
@@ -2477,6 +2950,16 @@ float4 Synthesize(float2 position, float fraction) {
             result = SampleColor(g_previous, previous_uv, cubic_previous);
         }
     }
+#if defined(FG_SYNTH_LAYERS)
+    else if (occlusion == 4) {
+        // Extrapolating (Layers): world content the newest frame hides behind
+        // head-fixed content, from the previous frame alone.
+        float2 previous_uv;
+        if (MapToPrevious(uv + confidence * step * occlusion_v - occlusion_v, 0.0, previous_uv)) {
+            result = SampleColor(g_previous, previous_uv, cubic_previous);
+        }
+    }
+#endif
 #if defined(FG_SYNTH_PROP)
     else if (prop_hold) {
         photometric_confidence = 0.0;
@@ -2484,7 +2967,20 @@ float4 Synthesize(float2 position, float fraction) {
 #endif
     else if (!extrapolate && !still) {
         float2 previous_uv;
+#if defined(FG_SYNTH_LAYERS)
+        // The two layers' head-fixed content (Layers, kind 3): where the
+        // head's movement put it in the previous frame.
+        bool previous_seen;
+        [branch]
+        if (occlusion == 3) {
+            previous_seen = StillMap(uv, previous_uv);
+        } else {
+            previous_seen = MapToPrevious(source - confidence * chosen.xy, DepthAt(source), previous_uv);
+        }
+        if (previous_seen) {
+#else
         if (MapToPrevious(source - confidence * chosen.xy, DepthAt(source), previous_uv)) {
+#endif
             const float4 previous = SampleColor(g_previous, previous_uv, cubic_previous);
             const float difference = MaxComponent(abs(Perceptual(previous.rgb) - Perceptual(current.rgb)));
             photometric_confidence = saturate(1.0 - max(difference - 0.03, 0.0) * g.tuning.w);
@@ -2562,6 +3058,10 @@ float4 Synthesize(float2 position, float fraction) {
     // The high half is the sharpening's amount (the plan sets it for these
     // passes alone).
     const uint view = g.options.z & 0xffffu;
+#elif defined(FG_SYNTH_LAYERS)
+    // Bits 4-15 hold the two layers' thresholds (the plan sets them for these
+    // passes alone).
+    const uint view = g.options.z & 0xfu;
 #else
     const uint view = g.options.z;
 #endif
@@ -2604,6 +3104,9 @@ float4 Synthesize(float2 position, float fraction) {
         result.rgb *= float3(1.0, 0.8, 1.0);
     }
 
+#if defined(FG_PASS_SYNTHESIZE_DRAW)
+    result.rgb = ApplyOutputColor(result.rgb);
+#endif
     if ((g.options.y & FG_FLAG_SRGB_ENCODE) != 0u) {
         result.rgb = LinearToSrgb(result.rgb);
     }
@@ -2664,16 +3167,19 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 #endif
 #endif
 
-#if defined(FG_PASS_COMPOSE_DRAW)
+#if defined(FG_PASS_COMPOSE_DRAW) || defined(FG_PASS_COMPOSE_SHARPEN_CS)
 // Quad views (Direct3D 12): one eye of the composed image from its
 // peripheral view (t0) and focus view (t1), as the layer's Direct3D 11 quad
-// views compositor composes them, drawn by FG_PASS_SYNTHESIZE_DRAW's VSMain.
+// views compositor composes them, drawn by FG_PASS_SYNTHESIZE_DRAW's VSMain
+// (or dispatched as an 8x8 compute pass with a 10x10 LDS tile in
+// FG_PASS_COMPOSE_SHARPEN_CS).
 // Both are read through sRGB views and written to an sRGB target: blending is
 // linear. fov_current: the focus rectangle (left, top, right, bottom) in
 // output uv; fov_previous.xy: the blend band in output uv, .z: sharpening
 // (0-1); rot0.zw: one output pixel in focus uv; size.xy: the output extent.
 // options.x (FG_COMPOSE_OVERLAY): the layer's quad views diagnostic overlay
-// is drawn over the eye (Overlay).
+// is drawn over the eye (Overlay). FG_COMPOSE_SHARPEN: the shader that also
+// gives the eye Sharpening & Color's sharpening, used only while it is on.
 FG_BIND(0) Texture2D<float4> g_peripheral : register(t0);
 FG_BIND(1) Texture2D<float4> g_focus : register(t1);
 FG_BIND(6) SamplerState g_linear : register(s0);
@@ -2681,6 +3187,7 @@ FG_BIND(6) SamplerState g_linear : register(s0);
 #define FG_COMPOSE_OVERLAY 1u
 #define FG_COMPOSE_OVERLAY_EYE_TRACKING 2u
 #define FG_COMPOSE_OVERLAY_GAZE 4u
+#define FG_COMPOSE_SRGB_ENCODE 8u
 
 // The overlay's shapes, as the Direct3D 11 compositor's (RectOutlineMask,
 // CrossMask, RingMask, SegmentMask): 1 on the shape, fading out over the
@@ -2761,15 +3268,19 @@ float3 Overlay(float3 composed, float2 uv, bool inside, float alpha) {
     return composed;
 }
 
-float4 PSMain(float4 position : SV_Position) : SV_Target {
-    // The pixel's centre: the Direct3D 11 compositor's interpolated uv. With
-    // edge fill (g_fill) the margin around the eye reads its nearest edge.
-    const float2 uv = saturate((position.xy - float2(g_fill.xy)) / float2(g.size.xy));
+// The eye's composed colour at an output pixel (its centre, in the render
+// target's pixels), before Sharpening & Color: the Direct3D 11 compositor's
+// interpolated uv. With edge fill (g_fill) the margin around the eye reads
+// its nearest edge.
+float4 ComposeAt(float2 pixel, out bool inside, out float alpha) {
+    const float2 uv = saturate((pixel - float2(g_fill.xy)) / float2(g.size.xy));
     const float4 rect = g.fov_current;
-    float4 composed = g_peripheral.SampleLevel(g_linear, uv, 0.0);
-    const bool inside = all(uv >= rect.xy) && all(uv <= rect.zw);
-    float alpha = 0.0;
-    if (inside) {
+    inside = all(uv >= rect.xy) && all(uv <= rect.zw);
+    alpha = 0.0;
+    float4 composed = float4(0.0, 0.0, 0.0, 0.0);
+    if (!inside) {
+        composed = g_peripheral.SampleLevel(g_linear, uv, 0.0);
+    } else {
         const float2 to_edge = min(uv - rect.xy, rect.zw - uv);
         alpha = saturate(min(to_edge.x / max(g.fov_previous.x, 0.0001), to_edge.y / max(g.fov_previous.y, 0.0001)));
         alpha = alpha * alpha * (3.0 - 2.0 * alpha);
@@ -2795,14 +3306,135 @@ float4 PSMain(float4 position : SV_Position) : SV_Target {
             focus.rgb = clamp(focus.rgb + clamp((focus.rgb - average) * (sharpen * 2.0), -range * 0.5, range * 0.5),
                               0.0, ceiling);
         }
-        composed = lerp(composed, focus, alpha);
+        // Skip the peripheral texture fetch across the opaque interior of the focus inset (P2).
+        if (alpha >= 1.0) {
+            composed = focus;
+        } else {
+            const float4 peripheral = g_peripheral.SampleLevel(g_linear, uv, 0.0);
+            composed = lerp(peripheral, focus, alpha);
+        }
     }
+    return composed;
+}
+
+#if defined(FG_PASS_COMPOSE_SHARPEN_CS)
+FG_BIND(4) FG_FORMAT("rgba8") RWTexture2D<float4> g_composed_out : register(u0);
+
+// Cooperative 10x10 LDS tile for 8x8 thread groups (P2): computes ComposeAt
+// 100 times per 64 pixels (1.56x) instead of 320 times (5x) in the pixel shader.
+groupshared float4 g_compose_tile[10][10];
+
+float3 ComposeLinearToSrgb(float3 value) {
+    const float3 c = saturate(value);
+    return lerp(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, step(c, 0.0031308));
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
+    // g_fill.xy = content offset, g_fill.zw = output target extent (width, height).
+    const float2 first = float2(g_fill.xy) + 0.5;
+    const float2 last = first + float2(g.size.xy) - 1.0;
+    const int2 origin = int2(gid.xy * 8u) - int2(1, 1);
+    const uint tid = gtid.y * 8u + gtid.x;
+    [loop]
+    for (uint i = tid; i < 100u; i += 64u) {
+        const uint lx = i % 10u;
+        const uint ly = i / 10u;
+        const float2 px = clamp(float2(origin + int2(lx, ly)) + 0.5, first, last);
+        bool tile_inside;
+        float tile_alpha;
+        g_compose_tile[ly][lx] = ComposeAt(px, tile_inside, tile_alpha);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (any(id.xy >= g_fill.zw)) {
+        return;
+    }
+    const float3 north = g_compose_tile[gtid.y][gtid.x + 1u].rgb;
+    const float3 west = g_compose_tile[gtid.y + 1u][gtid.x].rgb;
+    float4 composed = g_compose_tile[gtid.y + 1u][gtid.x + 1u];
+    const float3 east = g_compose_tile[gtid.y + 1u][gtid.x + 2u].rgb;
+    const float3 south = g_compose_tile[gtid.y + 2u][gtid.x + 1u].rgb;
+    const float3 low = min(composed.rgb, min(min(north, west), min(east, south)));
+    const float3 high = max(composed.rgb, max(max(north, west), max(east, south)));
+    const float3 amplitude = sqrt(saturate(min(low, 1.0 - high) / max(high, 0.000001)));
+    const float3 weight = amplitude * g_color_offset.w;
+    composed.rgb = ((north + west + east + south) * weight + composed.rgb) / (1.0 + 4.0 * weight);
+    composed.rgb = ApplyOutputColor(composed.rgb);
     [branch]
     if ((g.options.x & FG_COMPOSE_OVERLAY) != 0u) {
+        const float2 pos = clamp(float2(id.xy) + 0.5, first, last);
+        const float2 uv = saturate((pos - float2(g_fill.xy)) / float2(g.size.xy));
+        const float4 rect = g.fov_current;
+        const bool inside = all(uv >= rect.xy) && all(uv <= rect.zw);
+        float alpha = 0.0;
+        if (inside) {
+            const float2 to_edge = min(uv - rect.xy, rect.zw - uv);
+            alpha = saturate(min(to_edge.x / max(g.fov_previous.x, 0.0001), to_edge.y / max(g.fov_previous.y, 0.0001)));
+            alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+        }
+        composed.rgb = Overlay(composed.rgb, uv, inside, alpha);
+    }
+    if ((g.options.x & FG_COMPOSE_SRGB_ENCODE) != 0u) {
+        composed.rgb = ComposeLinearToSrgb(composed.rgb);
+    }
+    g_composed_out[id.xy] = composed;
+}
+#else
+#if defined(FG_COMPOSE_SHARPEN)
+// A neighbour of the pixel for Sharpening & Color's sharpening: the composed
+// colour one output pixel away, kept inside the eye (never the margin's).
+float3 ComposeNeighbour(float2 pixel, float2 step) {
+    const float2 first = float2(g_fill.xy) + 0.5;
+    const float2 last = first + float2(g.size.xy) - 1.0;
+    bool inside;
+    float alpha;
+    return ComposeAt(clamp(pixel + step, first, last), inside, alpha).rgb;
+}
+#endif
+
+float4 PSMain(float4 position : SV_Position) : SV_Target {
+    bool inside;
+    float alpha;
+#if defined(FG_COMPOSE_SHARPEN)
+    // Align center clamping in edge-fill margins with FG_PASS_COMPOSE_SHARPEN_CS
+    // and ComposeNeighbour so the margin repeats the eye's nearest pixel center (E2-3).
+    const float2 first = float2(g_fill.xy) + 0.5;
+    const float2 last = first + float2(g.size.xy) - 1.0;
+    const float2 sample_pos = clamp(position.xy, first, last);
+#else
+    const float2 sample_pos = position.xy;
+#endif
+    float4 composed = ComposeAt(sample_pos, inside, alpha);
+#if defined(FG_COMPOSE_SHARPEN)
+    // Sharpening & Color's sharpening (postfx.hlsl's, the same math): on the
+    // composed eye, over the pixel and its four neighbours, before the color.
+    // The layer's own pass sharpens an eye its compositor composed the same
+    // way, so a frame composed here and one composed there look alike. The
+    // neighbours are composed again here, in this draw: no image between.
+    {
+        const float3 north = ComposeNeighbour(position.xy, float2(0.0, -1.0));
+        const float3 west = ComposeNeighbour(position.xy, float2(-1.0, 0.0));
+        const float3 east = ComposeNeighbour(position.xy, float2(1.0, 0.0));
+        const float3 south = ComposeNeighbour(position.xy, float2(0.0, 1.0));
+        const float3 low = min(composed.rgb, min(min(north, west), min(east, south)));
+        const float3 high = max(composed.rgb, max(max(north, west), max(east, south)));
+        // How far the neighbourhood is from clipping, relative to its
+        // brightest value: none left (or values outside 0..1), no sharpening.
+        const float3 amplitude = sqrt(saturate(min(low, 1.0 - high) / max(high, 0.000001)));
+        const float3 weight = amplitude * g_color_offset.w;
+        composed.rgb = ((north + west + east + south) * weight + composed.rgb) / (1.0 + 4.0 * weight);
+    }
+#endif
+    composed.rgb = ApplyOutputColor(composed.rgb);
+    [branch]
+    if ((g.options.x & FG_COMPOSE_OVERLAY) != 0u) {
+        const float2 uv = saturate((sample_pos - float2(g_fill.xy)) / float2(g.size.xy));
         composed.rgb = Overlay(composed.rgb, uv, inside, alpha);
     }
     return composed;
 }
+#endif
 #endif
 
 #if defined(FG_PASS_DEPTH)
@@ -3166,10 +3798,16 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= g.size.xy)) {
         return;
     }
-    const float current = g_luma_current.Load(int3(id.xy, 0)).r;
-    const float previous = g_luma_previous.Load(int3(id.xy, 0)).r;
-    g_hardware_current[id.xy] = saturate(current);
-    g_hardware_previous[id.xy] = saturate(previous < 0.0 ? current : previous);
+    uint lw, lh;
+    g_luma_current.GetDimensions(lw, lh);
+    const int2 clamped = min(int2(id.xy), int2(max(lw, 1u) - 1u, max(lh, 1u) - 1u));
+    const float current = g_luma_current.Load(int3(clamped, 0)).r;
+    const float previous = g_luma_previous.Load(int3(clamped, 0)).r;
+    // options.z packs optional atlas cell origin (x in low 16 bits, y in high 16 bits);
+    // 0 writes directly at id.xy for per-view buffers (P8).
+    const uint2 dst = id.xy + uint2(g.options.z & 0xffffu, g.options.z >> 16u);
+    g_hardware_current[dst] = saturate(current);
+    g_hardware_previous[dst] = saturate(previous < 0.0 ? current : previous);
 }
 #endif
 
@@ -3187,7 +3825,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= g.size.xy)) {
         return;
     }
-    const float2 uv = (float2(id.xy) + 0.5) / float2(g.size.xy);
+    const uint2 active = (g.options.x > 0u && g.options.y > 0u) ? g.options.xy : g.size.xy;
+    const uint2 clamped = min(id.xy, max(active, uint2(1u, 1u)) - 1u);
+    const float2 uv = (float2(clamped) + 0.5) / float2(max(active, uint2(1u, 1u)));
     g_raw[id.xy] = saturate(Luma(g_color.SampleLevel(g_linear, uv, 0.0).rgb));
 }
 #endif
@@ -3269,7 +3909,10 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     g_luma_current.GetDimensions(width, height);
     const int2 extent = int2(width, height);
     const int scale = int(g.options.w);
-    float2 d = -float2(g_hardware_flow.Load(int3(id.xy, 0)).xy) / 32.0;
+    // options.z packs optional atlas flow cell origin (x in low 16 bits, y in high 16 bits);
+    // 0 reads directly at id.xy for per-view buffers (P8).
+    const int2 flow_offset = int2(g.options.z & 0xffffu, g.options.z >> 16u);
+    float2 d = -float2(g_hardware_flow.Load(int3(int2(id.xy) + flow_offset, 0)).xy) / 32.0;
     if ((g.options.x & FG_UNPACK_RAW) != 0u) {
         const float2 centre = (float2(id.xy) * float(scale) + 0.5 * float(scale)) / float2(extent);
         float2 newest_uv;
@@ -6012,4 +6655,548 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     g_tiles[id.xy] = float4(textured > 0.0 ? lerp(before, share, rate) : before, share, textured, 0.0);
 }
 #endif
+#endif
+
+// --- The implicit near mask (research, Direct3D 12) -------------------------
+//
+// A view the game gives no depth for (DCS submits colour only; Star Citizen's
+// depth arrives flat) has no cockpit classification: FG_PASS_FILTER's rigid
+// test and synthesis's near-only resampling both read depth. These passes
+// work out, from the images alone, which cells show content nearer than 4 m,
+// from two cues that were first scored against real game depth offline:
+//
+//   stereo    the view against its stereo partner (the other eye's view of
+//             the pair), a plane sweep in inverse depth along the pair's real
+//             geometry (FG_PASS_IMPLICIT_STEREO_COST, _STEREO, _STEREO_CHECK);
+//   parallax  the newest frame against the previous one with the head's
+//             rotation taken out (FG_PASS_LUMA's pair), a sweep in inverse
+//             depth along the line the head's translation moves content
+//             fixed in the application's space (FG_PASS_IMPLICIT_PARALLAX_COST,
+//             _PARALLAX_BOX), silent while the head does not translate.
+//
+// FG_PASS_IMPLICIT_FUSE fuses them per cell and accumulates the result over
+// frames into the mask (a word per cell, see ImplicitNear). The mask is right
+// where it answers and silent on about half the cockpit (blank panels, what
+// one eye alone sees), and it reads glass and overlays as near; one cell in
+// six or so of its depths is off by several pixels. So it is used to class
+// content only: nothing moves a pixel by its depths, and none are handed on.
+// Vulkan builds these passes empty; Direct3D 11 never runs them.
+#if defined(FG_PASS_IMPLICIT_STEREO_COST) || defined(FG_PASS_IMPLICIT_STEREO) || \
+    defined(FG_PASS_IMPLICIT_STEREO_CHECK) || defined(FG_PASS_IMPLICIT_PARALLAX_COST) || \
+    defined(FG_PASS_IMPLICIT_PARALLAX_BOX) || defined(FG_PASS_IMPLICIT_FUSE)
+#if defined(__spirv__)
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+}
+#else
+// The stereo sweep: FG_IMPLICIT_HYPOTHESES inverse depths tuning.x apart (one
+// pixel of disparity at the level), the first one step behind infinitely far
+// so the best has a neighbour either side there. Their costs lie in an atlas
+// of FG_IMPLICIT_STEREO_COLUMNS x FG_IMPLICIT_STEREO_ROWS tiles of the level
+// (size.xy), four hypotheses a texel.
+#define FG_IMPLICIT_HYPOTHESES 64
+#define FG_IMPLICIT_STEREO_COLUMNS 4u
+#define FG_IMPLICIT_STEREO_ROWS 4u
+// The parallax sweep's atlas, likewise (options.x far and options.z near
+// hypotheses, FG_IMPLICIT_PARALLAX_COLUMNS x FG_IMPLICIT_PARALLAX_ROWS tiles
+// at most).
+#define FG_IMPLICIT_PARALLAX_COLUMNS 4u
+#define FG_IMPLICIT_PARALLAX_ROWS 2u
+// A cost no hypothesis has: the partner or the previous frame does not show
+// the content there.
+#define FG_IMPLICIT_NONE 1e4
+// Classes by distance: nearer than FG_IMPLICIT_NEAR meters, the cockpit
+// (FG_RIGID_DEPTH's band); from FG_IMPLICIT_FAR on, the world.
+#define FG_IMPLICIT_NEAR 4.0
+#define FG_IMPLICIT_FAR 30.0
+#define FG_IMPLICIT_CLASS_NEAR 1u
+#define FG_IMPLICIT_CLASS_MID 2u
+#define FG_IMPLICIT_CLASS_FAR 3u
+
+// A view direction (uv of the view fov_current describes) at inverse depth
+// `inverse_depth` (per meter), in the other view of the constants (the stereo
+// partner, or the previous frame: rot*, fov_previous): its uv there. False
+// behind that view.
+bool ImplicitProject(float2 uv, float inverse_depth, out float2 other_uv) {
+    const float3 direction = float3(lerp(g.fov_current.x, g.fov_current.y, uv.x),
+                                    lerp(g.fov_current.z, g.fov_current.w, uv.y), -1.0);
+    const float3 moved = float3(dot(g.rot0.xyz, direction), dot(g.rot1.xyz, direction), dot(g.rot2.xyz, direction)) +
+                         float3(g.rot0.w, g.rot1.w, g.rot2.w) * inverse_depth;
+    other_uv = float2(0.0, 0.0);
+    if (moved.z > -1e-6) {
+        return false;
+    }
+    const float2 tangent = moved.xy / -moved.z;
+    other_uv = float2((tangent.x - g.fov_previous.x) / (g.fov_previous.y - g.fov_previous.x),
+                      (tangent.y - g.fov_previous.z) / (g.fov_previous.w - g.fov_previous.z));
+    return true;
+}
+#endif
+#endif
+
+#if defined(FG_PASS_IMPLICIT_STEREO_COST) && !defined(__spirv__)
+Texture2D<float4> g_luma : register(t0);
+Texture2D<float4> g_luma_partner : register(t1);
+SamplerState g_linear : register(s0);
+RWTexture2D<float4> g_costs : register(u0);
+
+// What a hypothesis costs a cell: how far the partner's luma and its
+// gradient along x, read where the hypothesis puts the cell, lie from the
+// cell's own, each cut off (a few bad texels do not outvote a window) and
+// scaled to its cut-off, the gradient weighing more: it survives the eyes'
+// different shading of one surface.
+#define FG_IMPLICIT_LUMA_LIMIT 0.10
+#define FG_IMPLICIT_GRADIENT_LIMIT 0.06
+#define FG_IMPLICIT_GRADIENT_WEIGHT 0.6
+
+// One thread per texel of the atlas: a cell's cost at four hypotheses (8-bit:
+// 1 means the partner does not show the cell there, real costs stop short of
+// it). size.zw: the partner's cells.
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    const uint2 tile = id.xy / g.size.xy;
+    if (tile.x >= FG_IMPLICIT_STEREO_COLUMNS || tile.y >= FG_IMPLICIT_STEREO_ROWS) {
+        return;
+    }
+    const int2 cell = int2(id.xy - tile * g.size.xy);
+    const int2 last = int2(g.size.xy) - 1;
+    const float own = g_luma.Load(int3(cell, 0)).r;
+    const float own_gradient =
+        cell.x > 0 && cell.x < last.x
+            ? 0.5 * (g_luma.Load(int3(cell + int2(1, 0), 0)).r - g_luma.Load(int3(cell - int2(1, 0), 0)).r)
+            : 0.0;
+    const float2 uv = (float2(cell) + 0.5) / float2(g.size.xy);
+    const float2 partner = float2(g.size.zw);
+    const float2 across = float2(1.0 / partner.x, 0.0);
+    const uint first = (tile.y * FG_IMPLICIT_STEREO_COLUMNS + tile.x) * 4u;
+    float4 costs = float4(1.0, 1.0, 1.0, 1.0);
+    [unroll]
+    for (uint j = 0u; j < 4u; ++j) {
+        float2 partner_uv;
+        const bool front = ImplicitProject(uv, (float(first + j) - 1.0) * g.tuning.x, partner_uv);
+        // The four texels of the read all inside the partner's image.
+        const float2 texel = partner_uv * partner - 0.5;
+        if (front && all(texel >= 0.0) && all(texel < partner - 1.0)) {
+            const float there = g_luma_partner.SampleLevel(g_linear, partner_uv, 0.0).r;
+            const float gradient = 0.5 * (g_luma_partner.SampleLevel(g_linear, partner_uv + across, 0.0).r -
+                                          g_luma_partner.SampleLevel(g_linear, partner_uv - across, 0.0).r);
+            const float cost =
+                (1.0 - FG_IMPLICIT_GRADIENT_WEIGHT) * min(abs(there - own), FG_IMPLICIT_LUMA_LIMIT) / FG_IMPLICIT_LUMA_LIMIT +
+                FG_IMPLICIT_GRADIENT_WEIGHT * min(abs(gradient - own_gradient), FG_IMPLICIT_GRADIENT_LIMIT) /
+                    FG_IMPLICIT_GRADIENT_LIMIT;
+            costs[j] = min(cost, 254.0 / 255.0);
+        }
+    }
+    g_costs[id.xy] = costs;
+}
+#endif
+
+#if defined(FG_PASS_IMPLICIT_STEREO) && !defined(__spirv__)
+Texture2D<float4> g_costs : register(t0);
+Texture2D<float4> g_luma : register(t1);
+RWTexture2D<float4> g_stereo : register(u0);
+
+// The window's taps count by how close their luma is to the cell's own
+// (adaptive support): a window on flat sky beside a canopy frame then does
+// not take the frame's depth.
+#define FG_IMPLICIT_SUPPORT 0.05
+#define FG_IMPLICIT_WINDOW 3
+// The second-best hypothesis is looked for this many steps from the best.
+#define FG_IMPLICIT_EXCLUDE 2
+#define FG_IMPLICIT_CONFIDENCE_FLOOR 0.004
+
+// Each cell's best hypothesis: every hypothesis's cost summed over a 7x7
+// window of the atlas, none where the partner does not show a tap; then the
+// lowest, fitted between its neighbours, and how much lower it is than the
+// best one elsewhere (the confidence). Into u0: the inverse depth (per
+// meter), the confidence (0 where the best lies at either end of the sweep:
+// not bracketed), the cost, and 1 where any hypothesis was seen.
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= g.size.xy)) {
+        return;
+    }
+    const int2 cell = int2(id.xy);
+    const int2 extent = int2(g.size.xy);
+    const int2 last = extent - 1;
+    const float centre = g_luma.Load(int3(cell, 0)).r;
+    float4 sums[FG_IMPLICIT_HYPOTHESES / 4];
+    float4 unseen[FG_IMPLICIT_HYPOTHESES / 4];
+    [unroll]
+    for (int clear = 0; clear < FG_IMPLICIT_HYPOTHESES / 4; ++clear) {
+        sums[clear] = float4(0.0, 0.0, 0.0, 0.0);
+        unseen[clear] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float weights = 0.0;
+    [loop]
+    for (int y = -FG_IMPLICIT_WINDOW; y <= FG_IMPLICIT_WINDOW; ++y) {
+        [loop]
+        for (int x = -FG_IMPLICIT_WINDOW; x <= FG_IMPLICIT_WINDOW; ++x) {
+            const int2 tap = clamp(cell + int2(x, y), int2(0, 0), last);
+            const float weight = exp(-abs(g_luma.Load(int3(tap, 0)).r - centre) / FG_IMPLICIT_SUPPORT);
+            weights += weight;
+            [unroll]
+            for (int slice = 0; slice < FG_IMPLICIT_HYPOTHESES / 4; ++slice) {
+                const int2 tile = int2(slice % int(FG_IMPLICIT_STEREO_COLUMNS), slice / int(FG_IMPLICIT_STEREO_COLUMNS));
+                const float4 costs = g_costs.Load(int3(tile * extent + tap, 0));
+                sums[slice] += weight * costs;
+                unseen[slice] = max(unseen[slice], step(0.999, costs));
+            }
+        }
+    }
+    float cost[FG_IMPLICIT_HYPOTHESES];
+    [unroll]
+    for (int s = 0; s < FG_IMPLICIT_HYPOTHESES / 4; ++s) {
+        const float4 mean = sums[s] / weights;
+        cost[s * 4] = unseen[s].x > 0.5 ? FG_IMPLICIT_NONE : mean.x;
+        cost[s * 4 + 1] = unseen[s].y > 0.5 ? FG_IMPLICIT_NONE : mean.y;
+        cost[s * 4 + 2] = unseen[s].z > 0.5 ? FG_IMPLICIT_NONE : mean.z;
+        cost[s * 4 + 3] = unseen[s].w > 0.5 ? FG_IMPLICIT_NONE : mean.w;
+    }
+    int best = 0;
+    float lowest = cost[0];
+    [loop]
+    for (int k = 1; k < FG_IMPLICIT_HYPOTHESES; ++k) {
+        if (cost[k] < lowest) {
+            lowest = cost[k];
+            best = k;
+        }
+    }
+    float second = FG_IMPLICIT_NONE;
+    [loop]
+    for (int other = 0; other < FG_IMPLICIT_HYPOTHESES; ++other) {
+        if (abs(other - best) > FG_IMPLICIT_EXCLUDE) {
+            second = min(second, cost[other]);
+        }
+    }
+    const bool seen = lowest < 0.5 * FG_IMPLICIT_NONE;
+    float confidence = seen && second < 0.5 * FG_IMPLICIT_NONE ? (second - lowest) / (lowest + FG_IMPLICIT_CONFIDENCE_FLOOR)
+                                                              : 0.0;
+    float offset = 0.0;
+    if (best > 0 && best < FG_IMPLICIT_HYPOTHESES - 1) {
+        const float minus = cost[best - 1];
+        const float plus = cost[best + 1];
+        if (minus < 0.5 * FG_IMPLICIT_NONE && plus < 0.5 * FG_IMPLICIT_NONE) {
+            const float curvature = minus - 2.0 * lowest + plus;
+            offset = curvature > 1e-6 ? clamp(0.5 * (minus - plus) / curvature, -0.5, 0.5) : 0.0;
+        }
+    } else {
+        confidence = 0.0;
+    }
+    g_stereo[id.xy] = float4(max((float(best) + offset - 1.0) * g.tuning.x, 0.0), confidence, min(lowest, 1.0),
+                             seen ? 1.0 : 0.0);
+}
+#endif
+
+#if defined(FG_PASS_IMPLICIT_STEREO_CHECK) && !defined(__spirv__)
+Texture2D<float4> g_stereo : register(t0);
+Texture2D<float4> g_stereo_partner : register(t1);
+RWTexture2D<float4> g_label : register(u0);
+
+// An estimate counts where its best hypothesis is this much better than the
+// best elsewhere, and the partner's own estimate, at the cell this one puts
+// the content in, lies within this many steps of it (occluded content and
+// repeating detail fail one or the other).
+#define FG_IMPLICIT_CONFIDENT 0.9
+#define FG_IMPLICIT_CONSISTENT 1.5
+
+// Into u0: the cell's inverse depth and its class (0: no answer), the
+// confidence. size.zw: the partner's cells.
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= g.size.xy)) {
+        return;
+    }
+    const float4 own = g_stereo.Load(int3(id.xy, 0));
+    const float2 uv = (float2(id.xy) + 0.5) / float2(g.size.xy);
+    bool counted = own.y >= FG_IMPLICIT_CONFIDENT;
+    float2 partner_uv;
+    if (counted && ImplicitProject(uv, own.x, partner_uv)) {
+        const int2 there = int2(round(partner_uv * float2(g.size.zw) - 0.5));
+        counted = all(there >= 0) && all(there < int2(g.size.zw)) &&
+                  abs(g_stereo_partner.Load(int3(there, 0)).x - own.x) <= FG_IMPLICIT_CONSISTENT * g.tuning.x;
+    } else {
+        counted = false;
+    }
+    const uint kind = !counted                        ? 0u
+                      : own.x > 1.0 / FG_IMPLICIT_NEAR ? FG_IMPLICIT_CLASS_NEAR
+                      : own.x <= 1.0 / FG_IMPLICIT_FAR ? FG_IMPLICIT_CLASS_FAR
+                                                       : FG_IMPLICIT_CLASS_MID;
+    g_label[id.xy] = float4(own.x, float(kind), own.y, 0.0);
+}
+#endif
+
+#if (defined(FG_PASS_IMPLICIT_PARALLAX_COST) || defined(FG_PASS_IMPLICIT_FUSE)) && !defined(__spirv__)
+// The parallax sweep's k-th inverse depth: options.x far ones tuning.x apart
+// from 0, then options.z near ones tuning.z apart from tuning.y.
+float ImplicitParallaxInverse(uint k) {
+    return k < g.options.x ? float(k) * g.tuning.x : g.tuning.y + float(k - g.options.x) * g.tuning.z;
+}
+#endif
+
+#if defined(FG_PASS_IMPLICIT_PARALLAX_COST) && !defined(__spirv__)
+Texture2D<float4> g_luma : register(t0);
+Texture2D<float4> g_luma_previous : register(t1);
+SamplerState g_linear : register(s0);
+RWTexture2D<float4> g_costs : register(u0);
+
+// The cost of a hypothesis where the previous frame did not see the read
+// (its luma is negative there: outside its view): above any real one, and
+// still so after the 7x7 mean (a real squared difference stops at 1).
+#define FG_IMPLICIT_UNSEEN 64.0
+
+// One thread per texel of the atlas: a cell's squared luma difference at four
+// hypotheses. The previous luma (t1) is the previous frame with the head's
+// rotation taken out, so content fixed in the application's space at inverse
+// depth q lies q times the head's translation off its place in the newest
+// frame: along (T.x + a T.z, T.y + b T.z) in tangents for a cell at tangents
+// (a, b), T the head's translation in the newest view's axes (rot* turned
+// back: rot*.w is in the previous view's).
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    const uint2 tile = id.xy / g.size.xy;
+    const uint first = (tile.y * FG_IMPLICIT_PARALLAX_COLUMNS + tile.x) * 4u;
+    const uint count = g.options.x + g.options.z;
+    if (tile.x >= FG_IMPLICIT_PARALLAX_COLUMNS || first >= count) {
+        return;
+    }
+    const int2 cell = int2(id.xy - tile * g.size.xy);
+    const float2 extent = float2(g.size.xy);
+    const float own = g_luma.Load(int3(cell, 0)).r;
+    const float2 uv = (float2(cell) + 0.5) / extent;
+    const float2 tangent = float2(lerp(g.fov_current.x, g.fov_current.y, uv.x), lerp(g.fov_current.z, g.fov_current.w, uv.y));
+    const float3 translation = float3(g.rot0.w, g.rot1.w, g.rot2.w);
+    const float3 head = g.rot0.xyz * translation.x + g.rot1.xyz * translation.y + g.rot2.xyz * translation.z;
+    // Cells per unit of inverse depth.
+    const float2 line_step = float2((head.x + tangent.x * head.z) * extent.x / (g.fov_current.y - g.fov_current.x),
+                                    (head.y + tangent.y * head.z) * extent.y / (g.fov_current.w - g.fov_current.z));
+    float4 costs = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll]
+    for (uint j = 0u; j < 4u; ++j) {
+        const float2 read = float2(cell) + ImplicitParallaxInverse(first + j) * line_step;
+        const float2 corner = floor(read);
+        const float2 between = read - corner;
+        float cost = FG_IMPLICIT_UNSEEN;
+        if (first + j < count && all(corner >= 0.0) && all(corner < extent - 1.0)) {
+            // The four texels of the read (bottom left, bottom right, top
+            // right, top left), every one seen by the previous frame.
+            const float4 quad = g_luma_previous.GatherRed(g_linear, (corner + 1.0) / extent);
+            if (all(quad >= 0.0)) {
+                const float there = lerp(lerp(quad.w, quad.z, between.x), lerp(quad.x, quad.y, between.x), between.y);
+                cost = min((own - there) * (own - there), 1.0);
+            }
+        }
+        costs[j] = cost;
+    }
+    g_costs[id.xy] = costs;
+}
+#endif
+
+#if defined(FG_PASS_IMPLICIT_PARALLAX_BOX) && !defined(__spirv__)
+Texture2D<float4> g_costs : register(t0);
+RWTexture2D<float4> g_sums : register(u0);
+
+// The costs' mean over seven cells along each row of a tile (the edge cell
+// repeated past the tile's edge); FG_PASS_IMPLICIT_FUSE takes it down the
+// columns for the 7x7 window.
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    const uint2 tile = id.xy / g.size.xy;
+    if (tile.x >= FG_IMPLICIT_PARALLAX_COLUMNS ||
+        (tile.y * FG_IMPLICIT_PARALLAX_COLUMNS + tile.x) * 4u >= g.options.x + g.options.z) {
+        return;
+    }
+    const int2 origin = int2(tile * g.size.xy);
+    const int2 cell = int2(id.xy) - origin;
+    const int last = int(g.size.x) - 1;
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll]
+    for (int x = -3; x <= 3; ++x) {
+        sum += g_costs.Load(int3(origin + int2(clamp(cell.x + x, 0, last), cell.y), 0));
+    }
+    g_sums[id.xy] = sum / 7.0;
+}
+#endif
+
+#if defined(FG_PASS_IMPLICIT_FUSE) && !defined(__spirv__)
+Texture2D<float4> g_sums : register(t0);
+Texture2D<float4> g_label : register(t1);
+Texture2D<uint> g_before : register(t4);
+RWTexture2D<uint> g_mask : register(u0);
+
+// options.w: which inputs are bound.
+#define FG_IMPLICIT_STEREO 1u
+#define FG_IMPLICIT_PARALLAX 2u
+#define FG_IMPLICIT_HISTORY 4u
+// Parallax labels a cell near where its best near hypothesis (inverse depth
+// from 1/4 m) costs clearly less than its best far one, and far the other way
+// round: by this margin plus this share of the lower cost (RMS luma over the
+// window), the lower cost itself under FG_IMPLICIT_EXPLAINED (the hypothesis
+// explains what the cell shows).
+#define FG_IMPLICIT_MARGIN 0.006
+#define FG_IMPLICIT_SHARE 0.5
+#define FG_IMPLICIT_EXPLAINED 0.03
+// Accumulation. A cell's near votes and far votes are carried from the frame
+// before, read where the head's movement puts content fixed in the
+// application's space at the cell's inverse depth (its own estimate this
+// frame, else the one carried with the votes there, else that of
+// FG_IMPLICIT_NOMINAL meters: a cockpit's usual distance) for the near votes,
+// and content infinitely far (rotation alone) for the far votes. They leak a
+// little each frame, a near or far answer this frame adds one (and clears the
+// other kind: answers hardly ever flip), up to FG_IMPLICIT_VOTES. A cell
+// without an answer this frame is near while it holds two near votes and no
+// far vote, and once near stays so down to one: one cell in eight that has an
+// answer has none the frame after, and the mask must not blink with them.
+#define FG_IMPLICIT_NOMINAL 0.7
+#define FG_IMPLICIT_VOTES 4.0
+#define FG_IMPLICIT_NEAR_LEAK 0.125
+#define FG_IMPLICIT_FAR_LEAK 0.25
+
+bool ImplicitWorse(float cost, float than) {
+    return cost - than > FG_IMPLICIT_MARGIN + FG_IMPLICIT_SHARE * than;
+}
+
+// The frame before's word for the content of the cell at `uv`, were it at
+// `inverse_depth`; 0 where that frame did not show it.
+uint ImplicitBefore(float2 uv, float inverse_depth) {
+    float2 before_uv;
+    uint word = 0u;
+    if (ImplicitProject(uv, inverse_depth, before_uv) && all(before_uv >= 0.0) && all(before_uv < 1.0)) {
+        uint width, height;
+        g_before.GetDimensions(width, height);
+        word = g_before.Load(int3(int2(before_uv * float2(width, height)), 0));
+    }
+    return word;
+}
+
+float ImplicitVotes(uint word, uint shift) {
+    return float((word >> shift) & 63u) / 8.0;
+}
+
+float ImplicitInverse(uint word) {
+    return float(word >> FG_IMPLICIT_INVERSE_SHIFT) / 128.0;
+}
+
+// Each cell (size.xy) of the mask. size.zw: the stereo label's cells (one
+// to 2x2 of the mask's).
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= g.size.xy)) {
+        return;
+    }
+    const int2 cell = int2(id.xy);
+    const int2 extent = int2(g.size.xy);
+    const uint cues = g.options.w;
+
+    // Head parallax: the row sums down the column, the window's RMS for each
+    // hypothesis; the best far and near ones.
+    uint parallax = 0u;
+    float parallax_inverse = 0.0;
+    [branch]
+    if ((cues & FG_IMPLICIT_PARALLAX) != 0u) {
+        const uint count = g.options.x + g.options.z;
+        float far_cost = FG_IMPLICIT_NONE;
+        float near_cost = FG_IMPLICIT_NONE;
+        [loop]
+        for (uint slice = 0u; slice * 4u < count; ++slice) {
+            const int2 origin = int2(slice % FG_IMPLICIT_PARALLAX_COLUMNS, slice / FG_IMPLICIT_PARALLAX_COLUMNS) * extent;
+            float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+            [unroll]
+            for (int y = -3; y <= 3; ++y) {
+                sum += g_sums.Load(int3(origin + int2(cell.x, clamp(cell.y + y, 0, extent.y - 1)), 0));
+            }
+            sum /= 7.0;
+            [unroll]
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint k = slice * 4u + j;
+                if (k < count) {
+                    const float cost = sum[j] > 1.15 ? FG_IMPLICIT_NONE : sqrt(sum[j]);
+                    if (k < g.options.x) {
+                        far_cost = min(far_cost, cost);
+                    } else if (cost < near_cost) {
+                        near_cost = cost;
+                        parallax_inverse = ImplicitParallaxInverse(k);
+                    }
+                }
+            }
+        }
+        // No label where the previous frame did not show the cell's window
+        // at either kind of hypothesis (the view's edge, where the head
+        // moved content in): one kind alone has nothing to be better than.
+        if (far_cost < 0.5 * FG_IMPLICIT_NONE && near_cost < 0.5 * FG_IMPLICIT_NONE) {
+            if (ImplicitWorse(far_cost, near_cost) && near_cost < FG_IMPLICIT_EXPLAINED) {
+                parallax = FG_IMPLICIT_CLASS_NEAR;
+            } else if (ImplicitWorse(near_cost, far_cost) && far_cost < FG_IMPLICIT_EXPLAINED) {
+                parallax = FG_IMPLICIT_CLASS_FAR;
+            }
+        }
+    }
+
+    // Stereo: the label of the coarser cell over this one.
+    uint stereo = 0u;
+    float stereo_inverse = 0.0;
+    [branch]
+    if ((cues & FG_IMPLICIT_STEREO) != 0u) {
+        const float4 label = g_label.Load(int3(min(cell >> 1, int2(g.size.zw) - 1), 0));
+        stereo = uint(label.y + 0.5);
+        stereo_inverse = label.x;
+    }
+
+    // Fused: near where either cue says near and the other does not say
+    // otherwise, far likewise; a contradiction is no answer.
+    const bool says_near = stereo == FG_IMPLICIT_CLASS_NEAR || parallax == FG_IMPLICIT_CLASS_NEAR;
+    const bool says_other = stereo >= FG_IMPLICIT_CLASS_MID || parallax == FG_IMPLICIT_CLASS_FAR;
+    const bool says_far = stereo == FG_IMPLICIT_CLASS_FAR || parallax == FG_IMPLICIT_CLASS_FAR;
+    const uint fused = says_near && !says_other                                    ? FG_IMPLICIT_CLASS_NEAR
+                       : says_far && !says_near                                    ? FG_IMPLICIT_CLASS_FAR
+                       : stereo == FG_IMPLICIT_CLASS_MID && parallax == 0u         ? FG_IMPLICIT_CLASS_MID
+                                                                                   : 0u;
+
+    // The votes carried from the frame before.
+    const float own_inverse = stereo == FG_IMPLICIT_CLASS_NEAR     ? stereo_inverse
+                              : parallax == FG_IMPLICIT_CLASS_NEAR ? parallax_inverse
+                                                                   : 0.0;
+    float near_votes = 0.0;
+    float far_votes = 0.0;
+    float inverse_depth = own_inverse;
+    bool was_near = false;
+    [branch]
+    if ((cues & FG_IMPLICIT_HISTORY) != 0u) {
+        const float2 uv = (float2(cell) + 0.5) / float2(extent);
+        far_votes = ImplicitVotes(ImplicitBefore(uv, 0.0), FG_IMPLICIT_FAR_VOTES_SHIFT);
+        uint word = ImplicitBefore(uv, own_inverse > 0.0 ? own_inverse : 1.0 / FG_IMPLICIT_NOMINAL);
+        if (!(own_inverse > 0.0) && ImplicitVotes(word, FG_IMPLICIT_NEAR_VOTES_SHIFT) > 0.0 && ImplicitInverse(word) > 0.0) {
+            // The cell found there carries its own inverse depth: read
+            // again with it.
+            const uint again = ImplicitBefore(uv, ImplicitInverse(word));
+            if (ImplicitVotes(again, FG_IMPLICIT_NEAR_VOTES_SHIFT) > 0.0) {
+                word = again;
+            }
+        }
+        near_votes = ImplicitVotes(word, FG_IMPLICIT_NEAR_VOTES_SHIFT);
+        was_near = (word & FG_IMPLICIT_NEAR_MASK) != 0u;
+        if (!(own_inverse > 0.0) && near_votes > 0.0) {
+            inverse_depth = ImplicitInverse(word);
+        }
+    }
+    near_votes = max(near_votes - FG_IMPLICIT_NEAR_LEAK, 0.0);
+    far_votes = max(far_votes - FG_IMPLICIT_FAR_LEAK, 0.0);
+    if (fused == FG_IMPLICIT_CLASS_NEAR) {
+        near_votes = min(near_votes + 1.0, FG_IMPLICIT_VOTES);
+        far_votes = 0.0;
+    } else if (fused != 0u) {
+        far_votes = min(far_votes + 1.0, FG_IMPLICIT_VOTES);
+        near_votes = 0.0;
+    }
+    const bool nearby = fused == FG_IMPLICIT_CLASS_NEAR ||
+                        (fused == 0u && far_votes == 0.0 &&
+                         (near_votes >= 2.0 - FG_IMPLICIT_NEAR_LEAK || (was_near && near_votes >= 1.0)));
+    const uint sure = nearby ? clamp(uint(near_votes / FG_IMPLICIT_VOTES * 15.0 + 0.5), 1u, FG_IMPLICIT_NEAR_MASK) : 0u;
+    g_mask[id.xy] = sure | (fused << FG_IMPLICIT_FUSED_SHIFT) | (stereo << FG_IMPLICIT_STEREO_SHIFT) |
+                    (parallax << FG_IMPLICIT_PARALLAX_SHIFT) |
+                    (uint(near_votes * 8.0 + 0.5) << FG_IMPLICIT_NEAR_VOTES_SHIFT) |
+                    (uint(far_votes * 8.0 + 0.5) << FG_IMPLICIT_FAR_VOTES_SHIFT) |
+                    (min(uint(max(near_votes > 0.0 ? inverse_depth : 0.0, 0.0) * 128.0 + 0.5), 1023u)
+                     << FG_IMPLICIT_INVERSE_SHIFT);
+}
 #endif

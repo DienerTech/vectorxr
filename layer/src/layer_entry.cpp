@@ -1,3 +1,4 @@
+#include "depthxr/api_layer_manifests.h"
 #include "depthxr/openxr_layer.h"
 #include "depthxr/openxr_loader_api_layer.h"
 
@@ -6,11 +7,13 @@
 #include "depthxr/spacewarp_probe.h"
 #include "depthxr/vulkan_enable_hooks.h"
 
+#include <functional>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -600,6 +603,15 @@ XrResult XRAPI_CALL DepthxrDestroySpace(XrSpace space) {
     return OpenXrLayer::Instance().DestroySpace(space);
 }
 
+XrResult XRAPI_CALL DepthxrCreateActionSet(XrInstance instance,
+                                           const XrActionSetCreateInfo* info,
+                                           XrActionSet* action_set) {
+    if (XrResult result;
+        ForwardPassThrough<PFN_xrCreateActionSet>(instance, "xrCreateActionSet", result, info, action_set)) {
+        return result;
+    }
+    return OpenXrLayer::Instance().CreateActionSet(instance, info, action_set);
+}
 XrResult XRAPI_CALL DepthxrCreateAction(XrActionSet set, const XrActionCreateInfo* info, XrAction* action) {
     return OpenXrLayer::Instance().CreateAction(set, info, action);
 }
@@ -634,6 +646,18 @@ XrResult XRAPI_CALL DepthxrLocateSpace(XrSpace space,
                                        XrTime time,
                                        XrSpaceLocation* location) {
     return OpenXrLayer::Instance().LocateSpace(space, base_space, time, location);
+}
+
+XrResult XRAPI_CALL DepthxrLocateSpaces(XrSession session,
+                                        const XrSpacesLocateInfo* locate_info,
+                                        XrSpaceLocations* space_locations) {
+    return OpenXrLayer::Instance().LocateSpaces(session, locate_info, space_locations, false);
+}
+
+XrResult XRAPI_CALL DepthxrLocateSpacesKHR(XrSession session,
+                                           const XrSpacesLocateInfoKHR* locate_info,
+                                           XrSpaceLocationsKHR* space_locations) {
+    return OpenXrLayer::Instance().LocateSpaces(session, locate_info, space_locations, true);
 }
 
 XrResult XRAPI_CALL DepthxrLocateViews(XrSession session,
@@ -690,14 +714,18 @@ std::string LayerName(const XrApiLayerNextInfo& info) {
     return std::string(info.layerName, strnlen(info.layerName, XR_MAX_API_LAYER_NAME_SIZE));
 }
 
-// Layers built from mbucchia's layer template (OpenXR Toolkit,
-// Quad-Views-Foveated) call through a null pointer when asked for a function
-// before their own instance exists: VectorXR anywhere above one never probes
-// the runtime's extensions that way, since a forwarding layer between them
-// (OpenKneeboard) passes the probe down to it.
+// Layers built from mbucchia's OpenXR API layer template (OpenXR Toolkit,
+// Quad-Views-Foveated, and community XR_APILAYER_NOVENDOR_* layers including
+// XR_APILAYER_NOVENDOR_OBSMirror) and OFXR-Bridge layers
+// (XR_APILAYER_XRFrameBridge*, XR_APILAYER_OFXR*) can fault or refuse calls
+// when asked for a function before their own instance exists: VectorXR anywhere
+// above one never probes the runtime's extensions that way, since a forwarding
+// layer between them (OpenKneeboard) passes the probe down to it.
 bool LayerBelowNeedsAnInstance(const XrApiLayerNextInfo* next_info) {
     for (const XrApiLayerNextInfo* below = next_info ? next_info->next : nullptr; below; below = below->next) {
-        if (LayerName(*below).starts_with("XR_APILAYER_MBUCCHIA_")) {
+        const std::string name = LayerName(*below);
+        if (name.starts_with("XR_APILAYER_MBUCCHIA_") || name.starts_with("XR_APILAYER_NOVENDOR_") ||
+            name.starts_with("XR_APILAYER_OFXR") || name.starts_with("XR_APILAYER_XRFrameBridge")) {
             return true;
         }
     }
@@ -726,15 +754,112 @@ bool OpenXrToolkitBypasses(const XrInstanceCreateInfo& create_info) {
            bypass != 0;
 }
 
-// Quad-Views-Foveated (its manifest's and DLL's name), above or below
-// VectorXR, as for the Toolkit: support can then tell who does the quad views.
-std::string QuadViewsFoveatedPosition(const XrApiLayerNextInfo* next_info) {
+// Whether a layer that is not below VectorXR is in this process's chain all
+// the same, which puts it above: by its name in the manifests of the enabled
+// implicit layers (with the library its manifest names loaded), in
+// XR_ENABLE_API_LAYERS, or in the layers the application asked for. A
+// layer's DLL can have any name, so `usual_library` (the name its releases
+// ship with) is only the last thing looked for.
+bool LayerEnabledAbove(const XrInstanceCreateInfo* create_info, const std::function<bool(std::string_view)>& matches,
+                       const wchar_t* usual_library) {
+    std::vector<std::string> explicit_names;
+    {
+        wchar_t value[4096];
+        const DWORD length = GetEnvironmentVariableW(L"XR_ENABLE_API_LAYERS", value, static_cast<DWORD>(std::size(value)));
+        if (length > 0 && length < std::size(value)) {
+            std::string narrow;
+            for (DWORD i = 0; i < length; ++i) narrow.push_back(value[i] < 0x80 ? static_cast<char>(value[i]) : '?');
+            explicit_names = depthxr::ExplicitApiLayerNames(narrow);
+        }
+    }
+    for (uint32_t i = 0; create_info && create_info->enabledApiLayerNames && i < create_info->enabledApiLayerCount; ++i) {
+        if (create_info->enabledApiLayerNames[i]) explicit_names.emplace_back(create_info->enabledApiLayerNames[i]);
+    }
+    const auto loaded = [](const std::wstring& library) {
+        HMODULE module = nullptr;
+        return !library.empty() &&
+               GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, library.c_str(), &module) != FALSE;
+    };
+    const auto environment = [](const std::string& variable) {
+        return GetEnvironmentVariableA(variable.c_str(), nullptr, 0) != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    };
+    if (depthxr::ApiLayerEnabled(depthxr::EnumerateImplicitApiLayers(), explicit_names, matches, loaded, environment)) {
+        return true;
+    }
+    return usual_library && GetModuleHandleW(usual_library) != nullptr;
+}
+
+// Quad-Views-Foveated, above or below VectorXR, as for the Toolkit: support
+// can then tell who does the quad views.
+std::string QuadViewsFoveatedPosition(const XrInstanceCreateInfo* create_info, const XrApiLayerNextInfo* next_info) {
+    constexpr std::string_view kName = "XR_APILAYER_MBUCCHIA_quad_views_foveated";
     for (const XrApiLayerNextInfo* below = next_info ? next_info->next : nullptr; below; below = below->next) {
-        if (LayerName(*below) == "XR_APILAYER_MBUCCHIA_quad_views_foveated") {
+        if (LayerName(*below) == kName) {
             return "below";
         }
     }
-    return GetModuleHandleW(L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll") ? "above" : "absent";
+    return LayerEnabledAbove(create_info, [&](std::string_view name) { return name == kName; },
+                             L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll")
+               ? "above"
+               : "absent";
+}
+
+// Whether Quad-Views-Foveated's settings may override a stereo application's
+// field of view (fov_tangent_x / fov_tangent_y), from the files it reads
+// them from: the settings.cfg beside its DLL, then the one in its folder
+// under %LOCALAPPDATA%. Only read, never written. True when either cannot
+// be judged.
+bool QuadViewsFoveatedMayOverrideFov() {
+    constexpr std::string_view kName = "XR_APILAYER_MBUCCHIA_quad_views_foveated";
+    // Its DLL: the one its enabled manifest names, else the usual name.
+    std::filesystem::path library;
+    for (const depthxr::ImplicitApiLayer& layer : depthxr::EnumerateImplicitApiLayers()) {
+        HMODULE module = nullptr;
+        if (layer.manifest.name == kName && !layer.library.empty() &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, layer.library.c_str(), &module)) {
+            library = layer.library;
+            break;
+        }
+    }
+    if (library.empty()) {
+        wchar_t path[MAX_PATH * 4];
+        const HMODULE module = GetModuleHandleW(L"XR_APILAYER_MBUCCHIA_quad_views_foveated.dll");
+        const DWORD length = module ? GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) : 0;
+        if (length == 0 || length >= std::size(path)) {
+            return true;
+        }
+        library = std::wstring(path, length);
+    }
+    wchar_t local_app_data[MAX_PATH * 4];
+    const DWORD local_length =
+        GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, static_cast<DWORD>(std::size(local_app_data)));
+    if (local_length == 0 || local_length >= std::size(local_app_data)) {
+        return true;
+    }
+    const std::filesystem::path files[] = {
+        library.parent_path() / L"settings.cfg",
+        std::filesystem::path(std::wstring(local_app_data, local_length)) / L"Quad-Views-Foveated" / L"settings.cfg"};
+    for (const std::filesystem::path& file : files) {
+        if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                continue; // it finds none there either
+            }
+            return true;
+        }
+        std::ifstream stream(file, std::ios::binary);
+        if (!stream) {
+            return true;
+        }
+        constexpr std::size_t kLargest = 1024 * 1024;
+        std::string text(kLargest + 1, '\0');
+        stream.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<std::size_t>(stream.gcount()));
+        if (text.size() > kLargest || depthxr::QuadViewsFoveatedSettingsOverrideFov(text)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Cheeky Foveated DLSS's OpenXR layer (its manifest's and DLL's name), above
@@ -749,6 +874,36 @@ std::string CheekyFoveatedDlssLayerPosition(const XrApiLayerNextInfo* next_info)
         }
     }
     return GetModuleHandleW(L"CheekyOpenXRLayer.dll") ? "above" : "absent";
+}
+
+bool IsOfxrBridgeLayerName(std::string_view name) {
+    return name.starts_with("XR_APILAYER_XRFrameBridge") || name.starts_with("XR_APILAYER_OFXR");
+}
+
+std::string OfxrBridgeLayerPosition(const XrInstanceCreateInfo* create_info, const XrApiLayerNextInfo* next_info,
+                                    std::string& matched_name) {
+    matched_name.clear();
+    for (const XrApiLayerNextInfo* below = next_info ? next_info->next : nullptr; below; below = below->next) {
+        const std::string name = LayerName(*below);
+        if (IsOfxrBridgeLayerName(name)) {
+            matched_name = name;
+            return "below";
+        }
+    }
+    if (LayerEnabledAbove(
+            create_info,
+            [&](std::string_view name) {
+                if (IsOfxrBridgeLayerName(name)) {
+                    if (matched_name.empty()) matched_name = std::string(name);
+                    return true;
+                }
+                return false;
+            },
+            nullptr)) {
+        if (matched_name.empty()) matched_name = "OFXR-Bridge";
+        return "above";
+    }
+    return "absent";
 }
 
 // Cheeky's in-game DLSS integration (standalone dxgi.dll/version.dll proxy,
@@ -783,6 +938,23 @@ std::string OpenXrToolkitPosition(const XrInstanceCreateInfo& create_info, const
         return "absent";
     }
     return OpenXrToolkitBypasses(create_info) ? "above-bypassed" : "above";
+}
+
+// mledour's OpenXR-Layer-crop-fov (XR_APILAYER_MLEDOUR_fov_crop), which
+// changes the FOV and the recommended view sizes itself: Performance Crop
+// stays off beside it. Above VectorXR it is not in the chain VectorXR is
+// handed: it is found by its layer name among the enabled layers' manifests
+// (LayerEnabledAbove), whatever its DLL is called.
+std::string FovCropLayerPosition(const XrInstanceCreateInfo* create_info, const XrApiLayerNextInfo* next_info) {
+    for (const XrApiLayerNextInfo* below = next_info ? next_info->next : nullptr; below; below = below->next) {
+        if (depthxr::IsFovCropLayerName(LayerName(*below))) {
+            return "below";
+        }
+    }
+    return LayerEnabledAbove(create_info, [](std::string_view name) { return depthxr::IsFovCropLayerName(name); },
+                             L"XR_APILAYER_MLEDOUR_fov_crop.dll")
+               ? "above"
+               : "absent";
 }
 
 RuntimeExtensionScan ScanRuntimeInstanceExtensions(const XrApiLayerNextInfo* next_info) {
@@ -943,6 +1115,10 @@ static XrResult XRAPI_CALL LayerGetInstanceProcAddr(XrInstance instance, const c
         return XR_ERROR_HANDLE_INVALID;
     }
     // Track application gaze independently of VectorXR's Quadviews feature.
+    if (requested == "xrCreateActionSet") {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrCreateActionSet);
+        return XR_SUCCESS;
+    }
     if (requested == "xrCreateAction") {
         *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrCreateAction);
         return XR_SUCCESS;
@@ -1082,6 +1258,14 @@ static XrResult XRAPI_CALL LayerGetInstanceProcAddr(XrInstance instance, const c
         *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrLocateSpace);
         return XR_SUCCESS;
     }
+    if (requested == "xrLocateSpaces" && depthxr::OpenXrLayer::Instance().HasLocateSpaces()) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrLocateSpaces);
+        return XR_SUCCESS;
+    }
+    if (requested == "xrLocateSpacesKHR" && depthxr::OpenXrLayer::Instance().HasLocateSpacesKhr()) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrLocateSpacesKHR);
+        return XR_SUCCESS;
+    }
     if (requested == "xrPollEvent") {
         *function = reinterpret_cast<PFN_xrVoidFunction>(depthxr::DepthxrPollEvent);
         return XR_SUCCESS;
@@ -1165,13 +1349,16 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         strnlen(instance_create_info->applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE));
     if (OpenXrLayer::RetiredInstance retired;
         !OpenXrLayer::Instance().CanCreateInstance() &&
-        OpenXrLayer::Instance().RetireIdleInstance(application_name, &retired)) {
-        // A probe instance kept alive above (see PassThroughInstance): it
-        // passes through from here, and this instance is VectorXR's.
-        PassThroughInstance pass_through;
-        pass_through.next_get_instance_proc_addr = retired.next_get_instance_proc_addr;
-        pass_through.next_destroy_instance = retired.next_destroy_instance;
-        RememberPassThroughInstance(retired.instance, pass_through);
+        OpenXrLayer::Instance().RetireIdleInstance(
+            application_name, &retired, [&](const OpenXrLayer::RetiredInstance& info) {
+                // Register pass-through before EndInstance drops the active instance so
+                // concurrent lookups on the retired handle never observe a gap.
+                PassThroughInstance pass_through;
+                pass_through.next_get_instance_proc_addr = info.next_get_instance_proc_addr;
+                pass_through.next_destroy_instance = info.next_destroy_instance;
+                RememberPassThroughInstance(info.instance, pass_through);
+            })) {
+        // Retired probe instance now passes through; this instance becomes VectorXR's.
     }
     if (!OpenXrLayer::Instance().CanCreateInstance()) {
         // A second instance while VectorXR's can have a session: straight
@@ -1193,8 +1380,6 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         return result;
     }
 
-    OpenXrLayer::Instance().SetNextProcAddr(next_info->nextGetInstanceProcAddr);
-
     XrApiLayerCreateInfo chain_info = *layer_info;
     chain_info.nextInfo = next_info->next;
 
@@ -1209,9 +1394,22 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         diagnostics.layers_below += std::string(below->layerName, strnlen(below->layerName, XR_MAX_API_LAYER_NAME_SIZE));
     }
     diagnostics.openxr_toolkit = OpenXrToolkitPosition(*instance_create_info, next_info);
-    diagnostics.quad_views_foveated = QuadViewsFoveatedPosition(next_info);
+    diagnostics.quad_views_foveated = QuadViewsFoveatedPosition(instance_create_info, next_info);
+    diagnostics.fov_crop_layer = FovCropLayerPosition(instance_create_info, next_info);
     diagnostics.cheeky_layer = CheekyFoveatedDlssLayerPosition(next_info);
+    diagnostics.ofxr_bridge_layer = OfxrBridgeLayerPosition(instance_create_info, next_info, diagnostics.ofxr_bridge_name);
     diagnostics.cheeky_modules = CheekyFoveatedDlssModules();
+    constexpr const char* d3d11_extension = "XR_KHR_D3D11_enable";
+    constexpr const char* d3d12_extension = "XR_KHR_D3D12_enable";
+    diagnostics.app_requested_d3d11 = ApplicationRequestedExtension(instance_create_info, d3d11_extension);
+    const bool app_requested_d3d12 = ApplicationRequestedExtension(instance_create_info, d3d12_extension);
+    const bool app_requested_vulkan =
+        ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable") ||
+        ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable2");
+    // Decide from the application's extensions, before a Frame Generation
+    // bridge can add D3D12. A Vulkan-only instance needs a native provider.
+    const bool direct3d = diagnostics.app_requested_d3d11 || app_requested_d3d12;
+    const bool native_only = app_requested_vulkan && !direct3d;
     diagnostics.app_requested_quad_views =
         ApplicationRequestedExtension(instance_create_info, XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
     diagnostics.app_requested_varjo_foveated_rendering =
@@ -1224,11 +1422,21 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     // profile still decides whether scaling/sharpening modifications are applied,
     // but disabling Quadviews must never disable an application's native path.
     const bool app_requested_layer_owned_quadviews =
-        diagnostics.app_requested_quad_views || diagnostics.app_requested_varjo_foveated_rendering;
+        !native_only &&
+        (diagnostics.app_requested_quad_views || diagnostics.app_requested_varjo_foveated_rendering);
+    const bool app_uses_openxr_1_1 =
+        instance_create_info->applicationInfo.apiVersion >= XR_MAKE_VERSION(1, 1, 0);
+    const bool app_can_use_core_foveated_inset =
+        app_uses_openxr_1_1 && direct3d &&
+        OpenXrLayer::Instance().IsVarjoCompatibleQuadviewsEligible();
+    const bool consider_quadviews_eye_gaze =
+        app_requested_layer_owned_quadviews || app_can_use_core_foveated_inset;
     RuntimeExtensionScan extension_scan;
-    bool forward_varjo_quad_extensions = false;
+    bool forward_varjo_quad_views = native_only && diagnostics.app_requested_quad_views;
+    bool forward_varjo_foveated = native_only && diagnostics.app_requested_varjo_foveated_rendering;
+    bool speculative_varjo_quad_extensions = false;
     bool suite_enabled = true;
-    if (app_requested_layer_owned_quadviews) {
+    if (consider_quadviews_eye_gaze) {
         diagnostics.varjo_compatible_eligible = OpenXrLayer::Instance().IsVarjoCompatibleQuadviewsEligible();
         suite_enabled = OpenXrLayer::Instance().IsSuiteEnabled();
 
@@ -1253,21 +1461,41 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         }
         diagnostics.pre_instance_extensions = std::move(joined_extensions);
 
-        // The manifest identity is a fallback for Varjo, whose pre-instance
-        // extension probe can return false negatives. Other runtimes forward
-        // only when they advertise every native extension the app requested.
         std::string active_runtime_path;
         diagnostics.active_runtime_is_varjo = ActiveOpenXrRuntimeIsVarjo(active_runtime_path);
         diagnostics.active_runtime_path = std::move(active_runtime_path);
 
-        const bool runtime_supports_requested_native_extensions =
-            (!diagnostics.app_requested_quad_views || diagnostics.runtime_advertises_varjo_quad) &&
-            (!diagnostics.app_requested_varjo_foveated_rendering ||
-             diagnostics.runtime_advertises_varjo_foveated);
-        forward_varjo_quad_extensions =
-            diagnostics.active_runtime_is_varjo || runtime_supports_requested_native_extensions;
+        if (app_requested_layer_owned_quadviews) {
+            // The manifest identity is a fallback for Varjo, whose pre-instance
+            // extension probe can return false negatives. When the pre-instance
+            // probe could not complete (for example because a layer below such as
+            // OBS Mirror or OpenXR Toolkit requires an instance first), treat
+            // support as unknown rather than absent: pass requested XR_VARJO_*
+            // extensions through verbatim and strip them only if the runtime
+            // refuses them on retry.
+            if (diagnostics.active_runtime_is_varjo) {
+                forward_varjo_quad_views = diagnostics.app_requested_quad_views;
+                forward_varjo_foveated = diagnostics.app_requested_varjo_foveated_rendering;
+            } else if (!extension_scan.complete) {
+                forward_varjo_quad_views = diagnostics.app_requested_quad_views;
+                forward_varjo_foveated = diagnostics.app_requested_varjo_foveated_rendering;
+                speculative_varjo_quad_extensions = forward_varjo_quad_views || forward_varjo_foveated;
+            } else {
+                forward_varjo_quad_views =
+                    diagnostics.app_requested_quad_views && diagnostics.runtime_advertises_varjo_quad;
+                forward_varjo_foveated =
+                    diagnostics.app_requested_varjo_foveated_rendering && diagnostics.runtime_advertises_varjo_foveated;
+            }
+        }
     }
-    diagnostics.varjo_compatible_quad_forwarded = forward_varjo_quad_extensions;
+    // Pimax OpenXR offers foveated rendering on a stereo-only runtime. Preserve
+    // that extension, but when the game requested quad views it is the quad
+    // extension that decides who supplies them and whether we need eye gaze.
+    const auto uses_native_quadviews = [&](bool quad, bool foveated) {
+        return diagnostics.app_requested_quad_views ? quad : foveated;
+    };
+    diagnostics.varjo_compatible_quad_forwarded =
+        uses_native_quadviews(forward_varjo_quad_views, forward_varjo_foveated);
 
     // The space-warp probe (spacewarp_probe.h): its manifests advertise the
     // extensions on a runtime without them, so the layer keeps them from such
@@ -1305,9 +1533,13 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         if (!extension_name) {
             continue;
         }
-        // Keep the layer-owned Varjo extensions in the downstream list only when we
-        // are forwarding them for Varjo compatible quadviews; otherwise strip as usual.
-        if (IsLayerOwnedExtension(extension_name) && !forward_varjo_quad_extensions) {
+        // Keep each layer-owned Varjo extension independently when forwarding
+        // it for native/downstream quad views; otherwise strip as usual.
+        if (std::string_view(extension_name) == XR_VARJO_QUAD_VIEWS_EXTENSION_NAME && !forward_varjo_quad_views) {
+            continue;
+        }
+        if (std::string_view(extension_name) == XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME &&
+            !forward_varjo_foveated) {
             continue;
         }
         if ((diagnostics.fb_space_warp_owned && std::string_view(extension_name) == XR_FB_SPACE_WARP_EXTENSION_NAME) ||
@@ -1318,7 +1550,7 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         base_downstream_extensions.push_back(extension_name);
     }
 
-    if (app_requested_layer_owned_quadviews) {
+    if (consider_quadviews_eye_gaze) {
         diagnostics.eye_gaze_probe_state = ClassifyEyeGazeProbe(
             extension_scan.complete,
             extension_scan.Contains(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME));
@@ -1363,9 +1595,15 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     // list cannot be trusted: such scans sometimes come back empty), ahead of
     // the layer's other additions, and it never makes the application's
     // instance fail (see the retry below).
-    constexpr const char* d3d11_extension = "XR_KHR_D3D11_enable";
-    constexpr const char* d3d12_extension = "XR_KHR_D3D12_enable";
-    diagnostics.app_requested_d3d11 = ApplicationRequestedExtension(instance_create_info, d3d11_extension);
+    // Quad-Views-Foveated below VectorXR changes a Direct3D 11 stereo
+    // application's views only through its field-of-view override.
+    if (diagnostics.quad_views_foveated == "below" && diagnostics.app_requested_d3d11) {
+        try {
+            diagnostics.quad_views_foveated_fov_override = QuadViewsFoveatedMayOverrideFov();
+        } catch (...) {
+            diagnostics.quad_views_foveated_fov_override = true;
+        }
+    }
     diagnostics.vulkan_enable1_requested = ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable");
     diagnostics.vulkan_enable_version =
         ApplicationRequestedExtension(instance_create_info, "XR_KHR_vulkan_enable2") ? 2
@@ -1376,12 +1614,14 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
                                           : diagnostics.vulkan_enable_version == 2 ? "XR_KHR_vulkan_enable2"
                                           : diagnostics.vulkan_enable_version == 1 ? "XR_KHR_vulkan_enable"
                                                                                    : nullptr;
+    const char* const app_graphics_extension =
+        bridged_extension ? bridged_extension : (app_requested_d3d12 ? d3d12_extension : nullptr);
+    RuntimeExtensionScan d3d12_scan;
     if (bridged_extension && !ExtensionListContains(first_downstream_extensions, d3d12_extension) &&
         (diagnostics.app_requested_d3d11 ? OpenXrLayer::Instance().WantsD3D11Bridge()
                                          : OpenXrLayer::Instance().WantsVulkanBridge())) {
         diagnostics.d3d12_wanted = true;
-        const RuntimeExtensionScan d3d12_scan =
-            extension_scan.ran ? extension_scan : ScanRuntimeInstanceExtensions(next_info);
+        d3d12_scan = extension_scan.ran ? extension_scan : ScanRuntimeInstanceExtensions(next_info);
         // A scan is trusted when it lists the extension the application enabled.
         diagnostics.d3d12_scan_trusted = d3d12_scan.complete && d3d12_scan.Contains(bridged_extension);
         if (!diagnostics.d3d12_scan_trusted || d3d12_scan.Contains(d3d12_extension)) {
@@ -1392,8 +1632,8 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     diagnostics.eye_gaze_probe_known_unreliable =
         IsEyeGazeExtensionProbeKnownUnreliable(diagnostics.active_runtime_path);
     const EyeGazeRequestDecision eye_gaze_request = DecideEyeGazeExtensionRequest({
-        app_requested_layer_owned_quadviews,
-        forward_varjo_quad_extensions,
+        consider_quadviews_eye_gaze,
+        diagnostics.varjo_compatible_quad_forwarded,
         ExtensionListContains(first_downstream_extensions, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME),
         diagnostics.eye_gaze_probe_state,
         diagnostics.eye_gaze_probe_structurally_unreliable,
@@ -1407,10 +1647,13 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     }
     constexpr const char* turbo_clock_extension = "XR_KHR_win32_convert_performance_counter_time";
     bool injected_turbo_clock = false;
+    RuntimeExtensionScan clock_scan;
     if (OpenXrLayer::Instance().WantsTurboClockConversion() &&
         !ExtensionListContains(first_downstream_extensions, turbo_clock_extension)) {
-        const auto clock_scan = ScanRuntimeInstanceExtensions(next_info);
-        if (clock_scan.Contains(turbo_clock_extension)) {
+        clock_scan = extension_scan.ran ? extension_scan
+                   : d3d12_scan.ran     ? d3d12_scan
+                                        : ScanRuntimeInstanceExtensions(next_info);
+        if (!clock_scan.complete || clock_scan.Contains(turbo_clock_extension)) {
             first_downstream_extensions.push_back(turbo_clock_extension);
             injected_turbo_clock = true;
         }
@@ -1435,7 +1678,40 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     };
     const std::vector<const char*>* successful_downstream_extensions = &first_downstream_extensions;
     std::vector<std::vector<const char*>> retries;
+    EyeGazeRequestDecision fallback_eye_gaze_request = eye_gaze_request;
+    bool retry_injected_eye_gaze = false;
     if (refused_extension(result)) {
+        // If a complete, trusted pre-instance scan already proved that an
+        // app-required extension is missing from the runtime, removing
+        // VectorXR's optional additions cannot succeed and retrying
+        // nextCreateApiLayerInstance risks calling into a lower layer DLL that
+        // unloaded on create failure (2.28). Require a non-empty scan that
+        // corroborates the application's graphics extension so unreliable empty
+        // runtime scans still allow optional-addition retries.
+        const RuntimeExtensionScan& retry_scan =
+            extension_scan.complete ? extension_scan : (d3d12_scan.complete ? d3d12_scan : clock_scan);
+        const bool retry_scan_trusted =
+            retry_scan.complete && !retry_scan.names.empty() &&
+            (!app_graphics_extension || retry_scan.Contains(app_graphics_extension));
+        bool app_extension_known_missing = false;
+        if (retry_scan_trusted) {
+            for (uint32_t i = 0; i < instance_create_info->enabledExtensionCount; ++i) {
+                const char* extension_name = instance_create_info->enabledExtensionNames[i];
+                if (!extension_name) {
+                    continue;
+                }
+                if (speculative_varjo_quad_extensions && IsLayerOwnedExtension(extension_name)) {
+                    continue;
+                }
+                if (!ExtensionListContains(first_downstream_extensions, extension_name)) {
+                    continue;
+                }
+                if (!retry_scan.Contains(extension_name)) {
+                    app_extension_known_missing = true;
+                    break;
+                }
+            }
+        }
         std::vector<const char*> additions;
         if (diagnostics.layer_injected_d3d12) {
             additions.push_back(d3d12_extension);
@@ -1446,7 +1722,62 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         if (injected_turbo_clock) {
             additions.push_back(turbo_clock_extension);
         }
-        retries = InstanceExtensionRetries(first_downstream_extensions, additions);
+        if (!app_extension_known_missing) {
+            retries = InstanceExtensionRetries(first_downstream_extensions, additions);
+        }
+        if (!app_extension_known_missing && speculative_varjo_quad_extensions) {
+            if (forward_varjo_quad_views && forward_varjo_foveated) {
+                // If the runtime supports XR_VARJO_quad_views without
+                // XR_VARJO_foveated_rendering, keep XR_VARJO_quad_views before
+                // falling back to stripping both.
+                std::vector<const char*> without_foveated;
+                without_foveated.reserve(first_downstream_extensions.size());
+                for (const char* extension_name : first_downstream_extensions) {
+                    if (extension_name &&
+                        std::string_view(extension_name) == XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME) {
+                        continue;
+                    }
+                    without_foveated.push_back(extension_name);
+                }
+                retries.push_back(without_foveated);
+                std::vector<std::vector<const char*>> quad_only_retries =
+                    InstanceExtensionRetries(without_foveated, additions);
+                retries.insert(retries.end(), std::make_move_iterator(quad_only_retries.begin()),
+                               std::make_move_iterator(quad_only_retries.end()));
+            }
+            // The runtime (or a layer below) may not support XR_VARJO_* even
+            // though pre-instance probing was skipped. Retry with those
+            // layer-owned extensions stripped while keeping layer additions.
+            std::vector<const char*> without_varjo;
+            without_varjo.reserve(first_downstream_extensions.size() + 1);
+            for (const char* extension_name : first_downstream_extensions) {
+                if (IsLayerOwnedExtension(extension_name)) {
+                    continue;
+                }
+                without_varjo.push_back(extension_name);
+            }
+            std::vector<const char*> without_varjo_additions = additions;
+            fallback_eye_gaze_request = DecideEyeGazeExtensionRequest({
+                consider_quadviews_eye_gaze,
+                false,
+                ExtensionListContains(without_varjo, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME),
+                diagnostics.eye_gaze_probe_state,
+                diagnostics.eye_gaze_probe_structurally_unreliable,
+                diagnostics.eye_gaze_probe_known_unreliable,
+                suite_enabled,
+            });
+            if (fallback_eye_gaze_request.inject_extension &&
+                !ExtensionListContains(without_varjo, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
+                without_varjo.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+                without_varjo_additions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+                retry_injected_eye_gaze = true;
+            }
+            retries.push_back(without_varjo);
+            std::vector<std::vector<const char*>> stripped_retries =
+                InstanceExtensionRetries(without_varjo, without_varjo_additions);
+            retries.insert(retries.end(), std::make_move_iterator(stripped_retries.begin()),
+                           std::make_move_iterator(stripped_retries.end()));
+        }
     }
     for (const std::vector<const char*>& retry : retries) {
         *instance = XR_NULL_HANDLE;
@@ -1461,6 +1792,15 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
         }
     }
     if (!retries.empty()) {
+        if (speculative_varjo_quad_extensions) {
+            diagnostics.varjo_compatible_quad_forwarded = uses_native_quadviews(
+                ExtensionListContains(*successful_downstream_extensions, XR_VARJO_QUAD_VIEWS_EXTENSION_NAME),
+                ExtensionListContains(*successful_downstream_extensions, XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME));
+            if (!diagnostics.varjo_compatible_quad_forwarded && retry_injected_eye_gaze) {
+                diagnostics.eye_gaze_request_reason = fallback_eye_gaze_request.reason;
+                diagnostics.layer_injected_eye_gaze_request = true;
+            }
+        }
         if (diagnostics.layer_injected_d3d12 &&
             !ExtensionListContains(*successful_downstream_extensions, d3d12_extension)) {
             diagnostics.retried_without_d3d12 = true;
@@ -1515,7 +1855,8 @@ XrResult XRAPI_CALL xrCreateApiLayerInstance(const XrInstanceCreateInfo* instanc
     XrResult created = XR_ERROR_RUNTIME_FAILURE;
     try {
         created = OpenXrLayer::Instance().OnInstanceCreated(
-            instance_create_info, *instance, eye_gaze_extension_enabled, diagnostics);
+            instance_create_info, *instance, next_info->nextGetInstanceProcAddr, eye_gaze_extension_enabled,
+            diagnostics);
     } catch (...) {
         created = XR_ERROR_RUNTIME_FAILURE;
     }

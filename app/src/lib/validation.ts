@@ -1,5 +1,5 @@
 import { formatList, t } from '../i18n/index.ts'
-import type { CoreConfig, DepthXRProfileConfig, DepthXRSettings, FrameGenProfileConfig, FrameGenSettings, InputBinding, MirrorProfileConfig, MirrorSettings, PivotViewControls, PivotXRProfileConfig, PivotXRSettings, QuadViewsProfileConfig, QuadViewsSettings, RegisteredApplication, VectorXRConfig } from './model'
+import type { CoreConfig, CropProfileConfig, CropSettings, DepthXRProfileConfig, DepthXRSettings, FrameGenProfileConfig, FrameGenSettings, ImageProfileConfig, ImageSettings, InputBinding, MirrorProfileConfig, MirrorSettings, PivotViewControls, PivotXRProfileConfig, PivotXRSettings, QuadViewsProfileConfig, QuadViewsSettings, RegisteredApplication, VectorXRConfig } from './model'
 
 // Runtime value imports from './model' are avoided so node:test can load this
 // module directly; keep these lists in sync with model.ts.
@@ -7,6 +7,8 @@ const osdBodyRowNames = ['graph', 'performance', 'turbo', 'framegen', 'pivot', '
 const screenshotEyeNames = ['both', 'left', 'right']
 // A drive path (D:\Shots) or a network share (\\server\share\Shots).
 const absoluteWindowsFolderPattern = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/<>:"|?*]+\\[^\\/<>:"|?*]+)[^<>:"|?*]*$/
+const cropFillStyleNames = ['helmet', 'visor', 'halo', 'color', 'image']
+const cropFillFitNames = ['stretch', 'cover', 'contain']
 const frameGenSynthesisModeNames = ['interpolate', 'extrapolate']
 const frameGenFlowQualityNames = ['performance', 'balanced', 'quality']
 const frameGenMotionEstimationNames = ['shader', 'hardware']
@@ -353,6 +355,70 @@ function validateQuadViewsSettings(prefix: string, settings: QuadViewsSettings):
   return errors
 }
 
+// Performance Crop: each edge is a percentage of the eye image, 0-40.
+function validateCropSettings(prefix: string, settings: CropSettings): string[] {
+  const errors: string[] = []
+  for (const name of ['top', 'bottom', 'outer', 'inner'] as const) {
+    const value = settings[name]
+    if (!Number.isFinite(value) || value < 0 || value > 40) {
+      errors.push(between(prefix + name, 0, 40))
+    }
+  }
+  if (typeof settings.linked !== 'boolean') {
+    errors.push(t('validation.field.boolean', { field: prefix + 'linked' }))
+  }
+  errors.push(...validateCropFillSettings(prefix + 'fill', settings.fill))
+  return errors
+}
+
+// The crop's fill: the layer rejects the whole file for a number out of
+// range, an unknown style or fit, or a tint that is not # and six hex digits.
+// A chosen picture is a PNG's full path.
+function validateCropFillSettings(field: string, fill: CropSettings['fill']): string[] {
+  if (typeof fill !== 'object' || fill === null) {
+    return [required(field)]
+  }
+  const errors: string[] = []
+  const prefix = field + '.'
+  if (typeof fill.enabled !== 'boolean') {
+    errors.push(t('validation.field.boolean', { field: prefix + 'enabled' }))
+  }
+  if (!cropFillStyleNames.includes(fill.style)) {
+    errors.push(t('validation.cropFill.style', { field: prefix + 'style' }))
+  }
+  if (typeof fill.tint !== 'string' || !/^#[0-9a-f]{6}$/i.test(fill.tint)) {
+    errors.push(t('validation.cropFill.tint', { field: prefix + 'tint' }))
+  }
+  for (const [name, max] of [['opacity', 100], ['brightness', 200], ['softness', 100], ['rounding', 100]] as const) {
+    const value = fill[name]
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
+      errors.push(between(prefix + name, 0, max))
+    }
+  }
+  if (typeof fill.imagePath !== 'string' ||
+      (fill.imagePath !== '' && !(absoluteWindowsFolderPattern.test(fill.imagePath) && /\.png$/i.test(fill.imagePath)))) {
+    errors.push(t('validation.cropFill.imagePath', { field: prefix + 'imagePath' }))
+  }
+  if (!cropFillFitNames.includes(fill.imageFit)) {
+    errors.push(t('validation.cropFill.fit', { field: prefix + 'imageFit' }))
+  }
+  return errors
+}
+
+// Sharpening & Color: every value is 0-100; the layer rejects the file otherwise.
+const imageSettingNames = ['sharpness', 'brightness', 'contrast', 'saturation', 'gainRed', 'gainGreen', 'gainBlue'] as const
+
+function validateImageSettings(prefix: string, settings: ImageSettings): string[] {
+  const errors: string[] = []
+  for (const name of imageSettingNames) {
+    const value = settings[name]
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      errors.push(between(prefix + name, 0, 100))
+    }
+  }
+  return errors
+}
+
 // Stabilized mirror window: the layer rejects the file when a number is out of
 // range or the eye or aspect is not one it knows.
 const mirrorNumberRanges = [
@@ -648,6 +714,96 @@ function validateFrameGenProfileConflicts(profiles: FrameGenProfileConfig[]): st
   return errors
 }
 
+function validateCropProfile(profile: CropProfileConfig, index: number, applicationIds: Set<string>): string[] {
+  const errors: string[] = []
+  const prefix = `modules.crop.profiles[${index}].`
+
+  if (!profile.name.trim()) {
+    errors.push(required(prefix + 'name'))
+  }
+
+  const seenProfileApplicationIds = new Set<string>()
+  for (const applicationId of profile.applicationIds) {
+    if (!applicationIds.has(applicationId)) {
+      errors.push(t('validation.applications.unknownApplication', { field: prefix + 'applicationIds', application: applicationId }))
+    }
+    if (seenProfileApplicationIds.has(applicationId)) {
+      errors.push(t('validation.field.duplicates', { field: prefix + 'applicationIds', value: applicationId }))
+    }
+    seenProfileApplicationIds.add(applicationId)
+  }
+
+  errors.push(...validateCropSettings(prefix + 'settings.', profile.settings))
+  return errors
+}
+
+function validateCropProfileConflicts(profiles: CropProfileConfig[]): string[] {
+  const errors: string[] = []
+  const firstProfileByApplication = new Map<string, number>()
+
+  profiles.forEach((profile, index) => {
+    if (!profile.enabled) {
+      return
+    }
+
+    for (const applicationId of profile.applicationIds) {
+      const firstIndex = firstProfileByApplication.get(applicationId)
+      if (firstIndex !== undefined) {
+        errors.push(profileConflict(`modules.crop.profiles[${index}]`, firstIndex, applicationId))
+      } else {
+        firstProfileByApplication.set(applicationId, index)
+      }
+    }
+  })
+
+  return errors
+}
+
+function validateImageProfile(profile: ImageProfileConfig, index: number, applicationIds: Set<string>): string[] {
+  const errors: string[] = []
+  const prefix = `modules.image.profiles[${index}].`
+
+  if (!profile.name.trim()) {
+    errors.push(required(prefix + 'name'))
+  }
+
+  const seenProfileApplicationIds = new Set<string>()
+  for (const applicationId of profile.applicationIds) {
+    if (!applicationIds.has(applicationId)) {
+      errors.push(t('validation.applications.unknownApplication', { field: prefix + 'applicationIds', application: applicationId }))
+    }
+    if (seenProfileApplicationIds.has(applicationId)) {
+      errors.push(t('validation.field.duplicates', { field: prefix + 'applicationIds', value: applicationId }))
+    }
+    seenProfileApplicationIds.add(applicationId)
+  }
+
+  errors.push(...validateImageSettings(prefix + 'settings.', profile.settings))
+  return errors
+}
+
+function validateImageProfileConflicts(profiles: ImageProfileConfig[]): string[] {
+  const errors: string[] = []
+  const firstProfileByApplication = new Map<string, number>()
+
+  profiles.forEach((profile, index) => {
+    if (!profile.enabled) {
+      return
+    }
+
+    for (const applicationId of profile.applicationIds) {
+      const firstIndex = firstProfileByApplication.get(applicationId)
+      if (firstIndex !== undefined) {
+        errors.push(profileConflict(`modules.image.profiles[${index}]`, firstIndex, applicationId))
+      } else {
+        firstProfileByApplication.set(applicationId, index)
+      }
+    }
+  })
+
+  return errors
+}
+
 function validateMirrorProfile(profile: MirrorProfileConfig, index: number, applicationIds: Set<string>): string[] {
   const errors: string[] = []
   const prefix = `modules.mirror.profiles[${index}].`
@@ -713,16 +869,41 @@ export function frameGenTurboOverlap(config: VectorXRConfig): { applications: st
   return { applications, defaults: turbo.enabled && framegen.enabled }
 }
 
-// Non-blocking advice: shown on the affected pages, never prevents Save.
-export function turboFrameGenWarnings(config: VectorXRConfig): string[] {
-  const overlap = frameGenTurboOverlap(config)
+// Applications where Performance Crop and Quadviews would both start. The
+// layer crops the peripheral views where it makes the quad views itself
+// (Direct3D 11 games) and keeps Performance Crop off elsewhere, which the
+// app cannot tell apart. Applications covered only by both
+// default profiles are reported once, as `defaults`.
+export function cropQuadViewsOverlap(config: VectorXRConfig): { applications: string[]; defaults: boolean } {
+  const { quadviews, crop } = config.modules
+  const applications = config.applications.flatMap((application) => {
+    const quadViewsState = moduleOnForApplication(quadviews, application.id)
+    const cropState = moduleOnForApplication(crop, application.id)
+    return quadViewsState.on && cropState.on && (quadViewsState.custom || cropState.custom) ? [application.name || application.id] : []
+  })
+  return { applications, defaults: quadviews.enabled && crop.enabled }
+}
+
+function overlapTargets(overlap: { applications: string[]; defaults: boolean }): string[] {
   const targets = overlap.applications.length > 3
     ? [...overlap.applications.slice(0, 3), t('validation.warnings.moreApplications', { count: overlap.applications.length - 3 })]
     : [...overlap.applications]
   if (overlap.defaults) targets.push(t('validation.warnings.applicationsWithoutProfile'))
-  if (targets.length === 0) return []
+  return targets
+}
 
+// Non-blocking advice for the Turbo and Frame Generation pages.
+export function turboFrameGenWarnings(config: VectorXRConfig): string[] {
+  const targets = overlapTargets(frameGenTurboOverlap(config))
+  if (targets.length === 0) return []
   return [t('validation.warnings.turboFrameGenOverlap', { targets: formatList(targets) })]
+}
+
+// Non-blocking advice for the Performance Crop and Quadviews pages.
+export function cropWarnings(config: VectorXRConfig): string[] {
+  const targets = overlapTargets(cropQuadViewsOverlap(config))
+  if (targets.length === 0) return []
+  return [t('validation.warnings.cropQuadviewsOverlap', { targets: formatList(targets) })]
 }
 
 // Non-blocking advice for the stabilized mirror window: Fill a monitor is on
@@ -743,8 +924,22 @@ export function mirrorWarnings(config: VectorXRConfig): string[] {
   return warnings
 }
 
+// Non-blocking advice for the Performance Crop page: a fill set to the user's
+// own picture with none chosen shows black. Counts the Default Profile while
+// it is on, and each enabled custom profile.
+export function cropFillWarnings(config: VectorXRConfig): string[] {
+  const { crop } = config.modules
+  const missing = (settings: CropSettings) => settings.fill?.enabled === true && settings.fill.style === 'image' &&
+    (typeof settings.fill.imagePath !== 'string' || settings.fill.imagePath.trim() === '')
+  const targets = crop.enabled && missing(crop.defaults) ? [t('validation.warnings.cropDefaultProfile')] : []
+  targets.push(...crop.profiles.filter((profile) => profile.enabled && missing(profile.settings)).map((profile) => profile.name))
+  if (targets.length === 0) return []
+  return [t('validation.warnings.cropFillImageMissing', { targets: formatList(targets) })]
+}
+
+// Non-blocking advice: shown on the affected pages, never prevents Save.
 export function configWarnings(config: VectorXRConfig): string[] {
-  return [...turboFrameGenWarnings(config), ...mirrorWarnings(config)]
+  return [...turboFrameGenWarnings(config), ...cropWarnings(config), ...cropFillWarnings(config), ...mirrorWarnings(config)]
 }
 
 function profileConflict(profile: string, first: number, application: string): string {
@@ -827,6 +1022,18 @@ export function validateConfig(config: VectorXRConfig): string[] {
     errors.push(...validateFrameGenProfile(profile, index, applicationIds))
   })
   errors.push(...validateFrameGenProfileConflicts(config.modules.framegen.profiles))
+
+  errors.push(...validateCropSettings('modules.crop.defaults.', config.modules.crop.defaults))
+  config.modules.crop.profiles.forEach((profile, index) => {
+    errors.push(...validateCropProfile(profile, index, applicationIds))
+  })
+  errors.push(...validateCropProfileConflicts(config.modules.crop.profiles))
+
+  errors.push(...validateImageSettings('modules.image.defaults.', config.modules.image.defaults))
+  config.modules.image.profiles.forEach((profile, index) => {
+    errors.push(...validateImageProfile(profile, index, applicationIds))
+  })
+  errors.push(...validateImageProfileConflicts(config.modules.image.profiles))
 
   errors.push(...validateInputBindings('modules.mirror.bindings', config.modules.mirror.bindings))
   errors.push(...validateMirrorSettings('modules.mirror.defaults.', config.modules.mirror.defaults))

@@ -29,7 +29,9 @@
     "layers": {
       "label": "Capas OpenXR",
       "subtitle": "Inspecciona y administra el orden de las capas implícitas",
-      "status": "Sistema"
+      "status": "Sistema",
+      "conflictCount_one": "{count} conflicto",
+      "conflictCount_other": "{count} conflictos"
     },
     "guides": {
       "label": "Guías",
@@ -54,6 +56,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "Movimiento más fluido con fotogramas generados"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "Renderiza menos píxeles recortando los bordes de la vista"
+    },
+    "image": {
+      "label": "Nitidez y color",
+      "subtitle": "Enfoca la imagen y ajusta sus colores"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -80,7 +90,8 @@
     "debugExported": "Información de depuración exportada",
     "debugExportCanceled": "Exportación de depuración cancelada",
     "debugExportFailed": "No se pudo exportar la información de depuración",
-    "importInvalidJson": "Error al importar: el archivo no es un JSON válido"
+    "importInvalidJson": "Error al importar: el archivo no es un JSON válido",
+    "launchWithWindowsFailed": "No se pudo actualizar el inicio con Windows"
   },
   "resetConfirm": "¿Restablecer VectorXR a los valores predeterminados?\n\nSe borrarán toda la configuración guardada, las entradas del registro de aplicaciones, los perfiles y los datos de detección de aplicaciones OpenXR. Esta acción no se puede deshacer.",
   "updates": {
@@ -244,5 +255,10 @@
   },
   "setupGuide": {
     "title": "Guía de configuración"
+  },
+  "layerConflictBanner": {
+    "title": "Se detectaron capas OpenXR potencialmente en conflicto:",
+    "openLayers": "Abrir capas OpenXR",
+    "dismiss": "Ocultar"
   }
 }

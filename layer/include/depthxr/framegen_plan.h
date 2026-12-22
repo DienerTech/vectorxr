@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "depthxr/image_postfx.h"
 #include "depthxr/settings.h"
 
 namespace depthxr {
@@ -138,8 +139,34 @@ enum class FrameGenPass : std::uint8_t {
     kSynthesizeFloat16Prop,
     kSynthesizeUnorm8PropSharpen,
     kSynthesizeFloat16PropSharpen,
+    // Research (FrameGenViewRequest::implicit_near, Direct3D 12): the near
+    // mask of a view the game gives no depth for, worked out from the images
+    // alone. Stereo: the matching cost of each cell of the view's luma
+    // against its stereo partner's at kFrameGenImplicitHypotheses inverse
+    // depths along the pair's real geometry (kImplicitStereoCost), summed
+    // over a window and the best taken with its confidence (kImplicitStereo),
+    // then kept only where the partner's own estimate agrees and classed by
+    // distance (kImplicitStereoCheck). Head parallax: the squared luma
+    // difference of the newest frame against the previous one (head rotation
+    // taken out) at inverse depths along the line the head's translation
+    // moves content fixed in the application's space (kImplicitParallaxCost),
+    // summed along rows (kImplicitParallaxBox). kImplicitFuse sums those down
+    // columns, labels each cell near or far by parallax, fuses the two cues
+    // and accumulates the result over frames into the mask (kImplicitNear).
+    // The mask classifies content; no pixel is ever moved by its depths.
+    kImplicitStereoCost,
+    kImplicitStereo,
+    kImplicitStereoCheck,
+    kImplicitParallaxCost,
+    kImplicitParallaxBox,
+    kImplicitFuse,
+    // Research (FrameGenTuning::layers, Direct3D 12): kSynthesizeUnorm8 and
+    // kSynthesizeFloat16 with the two layers (kFrameGenFlagLayers) built in;
+    // the plain passes stay without them, their registers and cost too.
+    kSynthesizeUnorm8Layers,
+    kSynthesizeFloat16Layers,
 };
-inline constexpr std::size_t kFrameGenPassCount = 47;
+inline constexpr std::size_t kFrameGenPassCount = 55;
 
 // Logical textures owned per view. History and filtered flow are ping-pong
 // pairs: "newest" is written this submission, "previous" is last
@@ -251,6 +278,29 @@ enum class FrameGenTextureKind : std::uint8_t {
     // the depth of each texel it decided (its magnitude), negated where it
     // left the texel open.
     kDepthDecided,
+    // Research (FrameGenViewRequest::implicit_near), Direct3D 12. The stereo
+    // partner view's newest luma (kLumaNewest of the other eye's view of the
+    // pair, this frame's); the stereo sweep's costs (an atlas of
+    // kFrameGenImplicitStereoColumns x kFrameGenImplicitStereoRows tiles of
+    // the level, four hypotheses a texel); the sweep's estimate per cell
+    // (inverse depth, confidence, cost, visible), this view's and the
+    // partner's; and the estimate checked against the partner's and classed
+    // (inverse depth, kFrameGenImplicitClass*), all at
+    // kFrameGenImplicitStereoLevel. The parallax sweep's costs and their row
+    // sums (atlases of kFrameGenImplicitParallaxColumns x
+    // kFrameGenImplicitParallaxRows tiles) at kFrameGenImplicitLevel. The
+    // mask itself at that level (a word per cell, kFrameGenImplicit*), in the
+    // ring like the filtered flow: this frame's, which the filter and the
+    // frames written from it read, and the frame before's.
+    kLumaPartner,
+    kImplicitStereoCosts,
+    kImplicitStereo,
+    kImplicitStereoPartner,
+    kImplicitStereoLabel,
+    kImplicitParallaxCosts,
+    kImplicitParallaxSums,
+    kImplicitNear,
+    kImplicitNearPrevious,
 };
 
 // The flow level the optical flow hardware fills: a 4x4 grid on the
@@ -427,6 +477,125 @@ inline constexpr std::uint32_t kFrameGenFlagFlowPriorWorld = 1u << 25;
 // of by its share of the view (tens of pixels before the tint shows): the
 // sub-pixel motion that moves content between real and generated frames.
 inline constexpr std::uint32_t kFrameGenFlagFlowFine = 1u << 23;
+// Research (FrameGenViewRequest::implicit_near), never with
+// kFrameGenFlagDepth. kFilter: input 4 holds the implicit near mask, and its
+// near cells are cockpit content: they and the other cells vote only among
+// their own kind (kFrameGenImplicitUseGroup), and with options.x
+// kFrameGenImplicitFilterHold they keep no residual flow unless no motion
+// matches clearly worse (kFrameGenImplicitUseHold). Without depth nothing
+// takes the head's translation out of cockpit content, so it is held only
+// where that leaves it still: extrapolating (the cover filter too), on frames
+// the head moved so little that content at a cockpit's usual distance
+// (kFrameGenImplicitCockpit meters) shifted less than
+// kFrameGenImplicitStillPixels, the shortest vector the hold's keep test
+// keeps (FrameGenImplicitStill). Replays of MSFS captures with the depth
+// withheld: held whatever the head did, bad pixels rose 0.06 to 0.30 points
+// extrapolating (0.15 on frames it moved 1.3 mm, 4 pixels); held on frames
+// it moved 0.4 mm (1.2 pixels), they fell 0.02. A Star Citizen capture's
+// rose 0.07 held on a still head: near content is not always fixed in the
+// application's space (on foot it is the floor and the walls), so the hold
+// is not among the default uses. Synthesis: input 5 holds it, and
+// kFrameGenFlagResampleNear's near content is the mask's
+// (kFrameGenImplicitUseResample).
+inline constexpr std::uint32_t kFrameGenFlagImplicitNear = 1u << 27;
+// Research (FrameGenTuning::layers and FrameGenTuning::edges): the research
+// synthesis passes (kSynthesizeUnorm8Layers, kSynthesizeFloat16Layers) take
+// their switches in options[2], never options[1]: the plan picks those passes
+// for them alone, so options[2]'s high half (the sharpening's amount in the
+// plain passes) is free there, and options[1]'s flag bits stay for the passes
+// every frame runs. options[2] there: bits 0-3 the diagnostic view, 4-9 and
+// 10-15 the layers' thresholds, 16-23 the flags below, 24-27 and 28-31 the
+// edges' biases.
+// Synthesis, interpolating a view without depth: content that zero motion
+// explains (head-fixed: the cockpit) is drawn in front of the world, and
+// world content one real frame shows behind it is read from that frame alone
+// (Layers in framegen.hlsl). Never with kFrameGenFlagDepth: depth orders the
+// two itself.
+inline constexpr std::uint32_t kFrameGenFlagLayers = 1u << 16;
+// With it, options[2] bits 4-9 the error under which zero motion explains a
+// pixel (head-fixed content), bits 10-15 how much worse than the chosen
+// vector's error it may be (offset by 32), both in steps of
+// kFrameGenLayersStep; 63 there: any.
+inline constexpr std::uint32_t kFrameGenLayersStillShift = 4u;
+inline constexpr std::uint32_t kFrameGenLayersMarginShift = 10u;
+// With it: world content is never read from one real frame alone (the still
+// layer's rule only).
+inline constexpr std::uint32_t kFrameGenFlagLayersNoCover = 1u << 17;
+// With it: a read counts as landing on head-fixed content only where the
+// candidate's own motion does not explain the content there as well.
+inline constexpr std::uint32_t kFrameGenFlagLayersStrict = 1u << 18;
+// With it: where the chosen vector's frames disagree, the vectors of cells a
+// few cells away are candidates too.
+inline constexpr std::uint32_t kFrameGenFlagLayersWide = 1u << 19;
+inline constexpr float kFrameGenLayersStep = 0.005f;
+struct FrameGenLayers {
+    bool enabled{false};
+    float still{0.04f};
+    std::optional<float> margin; // none: zero motion's error alone decides
+    bool no_cover{false};    // kFrameGenFlagLayersNoCover
+    bool extrapolate{false}; // extrapolated frames too, not only interpolated ones
+    bool strict{false};      // kFrameGenFlagLayersStrict
+    bool wide{false};        // kFrameGenFlagLayersWide
+    bool rotation{false};    // the still test by the head's rotation alone, no translation
+};
+// VECTORXR_FRAMEGEN_SYNTH_LAYERS: "1" (the defaults), or
+// "<still>[,<margin>|any[,<words>]]" with the words nocover, strict, wide,
+// rotation and extrapolate joined by '+'; anything else is off.
+FrameGenLayers ParseFrameGenLayers(const std::string& text);
+// Research (FrameGenTuning::edges), the research synthesis passes, a view
+// without depth: at a motion boundary each pixel chooses its vector among
+// the cells around it (the 3x3 around its own cell and two cells each way
+// along the boundary's normal, besides the usual candidates) by how well the
+// two real frames agree over a small cross of pixels around it, not at the
+// pixel alone (Edges in framegen.hlsl). A flow cell straddling a strut
+// carries one vector; the world's own vector lies a cell or two out.
+inline constexpr std::uint32_t kFrameGenFlagEdges = 1u << 20;
+// With it: where even the chosen vector's frames disagree and the newest
+// frame shows something else moving at its read, which that motion tracks
+// exactly there (an occluder, not a translucent blend of two motions), the
+// content is being covered: the previous frame alone.
+inline constexpr std::uint32_t kFrameGenFlagEdgesOneSided = 1u << 21;
+// Bits 22-23: where the usual choice's frames already agree within
+// kFrameGenEdgesKeep[level] at the pixel, the pixel keeps it (0: never). A
+// translucent banner over still sky is a boundary of spurious flow, and
+// choosing anew there over more vectors moved its edges (DCS 215133: foreign
+// pixels in the banner's box 0.08 -> 0.40%). (Scoring the pixel alone, as the
+// usual choice does, instead of the cross was measured worse; so were cells
+// along the normal left out: neither is a switch.)
+inline constexpr std::uint32_t kFrameGenEdgesKeepShift = 22u;
+inline constexpr float kFrameGenEdgesKeep[4] = {0.0f, 0.03f, 0.05f, 0.08f};
+inline constexpr std::uint32_t kFrameGenEdgesBiasShift = 24u;    // the 3x3's bias, 4 bits
+inline constexpr std::uint32_t kFrameGenEdgesFarBiasShift = 28u; // the normal's cells', 4 bits
+inline constexpr float kFrameGenEdgesStep = 0.0025f;
+struct FrameGenEdges {
+    bool enabled{false};
+    float bias{0.01f};     // the 3x3 cells' vectors over the pixel's own candidates
+    float far_bias{0.02f}; // the cells along the normal
+    bool one_sided{false}; // kFrameGenFlagEdgesOneSided
+    std::uint32_t keep{0}; // kFrameGenEdgesKeep's level, 0 to 3
+    bool extrapolate{true};
+};
+// VECTORXR_FRAMEGEN_SYNTH_EDGES: "1" (the defaults), or
+// "<bias>[,<far bias>[,<words>]]" (each 0 to 0.0375) with the words onesided,
+// keep1, keep2 or keep3 (kFrameGenEdgesKeep's level) and interpolate (not
+// extrapolated frames) joined by '+'; anything else is off.
+FrameGenEdges ParseFrameGenEdges(const std::string& text);
+// What a profile's refineMotionEdges turns on (FrameGenSettings::refine_motion_edges):
+// on DCS replays with the flow prior and shortest search, bad pixels lower on
+// all 15 captures (median -0.057 points interpolating), the thin structures'
+// foreign pixels down; about 0.2 ms more per generated frame at 4608x3748.
+inline constexpr const char* kFrameGenEdgesSetting = "0.03,0.0375,onesided";
+// Research (FrameGenTuning::filter_split), kFilter: where a cell's 3x3 holds
+// both still cells (residual motion under options[0] bits 8-15 quarter
+// pixels, full resolution) and moving ones (over twice that), each votes in
+// the median among its own kind only, as cockpit and scenery cells do with
+// depth: a strut's cells do not drag the terrain beside them toward zero, nor
+// the terrain smear the strut.
+inline constexpr std::uint32_t kFrameGenFlagFilterSplit = 1u << 30;
+inline constexpr std::uint32_t kFrameGenFilterSplitShift = 8u;
+// VECTORXR_FRAMEGEN_FILTER_SPLIT: "1" (1 px) or the still motion in pixels
+// (0.25 to 60); anything else is off (0).
+float ParseFrameGenFilterSplit(const std::string& text);
 // Research (FrameGenTuning::flow_shortest), kSearch only: the shortest
 // displacement whose cost is within tuning.y plus tuning.z times the lowest
 // cost of the lowest, the cheaper of equal lengths.
@@ -436,6 +605,52 @@ inline constexpr std::uint32_t kFrameGenFlagFlowShortest = 1u << 28;
 // costs one texel either way rise above it (full at no rise, none from
 // tuning.w), times the float whose bits are options.x.
 inline constexpr std::uint32_t kFrameGenFlagFlowEvidence = 1u << 29;
+inline constexpr std::uint32_t kFrameGenImplicitFilterHold = 2u;
+inline constexpr float kFrameGenImplicitCockpit = 0.7f;
+inline constexpr float kFrameGenImplicitStillPixels = 2.0f;
+// What reads the mask (FrameGenViewRequest::implicit_uses).
+inline constexpr std::uint8_t kFrameGenImplicitUseGroup = 1;
+inline constexpr std::uint8_t kFrameGenImplicitUseHold = 2;
+inline constexpr std::uint8_t kFrameGenImplicitUseResample = 4;
+inline constexpr std::uint8_t kFrameGenImplicitUseDefault = kFrameGenImplicitUseGroup | kFrameGenImplicitUseResample;
+// The uses VECTORXR_FRAMEGEN_DEPTH_IMPLICIT names: "1" the default ones, or
+// any of group, hold and resample joined by '+' ("mask": none, the mask is
+// built and nothing reads it); nullopt for anything else (off).
+std::optional<std::uint8_t> ParseFrameGenImplicitUses(const std::string& value);
+// The mask's grid and the stereo sweep's (pyramid levels: an eighth and a
+// sixteenth of the view), the sweep's hypotheses (one disparity pixel of its
+// level apart, the first one step behind infinitely far) in an atlas of four
+// a texel, and the parallax sweep's at most, likewise.
+inline constexpr std::uint8_t kFrameGenImplicitLevel = 3;
+inline constexpr std::uint8_t kFrameGenImplicitStereoLevel = 4;
+inline constexpr std::uint32_t kFrameGenImplicitHypotheses = 64;
+inline constexpr std::uint32_t kFrameGenImplicitStereoColumns = 4;
+inline constexpr std::uint32_t kFrameGenImplicitStereoRows = 4;
+inline constexpr std::uint32_t kFrameGenImplicitParallaxHypotheses = 32;
+inline constexpr std::uint32_t kFrameGenImplicitParallaxColumns = 4;
+inline constexpr std::uint32_t kFrameGenImplicitParallaxRows = 2;
+// kImplicitFuse's options.w: the stereo label is in input 1, the parallax
+// sums in input 0, the frame before's mask in input 4.
+inline constexpr std::uint32_t kFrameGenImplicitStereo = 1u;
+inline constexpr std::uint32_t kFrameGenImplicitParallax = 2u;
+inline constexpr std::uint32_t kFrameGenImplicitHistory = 4u;
+// A cell's class by a cue (the stereo label's y; the mask word's fields).
+inline constexpr std::uint32_t kFrameGenImplicitClassUnknown = 0u;
+inline constexpr std::uint32_t kFrameGenImplicitClassNear = 1u; // nearer than 4 m
+inline constexpr std::uint32_t kFrameGenImplicitClassMid = 2u;
+inline constexpr std::uint32_t kFrameGenImplicitClassFar = 3u; // 30 m and beyond (by parallax: beyond 4 m)
+// The mask's word: bits 0-3 how sure the cell is near (0: not near, which is
+// all the filter and synthesis read), 4-5 this frame's fused class, 6-7 its
+// stereo class, 8-9 its parallax class, 10-15 the near votes and 16-21 the
+// far votes carried over frames (in eighths), 22-31 the inverse depth the
+// votes are carried with (1/128 per meter).
+inline constexpr std::uint32_t kFrameGenImplicitNearMask = 15u;
+inline constexpr std::uint32_t kFrameGenImplicitFusedShift = 4u;
+inline constexpr std::uint32_t kFrameGenImplicitStereoShift = 6u;
+inline constexpr std::uint32_t kFrameGenImplicitParallaxShift = 8u;
+inline constexpr std::uint32_t kFrameGenImplicitNearVotesShift = 10u;
+inline constexpr std::uint32_t kFrameGenImplicitFarVotesShift = 16u;
+inline constexpr std::uint32_t kFrameGenImplicitInverseShift = 22u;
 // World motion: samples per side of the fit's grid, and its iterations.
 inline constexpr std::uint32_t kFrameGenWorldGrid = 128u;
 // The trust vote's tile side in half-resolution texels (FG_TRUST_TILE):
@@ -721,6 +936,20 @@ struct FrameGenViewRequest {
     // (kWorldParamsNewest), for the engine motion map of the frames written
     // from it.
     bool engine_world{false};
+    // Research, set by backends (Direct3D 12, VECTORXR_FRAMEGEN_DEPTH_IMPLICIT=1)
+    // for a view without usable depth this frame, never with `depth`: the
+    // implicit near mask is built for the frame (kImplicitNear), and the
+    // filter and the frames written from the frame read it
+    // (kFrameGenFlagImplicitNear). implicit_stereo: the view's stereo partner
+    // (the other eye's view of its pair; its pose and extent here) is
+    // measured this frame too, so the stereo sweep runs. implicit_history:
+    // the frame before's mask is this view's, in the ring's previous slot.
+    bool implicit_near{false};
+    std::uint8_t implicit_uses{0}; // kFrameGenImplicitUse*: what reads it
+    bool implicit_stereo{false};
+    bool implicit_history{false};
+    FrameGenViewGeometry implicit_partner;
+    FrameGenExtent implicit_partner_extent;
 };
 
 // How far Frame Generation goes with a game's motion vectors
@@ -1012,6 +1241,19 @@ struct FrameGenTuning {
     FrameGenSynthesisMode mode{FrameGenSynthesisMode::kInterpolate};
     FrameGenFlowQuality quality{FrameGenFlowQuality::kBalanced};
     FrameGenDiagnosticView diagnostic{FrameGenDiagnosticView::kOff};
+    // Cockpit detection (FrameGenSettings::cockpit_detection): the implicit
+    // near mask for views without usable depth, read by its default uses
+    // (kFrameGenImplicitUseDefault). VECTORXR_FRAMEGEN_DEPTH_IMPLICIT, when
+    // set, decides instead.
+    bool implicit_near{false};
+    // Sharpening & Color's values (the color, and the sharpening of a
+    // composed eye), for a backend that applies them to the frames it writes
+    // just in time (FrameGenGpu::AppliesOutputColor). The presenter sets
+    // them only for eyes composed from quad views, whose four views the
+    // layer's own pass leaves alone; a stereo frame's images were processed
+    // by that pass before they were captured, so its frames carry none
+    // (never applied twice).
+    FrameGenColor color;
     // Research: the Flow view tints sub-pixel motion too, in full at 2
     // pixels (kFrameGenFlagFlowFine; VECTORXR_FRAMEGEN_SYNTH_FLOW_VIEW=fine).
     bool flow_view_fine{false};
@@ -1044,6 +1286,14 @@ struct FrameGenTuning {
     // backends set it from VECTORXR_FRAMEGEN_FLOW_SHORTEST when that is set
     // (off: "off").
     FrameGenFlowShortest flow_shortest{kFrameGenFlowShortestDefault};
+    // Research (VECTORXR_FRAMEGEN_SYNTH_EDGES), set by backends: per-pixel
+    // vector choice at motion boundaries where a view has no depth
+    // (kFrameGenFlagEdges).
+    FrameGenEdges edges;
+    // Research (VECTORXR_FRAMEGEN_FILTER_SPLIT), set by backends: the still
+    // motion in pixels under which the filter's median keeps still and moving
+    // cells apart (kFrameGenFlagFilterSplit); 0 off.
+    float filter_split{0.0f};
     // Research, set by backends from VECTORXR_FRAMEGEN_FLOW_EVIDENCE: the
     // final refine's costs carry how ambiguous each match is
     // (kFrameGenFlagFlowEvidence).
@@ -1051,6 +1301,10 @@ struct FrameGenTuning {
     // Research, set by backends from VECTORXR_FRAMEGEN_FLOW_REACH: the
     // coarsest level's search radius (0: kFrameGenSearchRadius).
     std::uint32_t flow_reach{0};
+    // Research (VECTORXR_FRAMEGEN_SYNTH_LAYERS), set by backends: head-fixed
+    // content and the world drawn as two layers where a view interpolates
+    // without depth (kFrameGenFlagLayers).
+    FrameGenLayers layers;
     int artifact_suppression{50};
     int motion_limit_percent{10};
     // One entry per generated frame (`generated` of them). Interpolation:
@@ -1258,6 +1512,9 @@ class FrameGenHistoryState {
     FrameGenViewRequest Effective(const FrameGenViewRequest& request) const;
     // `trusted`: the newest trust scores were written (kTrustUpdate ran).
     void Commit(bool synthesized, bool trusted = false);
+    // The flow textures may be rebuilt at the same level if a partial
+    // ring resize has to fall back to a full replacement.
+    void InvalidateFlow() { filtered_valid_ = {}; }
     void Invalidate();
 
     std::uint8_t Newest() const { return newest_; }
@@ -1528,6 +1785,47 @@ FrameGenDispatch BuildFrameGenDepthCrossDispatch(FrameGenPass pass, std::uint32_
 // The kFlowPackRaw dispatch for a view of this extent (half resolution).
 FrameGenDispatch BuildFrameGenRawPackDispatch(FrameGenExtent view_extent);
 
+// Research (FrameGenViewRequest::implicit_near): the extents of the stereo
+// sweep's cost atlas for a view's kFrameGenImplicitStereoLevel extent and of
+// the parallax sweep's for its kFrameGenImplicitLevel extent.
+inline FrameGenExtent FrameGenImplicitStereoAtlas(FrameGenExtent level) {
+    return {level.width * kFrameGenImplicitStereoColumns, level.height * kFrameGenImplicitStereoRows};
+}
+inline FrameGenExtent FrameGenImplicitParallaxAtlas(FrameGenExtent level) {
+    return {level.width * kFrameGenImplicitParallaxColumns, level.height * kFrameGenImplicitParallaxRows};
+}
+// The stereo sweep's step in inverse depth (per meter) for a view and its
+// partner: one pixel of disparity at the middle of the partner's image at
+// `partner_level` (its kFrameGenImplicitStereoLevel extent). 0 for a pair
+// without a baseline.
+float FrameGenImplicitStereoStep(const FrameGenViewGeometry& view, const FrameGenViewGeometry& partner,
+                                 FrameGenExtent partner_level);
+// The parallax sweep between a view's newest and previous pose on a grid of
+// `level` (its kFrameGenImplicitLevel extent): inverse depths from 0 to 4 per
+// meter along the line the head's translation moves content fixed in the
+// application's space, `far_count` of them `far_step` apart from 0 up to
+// 1/4 m (far content), then `near_count` from `near_start` (1/4 m) on,
+// `near_step` apart: half a pixel of the level apart or less, reaching 20
+// pixels at most and kFrameGenImplicitParallaxHypotheses in all (a longer
+// reach is stepped more coarsely). None (near_count 0) where the head's
+// translation moves near content less than a pixel of the level against far
+// content: nothing tells them apart then.
+// Whether the head moved so little between a view's two poses that content
+// kFrameGenImplicitCockpit meters away shifted less than
+// kFrameGenImplicitStillPixels of the view (`extent`) by its translation:
+// cockpit content is then as good as still without depth too.
+bool FrameGenImplicitStill(const FrameGenViewGeometry& newest, const FrameGenViewGeometry& previous,
+                           FrameGenExtent extent);
+struct FrameGenImplicitSweep {
+    std::uint32_t far_count{0};
+    std::uint32_t near_count{0};
+    float far_step{0.0f};
+    float near_start{0.25f};
+    float near_step{0.0f};
+};
+FrameGenImplicitSweep FrameGenImplicitParallaxSweep(const FrameGenViewGeometry& newest,
+                                                    const FrameGenViewGeometry& previous, FrameGenExtent level);
+
 // Luma level a flow level matches against: two levels finer, at most half resolution.
 std::uint8_t FrameGenMatchLevel(std::uint8_t flow_level);
 std::array<FrameGenExtent, kFrameGenPyramidLevels + 1> FrameGenPyramid(FrameGenExtent extent);
@@ -1569,6 +1867,131 @@ bool FrameGenEngineMapReusable(float time, float map_time);
 // or extrapolating `reach` of them (stage 7, FrameGenTuning::engine_reach).
 float FrameGenFraction(FrameGenSynthesisMode mode, std::int64_t previous_time, std::int64_t newest_time,
                        std::int64_t target_time, float reach = 1.0f);
+
+// Over-prediction dampening (frameGeneration.predictionDampening). Frame
+// Generation tells the game a display time later than the runtime's own
+// wait would (`app_time` against `native_time`): the lead its frames need to
+// be shown on time. The head is located for a time between the two instead:
+// `strength` (0 to 1) of that lead taken back, 1 the runtime's own time. The
+// time the game is told, ends its frame with and its frame is shown at stay
+// as they are. Never before `native_time`, never after `app_time`.
+std::int64_t FrameGenPoseTime(std::int64_t app_time, std::int64_t native_time, double strength);
+// The strength a frame is given: the last frame's moved toward `target` by
+// at most `step` (5 points a frame), so engaging, standing down and a
+// setting changed never step the head.
+inline constexpr double kFrameGenDampeningStep = 0.05;
+double FrameGenDampeningSlew(double current, double target, double step = kFrameGenDampeningStep);
+
+// Whether a time a game asks a pose for belongs to the frame told `app_time`
+// without being that time: from the time told up to one of the frame's
+// reported periods on (MSFS 2024 locates its views one reported period after
+// the display time it was told, every frame: the one case seen that needs
+// it), with a quarter of a period either side for a time a game rounds or
+// offsets a little. Nothing wider: a head asked "now" lies one or more
+// frames before the time told, and a time two periods on is another frame's;
+// neither is this frame's pose, and moving them would turn unrelated
+// queries (the window was two periods either way, 44 ms at 2x on 90 Hz).
+bool FrameGenPoseTimeNear(std::int64_t time, std::int64_t app_time, std::int64_t reported_period);
+
+// The newest frames' pose times by the display time each was told
+// (FrameGenPresenter::PoseTimeFor). A time told exactly answers that frame's
+// pose time, every time it is asked; one near a frame told
+// (FrameGenPoseTimeNear; the nearest such frame) is moved back as far as
+// that frame was; any other time is answered as it is. Not thread-safe.
+class FrameGenPoseTimes {
+  public:
+    static constexpr std::size_t kKept = 8;
+    void Add(std::int64_t app_time, std::int64_t pose_time, std::int64_t reported_period);
+    void Clear();
+    std::int64_t For(std::int64_t time) const;
+    // Some frame kept is located at another time than it was told.
+    bool Shifts() const;
+    std::size_t Size() const { return count_; }
+
+  private:
+    struct Entry {
+        std::int64_t app_time{0};
+        std::int64_t pose_time{0};
+        std::int64_t reported_period{0};
+    };
+    std::array<Entry, kKept> entries_{};
+    std::size_t count_{0};
+    std::size_t next_{0};
+};
+
+// How far the pose a real frame was rendered with is from where the head
+// was when the frame was shown (FrameGenPresenter's pose probe): the first
+// eye as the game submitted it against the runtime's answer for the frame's
+// true display time, asked right before it is shown.
+struct FrameGenHeadPose {
+    std::array<double, 3> position{0.0, 0.0, 0.0};         // meters
+    std::array<double, 4> orientation{0.0, 0.0, 0.0, 1.0}; // x, y, z, w
+};
+struct FrameGenPredictionError {
+    double degrees{0.0};     // the turn between the two
+    double millimeters{0.0}; // the distance between the two
+    // The part along the head's own motion (its turn and its movement since
+    // the real frame before, as the runtime located them): positive, the
+    // game rendered past where the head went (overshoot); negative, behind
+    // it. None while the head is still (and has been for kHeadingHeld).
+    std::optional<double> ahead_degrees;
+    std::optional<double> ahead_millimeters;
+    // How much the error changed since the real frame before: what shows as
+    // a wobble. None after a break.
+    std::optional<double> jitter_degrees;
+    std::optional<double> jitter_millimeters;
+};
+struct FrameGenPredictionPercentiles {
+    std::uint64_t count{0};
+    double p50{0.0};
+    double p95{0.0};
+};
+class FrameGenPredictionMeter {
+  public:
+    // The head counts as moving above these; its last direction is kept this
+    // long after (a stop's overshoot shows once the head is already still).
+    static constexpr double kTurning = 2.0;                   // degrees per second
+    static constexpr double kMoving = 0.02;                   // meters per second
+    static constexpr std::int64_t kHeadingHeld = 200'000'000; // ns
+    static constexpr std::size_t kMostSamples = 4096;         // a window's
+
+    // A real frame shown at `time` (ns). `continuous`: it follows the frame
+    // added before it directly, in the same space.
+    FrameGenPredictionError Add(std::int64_t time, const FrameGenHeadPose& rendered, const FrameGenHeadPose& located,
+                                bool continuous);
+    void Break();     // the next frame follows nothing
+    void NewWindow(); // the summary's window begins again; the motion is kept
+    std::uint64_t Frames() const { return frames_; }
+    FrameGenPredictionPercentiles Degrees() const;
+    FrameGenPredictionPercentiles Millimeters() const;
+    FrameGenPredictionPercentiles AheadDegrees() const;
+    FrameGenPredictionPercentiles AheadMillimeters() const;
+    FrameGenPredictionPercentiles JitterDegrees() const;
+    FrameGenPredictionPercentiles JitterMillimeters() const;
+    // ", poseAheadDeg=p50/p95, poseAheadMm=..., poseErrDeg=..., poseErrMm=...,
+    // poseJitterDeg=..., poseJitterMm=..., poseFrames=n" ("-": no sample).
+    std::string Text() const;
+
+  private:
+    struct Last {
+        std::int64_t time{0};
+        FrameGenHeadPose located;
+        std::array<double, 3> turn{};   // rendered against located, degrees (a rotation vector)
+        std::array<double, 3> offset{}; // millimeters
+    };
+    std::optional<Last> last_;
+    std::optional<std::array<double, 3>> turn_heading_; // unit: the head's turn
+    std::int64_t turn_heading_time_{0};
+    std::optional<std::array<double, 3>> move_heading_; // unit: the head's movement
+    std::int64_t move_heading_time_{0};
+    std::uint64_t frames_{0};
+    std::vector<double> degrees_;
+    std::vector<double> millimeters_;
+    std::vector<double> ahead_degrees_;
+    std::vector<double> ahead_millimeters_;
+    std::vector<double> jitter_degrees_;
+    std::vector<double> jitter_millimeters_;
+};
 
 // Row-major rotation taking newest-view directions into previous-view space.
 std::array<std::array<float, 3>, 3> FrameGenRelativeRotation(const std::array<float, 4>& newest,

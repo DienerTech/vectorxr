@@ -28,7 +28,8 @@
     "layers": {
       "label": "OpenXR 레이어",
       "subtitle": "암시적 레이어 순서 검사 및 관리",
-      "status": "시스템"
+      "status": "시스템",
+      "conflictCount_other": "충돌 {count}건"
     },
     "guides": {
       "label": "가이드",
@@ -53,6 +54,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "생성된 프레임으로 더 부드러운 움직임"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "시야 가장자리를 잘라 렌더링 픽셀 줄이기"
+    },
+    "image": {
+      "label": "선명도 및 색상",
+      "subtitle": "이미지를 선명하게 하고 색상 조정"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -79,7 +88,8 @@
     "debugExported": "디버그 정보를 내보냈습니다",
     "debugExportCanceled": "디버그 내보내기가 취소되었습니다",
     "debugExportFailed": "디버그 정보를 내보내지 못했습니다",
-    "importInvalidJson": "가져오기 실패: 파일이 올바른 JSON이 아닙니다"
+    "importInvalidJson": "가져오기 실패: 파일이 올바른 JSON이 아닙니다",
+    "launchWithWindowsFailed": "Windows 시작 설정을 업데이트하지 못했습니다"
   },
   "resetConfirm": "VectorXR을 기본값으로 초기화하시겠습니까?\n\n저장된 모든 설정, 애플리케이션 레지스트리 항목, 프로필 및 OpenXR 애플리케이션 검색 데이터가 지워집니다. 이 작업은 되돌릴 수 없습니다.",
   "updates": {
@@ -240,5 +250,10 @@
   },
   "setupGuide": {
     "title": "설정 가이드"
+  },
+  "layerConflictBanner": {
+    "title": "충돌할 수 있는 OpenXR 레이어가 감지되었습니다:",
+    "openLayers": "OpenXR 레이어 열기",
+    "dismiss": "닫기"
   }
 }

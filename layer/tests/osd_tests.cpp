@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
         auto settings=OsdSettings{}; settings.opacity=100; settings.show_clock=false; settings.compact_show_clock=false;
         const auto start=std::chrono::steady_clock::now();
         const auto bitmap=RasterizeOsd(settings,false,Snapshot(),stats,false);
-        Check(bitmap.height<=768 && bitmap.pixels.size()==static_cast<std::size_t>(960*bitmap.height),"Invalid raster bounds");
+        Check(bitmap.height<=OsdBitmap::texture_height && bitmap.pixels.size()==static_cast<std::size_t>(960*bitmap.height),"Invalid raster bounds");
         Check((bitmap.pixels[0]>>24)==0 && (bitmap.pixels[100*960+100]>>24)==255,"Rounded panel alpha incorrect");
         const auto rgba=RasterizeOsd(settings,false,Snapshot(),stats,true);
         const auto bgraPixel=bitmap.pixels[90*960+10], rgbaPixel=rgba.pixels[90*960+10];
@@ -566,6 +566,12 @@ int main(int argc, char** argv) {
             // 52, restart 48.
             Check(expanded.Valid() && expanded.height==210+156+80+52+80+84+52+48 && expanded.height<=OsdBitmap::texture_height,
                   "The expanded worst case escaped the OSD texture");
+            auto conflict_busy = busy;
+            conflict_busy.layer_conflict = "XR_APILAYER_XRFrameBridge_diagnostic";
+            const auto conflict_expanded = RasterizeOsd(all, false, conflict_busy, stats, false);
+            Check(conflict_expanded.Valid() && conflict_expanded.height == expanded.height + 48 &&
+                      conflict_expanded.height <= OsdBitmap::texture_height,
+                  "The expanded OSD with layer conflict banner escaped the OSD texture");
             Check(compact.Valid() && compact.height==kWorstCompactHeight,"The compact worst case rasterized at another height");
             for(const OsdBitmap* raster:{&expanded,&compact})
                 for(int y=0;y<raster->height;++y) for(int x=0;x<OsdBitmap::width;++x)

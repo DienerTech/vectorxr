@@ -134,9 +134,11 @@ FrameGenConstants BaseConstants(const FrameGenViewRequest& request, const FrameG
         flags |= kFrameGenFlagFlowFine;
     }
     // Research (the head-motion shimmer design): the real frames read by
-    // Catmull-Rom (near content only: with depth, else not at all), and the
-    // eye-shift map (with depth) between its texels.
-    if (tuning.resample != FrameGenResample::kBilinear && (!tuning.resample_near || request.depth)) {
+    // Catmull-Rom (near content only: with depth, or without it with the
+    // implicit near mask, else not at all), and the eye-shift map (with
+    // depth) between its texels.
+    const bool implicit_resample = request.implicit_near && (request.implicit_uses & kFrameGenImplicitUseResample) != 0;
+    if (tuning.resample != FrameGenResample::kBilinear && (!tuning.resample_near || request.depth || implicit_resample)) {
         flags |= kFrameGenFlagResampleCubic;
         if (tuning.resample == FrameGenResample::kCubicWide) {
             flags |= kFrameGenFlagResampleWide;
@@ -172,6 +174,64 @@ FrameGenConstants BaseConstants(const FrameGenViewRequest& request, const FrameG
     base.tuning = {std::clamp(tuning.fractions[0], 0.0f, 1.0f), limit, 4.0f + 26.0f * suppression,
                    3.0f + 21.0f * suppression};
     return base;
+}
+
+// Research (FrameGenTuning::layers, FrameGenTuning::edges): a synthesis
+// dispatch of a view without depth draws head-fixed content and the world as
+// two layers (extrapolating, with FrameGenLayers::extrapolate), and chooses
+// vectors per pixel at motion boundaries (FrameGenEdges); never from the
+// previous frame's flow (its candidates are read elsewhere than the pixel).
+// Their switches and thresholds go into options[2] beside the diagnostic view
+// (see kFrameGenFlagLayers), and for the layers the newest view's position
+// in the previous view's space into rot*.w (without kFrameGenFlagDepth
+// nothing else in synthesis reads it), so the test for head-fixed content
+// takes the head's translation out at a cockpit's usual distance as well as
+// its rotation (unless FrameGenLayers::rotation). The synthesis dispatch
+// alone, run as the passes built with them: the measuring passes and the
+// plain synthesis passes stay as they were.
+void ApplyLayers(FrameGenDispatch& output, const FrameGenViewRequest& request, const FrameGenTuning& tuning,
+                 FrameGenSynthesisMode mode) {
+    const bool interpolate = mode == FrameGenSynthesisMode::kInterpolate;
+    const bool layers = tuning.layers.enabled && (interpolate || tuning.layers.extrapolate);
+    const bool edges = tuning.edges.enabled && (interpolate || tuning.edges.extrapolate);
+    if ((!layers && !edges) || request.depth ||
+        (output.constants.options[1] & (kFrameGenFlagStill | kFrameGenFlagDepth | kFrameGenFlagStaleFlow)) != 0u ||
+        (output.pass != FrameGenPass::kSynthesizeUnorm8 && output.pass != FrameGenPass::kSynthesizeFloat16)) {
+        return;
+    }
+    // The passes built with them (the plain ones stay as they were).
+    output.pass = output.pass == FrameGenPass::kSynthesizeFloat16 ? FrameGenPass::kSynthesizeFloat16Layers
+                                                                  : FrameGenPass::kSynthesizeUnorm8Layers;
+    if (edges) {
+        const auto bias_steps = [](float value) {
+            return static_cast<std::uint32_t>(std::clamp(std::lround(value / kFrameGenEdgesStep), 0L, 15L));
+        };
+        output.constants.options[2] |= kFrameGenFlagEdges |
+                                       (tuning.edges.one_sided ? kFrameGenFlagEdgesOneSided : 0u) |
+                                       std::min(tuning.edges.keep, 3u) << kFrameGenEdgesKeepShift |
+                                       bias_steps(tuning.edges.bias) << kFrameGenEdgesBiasShift |
+                                       bias_steps(tuning.edges.far_bias) << kFrameGenEdgesFarBiasShift;
+    }
+    if (!layers) {
+        return;
+    }
+    output.constants.options[2] |= kFrameGenFlagLayers | (tuning.layers.no_cover ? kFrameGenFlagLayersNoCover : 0u) |
+                                   (tuning.layers.strict ? kFrameGenFlagLayersStrict : 0u) |
+                                   (tuning.layers.wide ? kFrameGenFlagLayersWide : 0u);
+    const auto steps = [](float value, long offset) {
+        return static_cast<std::uint32_t>(std::clamp(std::lround(value / kFrameGenLayersStep) + offset, 0L, 62L));
+    };
+    output.constants.options[2] |= steps(tuning.layers.still, 0) << kFrameGenLayersStillShift |
+                                   (tuning.layers.margin ? steps(*tuning.layers.margin, 32) : 63u)
+                                       << kFrameGenLayersMarginShift;
+    // FrameGenLayers::rotation: none (the head-fixed reading is then the
+    // distant one, rotation alone).
+    const std::array<float, 3> translation = tuning.layers.rotation
+                                                 ? std::array<float, 3>{0.0f, 0.0f, 0.0f}
+                                                 : RelativeTranslation(request.newest, request.previous);
+    output.constants.rot0[3] = translation[0];
+    output.constants.rot1[3] = translation[1];
+    output.constants.rot2[3] = translation[2];
 }
 
 // The synthesis pass writing the request's output (8-bit or float); with the
@@ -308,6 +368,108 @@ void AppendForwardMap(FrameGenViewPlan& plan, const FrameGenConstants& base, flo
     pass(FrameGenPass::kShiftClear, {}, keys, target);
     pass(FrameGenPass::kShiftSplatEngine, {depth, flow, {}, {}, {}, {}}, keys);
     pass(FrameGenPass::kShiftResolveEngine, {depth, flow, keys, {}, {}, {}}, target);
+}
+
+// Research (FrameGenViewRequest::implicit_near): the passes that build a
+// view's implicit near mask, after its luma pyramid and before its filter.
+// `downsample`: the plan stopped its luma at half resolution (the optical
+// flow hardware measures the motion), so the levels the sweeps read are made
+// here. The stereo sweep runs against the view's partner where the request
+// has one this frame, the parallax sweep where the head's translation tells
+// near content from far (FrameGenImplicitParallaxSweep); kImplicitFuse runs
+// either way, carrying the mask over from the frame before.
+void AppendImplicitNear(FrameGenViewPlan& plan, const FrameGenConstants& base, const FrameGenViewRequest& request,
+                        bool downsample) {
+    const FrameGenExtent cells = plan.levels[kFrameGenImplicitLevel];
+    const FrameGenExtent coarse = plan.levels[kFrameGenImplicitStereoLevel];
+    for (std::uint8_t level = 2; level <= kFrameGenImplicitStereoLevel && downsample; ++level) {
+        FrameGenDispatch down = Dispatch(FrameGenPass::kDownsample, plan.levels[level], plan.levels[level - 1], base);
+        down.inputs = {Texture(FrameGenTextureKind::kLumaNewest, level - 1),
+                       Texture(FrameGenTextureKind::kLumaPrevious, level - 1), {}, {}, {}};
+        down.outputs = {Texture(FrameGenTextureKind::kLumaNewest, level), Texture(FrameGenTextureKind::kLumaPrevious, level)};
+        down.constants.options[3] = level;
+        plan.dispatches.push_back(down);
+    }
+    std::uint32_t cues = request.implicit_history ? kFrameGenImplicitHistory : 0u;
+
+    // Stereo: the view against its partner, by the pair's real poses and
+    // fields of view (fov_previous, rot*: the partner's, as the base
+    // constants hold the previous frame's).
+    const FrameGenExtent partner = FrameGenPyramid(request.implicit_partner_extent)[kFrameGenImplicitStereoLevel];
+    const float step =
+        request.implicit_stereo ? FrameGenImplicitStereoStep(request.newest, request.implicit_partner, partner) : 0.0f;
+    if (step > 0.0f) {
+        FrameGenConstants pair = base;
+        pair.fov_previous = Tangents(request.implicit_partner);
+        const Matrix3 rotation = FrameGenRelativeRotation(request.newest.orientation, request.implicit_partner.orientation);
+        const std::array<float, 3> translation = RelativeTranslation(request.newest, request.implicit_partner);
+        pair.rot0 = {rotation[0][0], rotation[0][1], rotation[0][2], translation[0]};
+        pair.rot1 = {rotation[1][0], rotation[1][1], rotation[1][2], translation[1]};
+        pair.rot2 = {rotation[2][0], rotation[2][1], rotation[2][2], translation[2]};
+        pair.options = {0, 0, 0, 0};
+        pair.tuning = {step, 0.0f, 0.0f, 0.0f};
+        // A thread per texel of the atlas; size: the view's cells, then the
+        // partner's.
+        FrameGenDispatch cost = Dispatch(FrameGenPass::kImplicitStereoCost, FrameGenImplicitStereoAtlas(coarse), partner, pair);
+        cost.constants.size = {coarse.width, coarse.height, partner.width, partner.height};
+        cost.inputs = {Texture(FrameGenTextureKind::kLumaNewest, kFrameGenImplicitStereoLevel),
+                       Texture(FrameGenTextureKind::kLumaPartner, kFrameGenImplicitStereoLevel), {}, {}, {}, {}};
+        cost.outputs = {Texture(FrameGenTextureKind::kImplicitStereoCosts), {}};
+        plan.dispatches.push_back(cost);
+        FrameGenDispatch sweep = Dispatch(FrameGenPass::kImplicitStereo, coarse, partner, pair);
+        sweep.inputs = {Texture(FrameGenTextureKind::kImplicitStereoCosts),
+                        Texture(FrameGenTextureKind::kLumaNewest, kFrameGenImplicitStereoLevel), {}, {}, {}, {}};
+        sweep.outputs = {Texture(FrameGenTextureKind::kImplicitStereo), {}};
+        plan.dispatches.push_back(sweep);
+        FrameGenDispatch check = Dispatch(FrameGenPass::kImplicitStereoCheck, coarse, partner, pair);
+        check.inputs = {Texture(FrameGenTextureKind::kImplicitStereo), Texture(FrameGenTextureKind::kImplicitStereoPartner),
+                        {}, {}, {}, {}};
+        check.outputs = {Texture(FrameGenTextureKind::kImplicitStereoLabel), {}};
+        plan.dispatches.push_back(check);
+        cues |= kFrameGenImplicitStereo;
+    }
+
+    // Head parallax: the newest frame against the previous one, whose luma
+    // the plan made with the head's rotation taken out. The passes take the
+    // head's translation (rot*.w) though the view has no depth.
+    FrameGenConstants motion = base;
+    const std::array<float, 3> translation = RelativeTranslation(request.newest, request.previous);
+    motion.rot0[3] = translation[0];
+    motion.rot1[3] = translation[1];
+    motion.rot2[3] = translation[2];
+    const FrameGenImplicitSweep parallax = FrameGenImplicitParallaxSweep(request.newest, request.previous, cells);
+    motion.options = {parallax.far_count, 0, parallax.near_count, 0};
+    motion.tuning = {parallax.far_step, parallax.near_start, parallax.near_step, 0.0f};
+    if (parallax.near_count != 0) {
+        const FrameGenExtent atlas = FrameGenImplicitParallaxAtlas(cells);
+        FrameGenDispatch cost = Dispatch(FrameGenPass::kImplicitParallaxCost, atlas, cells, motion);
+        cost.constants.size = {cells.width, cells.height, cells.width, cells.height};
+        cost.inputs = {Texture(FrameGenTextureKind::kLumaNewest, kFrameGenImplicitLevel),
+                       Texture(FrameGenTextureKind::kLumaPrevious, kFrameGenImplicitLevel), {}, {}, {}, {}};
+        cost.outputs = {Texture(FrameGenTextureKind::kImplicitParallaxCosts), {}};
+        plan.dispatches.push_back(cost);
+        FrameGenDispatch box = Dispatch(FrameGenPass::kImplicitParallaxBox, atlas, cells, motion);
+        box.constants.size = cost.constants.size;
+        box.inputs = {Texture(FrameGenTextureKind::kImplicitParallaxCosts), {}, {}, {}, {}, {}};
+        box.outputs = {Texture(FrameGenTextureKind::kImplicitParallaxSums), {}};
+        plan.dispatches.push_back(box);
+        cues |= kFrameGenImplicitParallax;
+    }
+
+    // The two cues fused and carried over from the frame before's mask
+    // (input 4), read where the head's movement puts each cell's content.
+    FrameGenDispatch fuse = Dispatch(FrameGenPass::kImplicitFuse, cells, coarse, motion);
+    fuse.constants.options[3] = cues;
+    fuse.inputs = {(cues & kFrameGenImplicitParallax) != 0u ? Texture(FrameGenTextureKind::kImplicitParallaxSums)
+                                                           : FrameGenTexture{},
+                   (cues & kFrameGenImplicitStereo) != 0u ? Texture(FrameGenTextureKind::kImplicitStereoLabel)
+                                                         : FrameGenTexture{},
+                   {},
+                   {},
+                   request.implicit_history ? Texture(FrameGenTextureKind::kImplicitNearPrevious) : FrameGenTexture{},
+                   {}};
+    fuse.outputs = {Texture(FrameGenTextureKind::kImplicitNear), {}};
+    plan.dispatches.push_back(fuse);
 }
 
 // Stage 7 (FrameGenTuning::engine_map): whether a frame `extrapolate`d from
@@ -658,6 +820,117 @@ std::array<FrameGenExtent, kFrameGenPyramidLevels + 1> FrameGenPyramid(FrameGenE
     return levels;
 }
 
+std::optional<std::uint8_t> ParseFrameGenImplicitUses(const std::string& value) {
+    if (value == "1") {
+        return kFrameGenImplicitUseDefault;
+    }
+    if (value == "mask") {
+        return std::uint8_t{0};
+    }
+    std::uint8_t uses = 0;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        const std::size_t end = std::min(value.find('+', start), value.size());
+        const std::string use = value.substr(start, end - start);
+        if (use == "group") {
+            uses |= kFrameGenImplicitUseGroup;
+        } else if (use == "hold") {
+            uses |= kFrameGenImplicitUseHold;
+        } else if (use == "resample") {
+            uses |= kFrameGenImplicitUseResample;
+        } else {
+            return std::nullopt;
+        }
+        start = end + 1;
+    }
+    return uses;
+}
+
+float FrameGenImplicitStereoStep(const FrameGenViewGeometry& view, const FrameGenViewGeometry& partner,
+                                 FrameGenExtent partner_level) {
+    const Matrix3 rotation = FrameGenRelativeRotation(view.orientation, partner.orientation);
+    const std::array<float, 3> translation = RelativeTranslation(view, partner);
+    const std::array<float, 4> own = Tangents(view);
+    const std::array<float, 4> other = Tangents(partner);
+    // The middle of the view at inverse depth 0 and 1 per meter, in the
+    // partner's pixels: the disparity of one unit of inverse depth.
+    const std::array<float, 3> direction{0.5f * (own[0] + own[1]), 0.5f * (own[2] + own[3]), -1.0f};
+    std::array<std::array<float, 2>, 2> pixel{};
+    for (int i = 0; i < 2; ++i) {
+        std::array<float, 3> moved{};
+        for (int row = 0; row < 3; ++row) {
+            moved[row] = rotation[row][0] * direction[0] + rotation[row][1] * direction[1] +
+                         rotation[row][2] * direction[2] + translation[row] * static_cast<float>(i);
+        }
+        if (!(moved[2] < -1e-6f)) {
+            return 0.0f;
+        }
+        pixel[i] = {(moved[0] / -moved[2] - other[0]) / (other[1] - other[0]) * static_cast<float>(partner_level.width),
+                    (moved[1] / -moved[2] - other[2]) / (other[3] - other[2]) * static_cast<float>(partner_level.height)};
+    }
+    const float disparity = std::hypot(pixel[1][0] - pixel[0][0], pixel[1][1] - pixel[0][1]);
+    return std::isfinite(disparity) && disparity > 1e-6f ? 1.0f / disparity : 0.0f;
+}
+
+bool FrameGenImplicitStill(const FrameGenViewGeometry& newest, const FrameGenViewGeometry& previous,
+                           FrameGenExtent extent) {
+    const std::array<float, 3> translation = RelativeTranslation(newest, previous);
+    const std::array<float, 4> tangents = Tangents(newest);
+    // Pixels per unit of tangent, the finer axis.
+    const float scale = std::max(std::abs(static_cast<float>(extent.width) / (tangents[1] - tangents[0])),
+                                 std::abs(static_cast<float>(extent.height) / (tangents[3] - tangents[2])));
+    const float moved = std::sqrt(translation[0] * translation[0] + translation[1] * translation[1] +
+                                  translation[2] * translation[2]);
+    return std::isfinite(scale) && moved / kFrameGenImplicitCockpit * scale < kFrameGenImplicitStillPixels;
+}
+
+FrameGenImplicitSweep FrameGenImplicitParallaxSweep(const FrameGenViewGeometry& newest,
+                                                    const FrameGenViewGeometry& previous, FrameGenExtent level) {
+    // The head's translation in the newest view's axes: the previous frame,
+    // with the rotation taken out, is the newest view seen from that far off.
+    const Matrix3 rotation = FrameGenRelativeRotation(newest.orientation, previous.orientation);
+    const std::array<float, 3> translation = RelativeTranslation(newest, previous);
+    std::array<float, 3> head{};
+    for (int i = 0; i < 3; ++i) {
+        head[i] = rotation[0][i] * translation[0] + rotation[1][i] * translation[1] + rotation[2][i] * translation[2];
+    }
+    const std::array<float, 4> tangents = Tangents(newest);
+    const float scale_x = static_cast<float>(level.width) / (tangents[1] - tangents[0]);
+    const float scale_y = static_cast<float>(level.height) / (tangents[3] - tangents[2]);
+    // The parallax (pixels of the level per unit of inverse depth) at its
+    // longest over the view.
+    float longest = 0.0f;
+    for (int y = 0; y <= 8; ++y) {
+        for (int x = 0; x <= 8; ++x) {
+            const float a = tangents[0] + (tangents[1] - tangents[0]) * static_cast<float>(x) / 8.0f;
+            const float b = tangents[2] + (tangents[3] - tangents[2]) * static_cast<float>(y) / 8.0f;
+            longest = std::max(longest, std::hypot((head[0] + a * head[2]) * scale_x, (head[1] + b * head[2]) * scale_y));
+        }
+    }
+    FrameGenImplicitSweep sweep;
+    if (!std::isfinite(longest) || !(longest > 0.0f)) {
+        return sweep;
+    }
+    constexpr float kNear = 0.25f;   // 1 / 4 m: where near content starts
+    constexpr float kInverse = 4.0f; // the nearest content looked for, 1 / 0.25 m
+    constexpr float kReach = 20.0f;  // pixels of the level
+    constexpr float kStep = 0.5f;
+    const float nearest = std::min(kInverse, kReach / longest);
+    const float near_pixels = (nearest - kNear) * longest;
+    if (!(near_pixels >= 1.0f)) {
+        return sweep;
+    }
+    const float far_pixels = kNear * longest;
+    sweep.far_count = far_pixels > 0.5f * kStep ? static_cast<std::uint32_t>(std::ceil(far_pixels / kStep)) + 1u : 1u;
+    sweep.far_count = std::min(sweep.far_count, kFrameGenImplicitParallaxHypotheses / 4u);
+    sweep.near_count = std::min(static_cast<std::uint32_t>(std::ceil(near_pixels / kStep)) + 1u,
+                                kFrameGenImplicitParallaxHypotheses - sweep.far_count);
+    sweep.far_step = sweep.far_count > 1u ? kNear / static_cast<float>(sweep.far_count - 1u) : 0.0f;
+    sweep.near_start = kNear;
+    sweep.near_step = (nearest - kNear) / static_cast<float>(sweep.near_count - 1u);
+    return sweep;
+}
+
 Matrix3 FrameGenRelativeRotation(const std::array<float, 4>& newest, const std::array<float, 4>& previous) {
     // world = R(newest) * d_newest;  d_previous = R(previous)^T * world.
     const Matrix3 a = RotationMatrix(previous);
@@ -686,6 +959,256 @@ float FrameGenFraction(FrameGenSynthesisMode mode, std::int64_t previous_time, s
     }
     return static_cast<float>(std::clamp((target_time - newest_time) / interval, 0.0,
                                          static_cast<double>(std::clamp(reach, 1.0f, kFrameGenEngineReachMost))));
+}
+
+std::int64_t FrameGenPoseTime(std::int64_t app_time, std::int64_t native_time, double strength) {
+    if (!(strength > 0.0) || native_time <= 0 || native_time >= app_time) {
+        return app_time;
+    }
+    const double lead = static_cast<double>(app_time - native_time);
+    const std::int64_t back = static_cast<std::int64_t>(std::llround(std::min(strength, 1.0) * lead));
+    return std::clamp(app_time - back, native_time, app_time);
+}
+
+double FrameGenDampeningSlew(double current, double target, double step) {
+    current = std::isfinite(current) ? std::clamp(current, 0.0, 1.0) : 0.0;
+    target = std::isfinite(target) ? std::clamp(target, 0.0, 1.0) : 0.0;
+    if (!(step > 0.0)) {
+        return target;
+    }
+    return current < target ? std::min(current + step, target) : std::max(current - step, target);
+}
+
+bool FrameGenPoseTimeNear(std::int64_t time, std::int64_t app_time, std::int64_t reported_period) {
+    if (reported_period <= 0) {
+        return false;
+    }
+    const std::int64_t slack = reported_period / 4;
+    return time >= app_time - slack && time <= app_time + reported_period + slack;
+}
+
+void FrameGenPoseTimes::Add(std::int64_t app_time, std::int64_t pose_time, std::int64_t reported_period) {
+    // A time told once keeps its first answer.
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (entries_[i].app_time == app_time) {
+            return;
+        }
+    }
+    entries_[next_] = {app_time, pose_time, reported_period};
+    next_ = (next_ + 1) % kKept;
+    count_ = std::min(count_ + 1, kKept);
+}
+
+void FrameGenPoseTimes::Clear() {
+    count_ = 0;
+    next_ = 0;
+}
+
+std::int64_t FrameGenPoseTimes::For(std::int64_t time) const {
+    const Entry* nearest = nullptr;
+    std::int64_t nearest_apart = 0;
+    for (std::size_t i = 0; i < count_; ++i) {
+        const Entry& entry = entries_[i];
+        if (entry.app_time == time) {
+            return entry.pose_time;
+        }
+        if (!FrameGenPoseTimeNear(time, entry.app_time, entry.reported_period)) {
+            continue;
+        }
+        const std::int64_t apart = time > entry.app_time ? time - entry.app_time : entry.app_time - time;
+        // The older of two as near, so the answer does not depend on where
+        // they are kept.
+        if (!nearest || apart < nearest_apart || (apart == nearest_apart && entry.app_time < nearest->app_time)) {
+            nearest = &entry;
+            nearest_apart = apart;
+        }
+    }
+    if (!nearest) {
+        return time;
+    }
+    return time - (nearest->app_time - nearest->pose_time);
+}
+
+bool FrameGenPoseTimes::Shifts() const {
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (entries_[i].app_time != entries_[i].pose_time) {
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+constexpr double kPoseDegreesPerRadian = 57.29577951308232;
+
+std::array<double, 4> NormalizedPoseQuaternion(const std::array<double, 4>& q) {
+    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!(length > 1e-12) || !std::isfinite(length)) {
+        return {0.0, 0.0, 0.0, 1.0};
+    }
+    return {q[0] / length, q[1] / length, q[2] / length, q[3] / length};
+}
+
+// a * conjugate(b): the turn from b to a in the space both are in, as a
+// rotation vector in degrees (the shorter way round).
+std::array<double, 3> PoseTurnBetween(const std::array<double, 4>& a_in, const std::array<double, 4>& b_in) {
+    const std::array<double, 4> a = NormalizedPoseQuaternion(a_in);
+    const std::array<double, 4> b = NormalizedPoseQuaternion(b_in);
+    const double bx = -b[0], by = -b[1], bz = -b[2], bw = b[3];
+    double x = a[3] * bx + a[0] * bw + a[1] * bz - a[2] * by;
+    double y = a[3] * by - a[0] * bz + a[1] * bw + a[2] * bx;
+    double z = a[3] * bz + a[0] * by - a[1] * bx + a[2] * bw;
+    double w = a[3] * bw - a[0] * bx - a[1] * by - a[2] * bz;
+    if (w < 0.0) {
+        x = -x;
+        y = -y;
+        z = -z;
+        w = -w;
+    }
+    const double sine = std::sqrt(x * x + y * y + z * z);
+    if (!(sine > 1e-12)) {
+        return {0.0, 0.0, 0.0};
+    }
+    const double scale = 2.0 * std::atan2(sine, w) * kPoseDegreesPerRadian / sine;
+    return {x * scale, y * scale, z * scale};
+}
+
+double PoseLength(const std::array<double, 3>& v) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+double PoseDot(const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+std::array<double, 3> PoseMinus(const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+void KeepPoseSample(std::vector<double>& samples, double value) {
+    if (std::isfinite(value) && samples.size() < FrameGenPredictionMeter::kMostSamples) {
+        samples.push_back(value);
+    }
+}
+
+FrameGenPredictionPercentiles PosePercentiles(std::vector<double> samples) {
+    FrameGenPredictionPercentiles result;
+    result.count = samples.size();
+    if (samples.empty()) {
+        return result;
+    }
+    std::sort(samples.begin(), samples.end());
+    // Nearest rank.
+    const auto at = [&](double share) {
+        const std::size_t rank = static_cast<std::size_t>(std::ceil(share * static_cast<double>(samples.size())));
+        return samples[std::clamp<std::size_t>(rank, 1, samples.size()) - 1];
+    };
+    result.p50 = at(0.50);
+    result.p95 = at(0.95);
+    return result;
+}
+
+std::string PosePercentilesText(const FrameGenPredictionPercentiles& percentiles) {
+    if (percentiles.count == 0) {
+        return "-";
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), "%.3f/%.3f", percentiles.p50, percentiles.p95);
+    return text;
+}
+
+} // namespace
+
+FrameGenPredictionError FrameGenPredictionMeter::Add(std::int64_t time, const FrameGenHeadPose& rendered,
+                                                     const FrameGenHeadPose& located, bool continuous) {
+    FrameGenPredictionError error;
+    const std::array<double, 3> turn = PoseTurnBetween(rendered.orientation, located.orientation);
+    const std::array<double, 3> offset{1000.0 * (rendered.position[0] - located.position[0]),
+                                       1000.0 * (rendered.position[1] - located.position[1]),
+                                       1000.0 * (rendered.position[2] - located.position[2])};
+    error.degrees = PoseLength(turn);
+    error.millimeters = PoseLength(offset);
+    if (!continuous || !last_ || time <= last_->time) {
+        Break();
+    }
+    if (last_) {
+        const double seconds = static_cast<double>(time - last_->time) / 1e9;
+        // The head's own motion between the two frames, as the runtime
+        // located it at each one's display time.
+        const std::array<double, 3> turned = PoseTurnBetween(located.orientation, last_->located.orientation);
+        const double turned_degrees = PoseLength(turned);
+        if (turned_degrees / seconds >= kTurning) {
+            turn_heading_ = std::array<double, 3>{turned[0] / turned_degrees, turned[1] / turned_degrees,
+                                                  turned[2] / turned_degrees};
+            turn_heading_time_ = time;
+        } else if (turn_heading_ && time - turn_heading_time_ > kHeadingHeld) {
+            turn_heading_.reset();
+        }
+        const std::array<double, 3> moved = PoseMinus(located.position, last_->located.position);
+        const double moved_meters = PoseLength(moved);
+        if (moved_meters / seconds >= kMoving) {
+            move_heading_ =
+                std::array<double, 3>{moved[0] / moved_meters, moved[1] / moved_meters, moved[2] / moved_meters};
+            move_heading_time_ = time;
+        } else if (move_heading_ && time - move_heading_time_ > kHeadingHeld) {
+            move_heading_.reset();
+        }
+        if (turn_heading_) {
+            error.ahead_degrees = PoseDot(turn, *turn_heading_);
+        }
+        if (move_heading_) {
+            error.ahead_millimeters = PoseDot(offset, *move_heading_);
+        }
+        error.jitter_degrees = PoseLength(PoseMinus(turn, last_->turn));
+        error.jitter_millimeters = PoseLength(PoseMinus(offset, last_->offset));
+    }
+    last_ = Last{time, located, turn, offset};
+    ++frames_;
+    KeepPoseSample(degrees_, error.degrees);
+    KeepPoseSample(millimeters_, error.millimeters);
+    if (error.ahead_degrees) KeepPoseSample(ahead_degrees_, *error.ahead_degrees);
+    if (error.ahead_millimeters) KeepPoseSample(ahead_millimeters_, *error.ahead_millimeters);
+    if (error.jitter_degrees) KeepPoseSample(jitter_degrees_, *error.jitter_degrees);
+    if (error.jitter_millimeters) KeepPoseSample(jitter_millimeters_, *error.jitter_millimeters);
+    return error;
+}
+
+void FrameGenPredictionMeter::Break() {
+    last_.reset();
+    turn_heading_.reset();
+    move_heading_.reset();
+}
+
+void FrameGenPredictionMeter::NewWindow() {
+    frames_ = 0;
+    degrees_.clear();
+    millimeters_.clear();
+    ahead_degrees_.clear();
+    ahead_millimeters_.clear();
+    jitter_degrees_.clear();
+    jitter_millimeters_.clear();
+}
+
+FrameGenPredictionPercentiles FrameGenPredictionMeter::Degrees() const { return PosePercentiles(degrees_); }
+FrameGenPredictionPercentiles FrameGenPredictionMeter::Millimeters() const { return PosePercentiles(millimeters_); }
+FrameGenPredictionPercentiles FrameGenPredictionMeter::AheadDegrees() const { return PosePercentiles(ahead_degrees_); }
+FrameGenPredictionPercentiles FrameGenPredictionMeter::AheadMillimeters() const {
+    return PosePercentiles(ahead_millimeters_);
+}
+FrameGenPredictionPercentiles FrameGenPredictionMeter::JitterDegrees() const {
+    return PosePercentiles(jitter_degrees_);
+}
+FrameGenPredictionPercentiles FrameGenPredictionMeter::JitterMillimeters() const {
+    return PosePercentiles(jitter_millimeters_);
+}
+
+std::string FrameGenPredictionMeter::Text() const {
+    return ", poseAheadDeg=" + PosePercentilesText(AheadDegrees()) + ", poseAheadMm=" +
+           PosePercentilesText(AheadMillimeters()) + ", poseErrDeg=" + PosePercentilesText(Degrees()) +
+           ", poseErrMm=" + PosePercentilesText(Millimeters()) + ", poseJitterDeg=" +
+           PosePercentilesText(JitterDegrees()) + ", poseJitterMm=" + PosePercentilesText(JitterMillimeters()) +
+           ", poseFrames=" + std::to_string(frames_);
 }
 
 FrameGenComposeEye BuildFrameGenComposeEye(const FrameGenFov& full, const FrameGenFov& focus, FrameGenExtent output,
@@ -1059,6 +1582,36 @@ FrameGenViewPlan BuildFrameGenViewPlan(const FrameGenViewRequest& request, const
         filter.inputs[3] = Texture(FrameGenTextureKind::kWorldParams);
         filter.constants.options[1] |= prior_world ? kFrameGenFlagFlowPriorWorld : world_flags;
     }
+    // Research: a view without depth builds its implicit near mask here, and
+    // the filter (the cover filter too, a copy of it) takes its near cells
+    // for cockpit content where the request has it read the mask.
+    const bool implicit = request.implicit_near && !request.depth;
+    bool implicit_hold = false;
+    if (implicit) {
+        AppendImplicitNear(plan, base, request, hardware);
+    }
+    if (implicit && (request.implicit_uses & (kFrameGenImplicitUseGroup | kFrameGenImplicitUseHold)) != 0 &&
+        filter.inputs[4].kind == FrameGenTextureKind::kNone) {
+        filter.inputs[4] = Texture(FrameGenTextureKind::kImplicitNear);
+        filter.constants.options[0] = 0u;
+        filter.constants.options[1] |= kFrameGenFlagImplicitNear;
+        // Held still only where the head's translation leaves the cockpit
+        // still, and only moved past the newest frame (see
+        // kFrameGenImplicitFilterHold).
+        implicit_hold = (request.implicit_uses & kFrameGenImplicitUseHold) != 0 &&
+                        FrameGenImplicitStill(request.newest, request.previous, request.extent);
+        if (implicit_hold && tuning.mode == FrameGenSynthesisMode::kExtrapolate) {
+            filter.constants.options[0] = kFrameGenImplicitFilterHold;
+        }
+    }
+    // Research (FrameGenTuning::filter_split): still and moving cells vote
+    // apart in the median, the cover filter below (a copy) too.
+    if (tuning.filter_split > 0.0f) {
+        filter.constants.options[1] |= kFrameGenFlagFilterSplit;
+        filter.constants.options[0] |=
+            static_cast<std::uint32_t>(std::clamp(std::lround(tuning.filter_split * 4.0f), 1L, 255L))
+            << kFrameGenFilterSplitShift;
+    }
     plan.dispatches.push_back(filter);
     // Observe: the game's motion vectors judged against what the frame shows
     // (its luma and measured flow exist by now); nothing generated reads it.
@@ -1073,6 +1626,10 @@ FrameGenViewPlan BuildFrameGenViewPlan(const FrameGenViewRequest& request, const
             cover.outputs = {Texture(FrameGenTextureKind::kFilteredCover, plan.final_flow_level), {}};
             cover.constants.options[1] |= kFrameGenFlagExtrapolate;
             cover.constants.options[1] &= ~kFrameGenFlagFlowPriorWorld;
+            if (implicit_hold) {
+                cover.constants.options[0] =
+                    kFrameGenImplicitFilterHold | (cover.constants.options[0] & (0xffu << kFrameGenFilterSplitShift));
+            }
             if (world) {
                 if (!assist && !prior_world) {
                     append_world();
@@ -1168,6 +1725,13 @@ FrameGenViewPlan BuildFrameGenViewPlan(const FrameGenViewRequest& request, const
             output.inputs[5] = Texture(FrameGenTextureKind::kMotionMap);
             output.constants.options[1] |= kFrameGenFlagEngineBidir;
         }
+        // Research: without depth, near content by the implicit near mask.
+        if (implicit && (request.implicit_uses & kFrameGenImplicitUseResample) != 0 &&
+            output.inputs[5].kind == FrameGenTextureKind::kNone) {
+            output.inputs[5] = Texture(FrameGenTextureKind::kImplicitNear);
+            output.constants.options[1] |= kFrameGenFlagImplicitNear;
+        }
+        ApplyLayers(output, request, tuning, tuning.mode);
         output.outputs = {Texture(FrameGenTextureKind::kOutput), {}};
         output.constants.tuning[0] = fraction;
         output.copy_mask = static_cast<std::uint8_t>(1u << index);
@@ -1301,6 +1865,14 @@ FrameGenViewPlan BuildFrameGenSynthesisPlan(const FrameGenViewRequest& request, 
         output.inputs[5] = Texture(FrameGenTextureKind::kMotionMap);
         output.constants.options[1] |= kFrameGenFlagEngineBidir;
     }
+    // Research: without depth, near content by the implicit near mask the
+    // real frame's analysis built.
+    if (request.implicit_near && (request.implicit_uses & kFrameGenImplicitUseResample) != 0 && !request.depth &&
+        output.inputs[5].kind == FrameGenTextureKind::kNone) {
+        output.inputs[5] = Texture(FrameGenTextureKind::kImplicitNear);
+        output.constants.options[1] |= kFrameGenFlagImplicitNear;
+    }
+    ApplyLayers(output, request, tuning, mode);
     if (shifted) {
         // The map is built for this frame's own eye position: synthesis
         // scales it by one.
@@ -2020,6 +2592,107 @@ FrameGenFlowPrior ParseFrameGenFlowPrior(const std::string& value) {
         start = comma + 1;
     }
     return prior;
+}
+
+FrameGenLayers ParseFrameGenLayers(const std::string& value) {
+    std::string text(value);
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    FrameGenLayers layers;
+    if (text == "1") {
+        layers.enabled = true;
+        return layers;
+    }
+    if (text == "0") {
+        return layers;
+    }
+    std::vector<std::string> fields;
+    for (std::size_t start = 0;;) {
+        const std::size_t comma = text.find(',', start);
+        fields.push_back(text.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    const auto number = [](const std::string& field, float low, float high) -> std::optional<float> {
+        char* end = nullptr;
+        const float parsed = std::strtof(field.c_str(), &end);
+        if (field.empty() || !end || *end != '\0' || !(parsed >= low && parsed <= high)) return std::nullopt;
+        return parsed;
+    };
+    const std::optional<float> still = number(fields[0], 0.0f, 0.3f);
+    if (!still) {
+        return FrameGenLayers{};
+    }
+    layers.enabled = true;
+    layers.still = *still;
+    if (fields.size() > 1 && fields[1] != "any") {
+        layers.margin = number(fields[1], -0.15f, 0.15f);
+    }
+    const std::string words = fields.size() > 2 ? "+" + fields[2] + "+" : std::string();
+    layers.no_cover = words.find("+nocover+") != std::string::npos;
+    layers.extrapolate = words.find("+extrapolate+") != std::string::npos;
+    layers.strict = words.find("+strict+") != std::string::npos;
+    layers.wide = words.find("+wide+") != std::string::npos;
+    layers.rotation = words.find("+rotation+") != std::string::npos;
+    return layers;
+}
+
+FrameGenEdges ParseFrameGenEdges(const std::string& value) {
+    std::string text(value);
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    FrameGenEdges edges;
+    if (text == "1") {
+        edges.enabled = true;
+        return edges;
+    }
+    std::vector<std::string> fields;
+    for (std::size_t start = 0;;) {
+        const std::size_t comma = text.find(',', start);
+        fields.push_back(text.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    const auto number = [](const std::string& field) -> std::optional<float> {
+        char* end = nullptr;
+        const float parsed = std::strtof(field.c_str(), &end);
+        if (field.empty() || !end || *end != '\0' || !(parsed >= 0.0f && parsed <= 15.0f * kFrameGenEdgesStep + 1e-6f)) {
+            return std::nullopt;
+        }
+        return parsed;
+    };
+    const std::optional<float> bias = number(fields[0]);
+    if (!bias) {
+        return FrameGenEdges{};
+    }
+    edges.enabled = true;
+    edges.bias = *bias;
+    if (fields.size() > 1) {
+        if (const std::optional<float> far_bias = number(fields[1])) {
+            edges.far_bias = *far_bias;
+        }
+    }
+    const std::string words = fields.size() > 2 ? "+" + fields[2] + "+" : std::string();
+    edges.one_sided = words.find("+onesided+") != std::string::npos;
+    for (std::uint32_t level = 1; level <= 3; ++level) {
+        if (words.find("+keep" + std::to_string(level) + "+") != std::string::npos) {
+            edges.keep = level;
+        }
+    }
+    edges.extrapolate = words.find("+interpolate+") == std::string::npos;
+    return edges;
+}
+
+float ParseFrameGenFilterSplit(const std::string& value) {
+    if (value == "1") {
+        return 1.0f;
+    }
+    char* end = nullptr;
+    const float parsed = std::strtof(value.c_str(), &end);
+    if (value.empty() || !end || *end != '\0' || !(parsed >= 0.25f && parsed <= 60.0f)) {
+        return 0.0f;
+    }
+    return parsed;
 }
 
 FrameGenFlowShortest ParseFrameGenFlowShortest(const std::string& value) {

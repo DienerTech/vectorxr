@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import GuideLink from '../GuideLink.vue'
 import { clearTurboFaultLogs, clearTurboSafetyBlock, loadRuntimeStatus, type RuntimeStatusEnvelope } from '../../lib/commands'
 import { errorText } from '../../lib/errors'
+import GuideLink from '../GuideLink.vue'
 import { t } from '../../i18n/index.ts'
 import I18nText from '../I18nText.vue'
 
@@ -17,7 +17,7 @@ import TurboRuntimePage from '../TurboRuntimePage.vue'
 import TurboSafetyPage from '../TurboSafetyPage.vue'
 import TurboSafetyToggle from '../TurboSafetyToggle.vue'
 import { turboSafetyBlocks } from '../../lib/turboSafety'
-import { configWarnings } from '../../lib/validation'
+import { turboFrameGenWarnings } from '../../lib/validation'
 import type { ActiveRuntimeInfo, OpenXrLayerSnapshot } from '../../lib/commands'
 import {
   savedBindingConflictWarnings,
@@ -114,7 +114,7 @@ const turboInUse = computed(
 const frameGenInUse = computed(
   () => props.config.modules.framegen.enabled || props.config.modules.framegen.profiles.some((profile) => profile.enabled),
 )
-const frameGenWarnings = computed(() => configWarnings(props.config))
+const frameGenWarnings = computed(() => turboFrameGenWarnings(props.config))
 
 const toolkitConflict = computed(() => {
   if (!turboInUse.value) {

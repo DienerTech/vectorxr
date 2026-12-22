@@ -55,6 +55,18 @@ struct RuntimeStatusDocument {
     std::string framegen_flow;
     std::string framegen_flow_mode;
     std::string framegen_flow_reason;
+    // Performance Crop: CropStateName ("off", "active", "full-size", ...) and
+    // a reason in English, for the app.
+    std::string crop_state;
+    std::string crop_reason;
+    // Sharpening & Color: ImageStateName ("off", "active", "framegen", ...)
+    // and a reason in English, for the app.
+    std::string image_state;
+    std::string image_reason;
+    // Whether the picture shown is sharpened: ImageSharpeningName ("off",
+    // "pending", "on", "unavailable"). The app notes beside the Sharpness
+    // slider when it is asked for and cannot be applied.
+    std::string image_sharpening;
     // The stabilized mirror window: MirrorStateName ("off", "active",
     // "hidden", ...) and a reason in English, for the app.
     std::string mirror_state;

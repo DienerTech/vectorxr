@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "Odcina krawędzie obrazu każdego oka, na które rzadko patrzysz, dzięki czemu gra renderuje mniejsze obrazy z mniejszą liczbą pikseli. Ustaw to dla każdej gry osobno i porównaj liczbę klatek.",
+  "restartNote": "Działa przy następnym uruchomieniu gry.",
+  "restartToApply": {
+    "label": "Uruchom grę ponownie, aby zastosować:",
+    "body": "{label} gra ustala rozmiar swoich obrazów przy starcie, więc włączenie lub wyłączenie Performance Crop i każda zmiana na tej stronie działają od następnego uruchomienia."
+  },
+  "notes": {
+    "title": "Zanim zaczniesz",
+    "summary": "Czarne ramki, ucięty HUD i kiedy to pomaga",
+    "borders": {
+      "label": "Czarne ramki.",
+      "body": "{label} Odcięte krawędzie są w goglach czarne i widzisz mniej po bokach, u góry i u dołu. Zrób przerwę, jeśli czujesz dyskomfort."
+    },
+    "hud": {
+      "label": "Ucięty HUD.",
+      "body": "{label} Elementy HUD i przyrządy blisko krawędzi widoku mogą zostać ucięte."
+    },
+    "fps": {
+      "label": "Brak gwarantowanego wzrostu FPS.",
+      "body": "{label} Pomaga tylko wtedy, gdy gra renderuje w mniejszym rozmiarze, o który prosi VectorXR, a liczbę klatek ogranicza GPU."
+    },
+    "quadviews": {
+      "label": "Z Quadviews.",
+      "body": "{label} W grach Direct3D 11 lub 12, w których VectorXR sam tworzy poczwórne widoki, Performance Crop przycina widoki peryferyjne, a widoki ostrości pozostają wewnątrz przyciętego obszaru. Pozostaje wyłączone z własnymi poczwórnymi widokami gogli (Varjo) oraz w innych grach z włączonym Quadviews."
+    },
+    "runtime": {
+      "label": "Obsługa przez środowisko.",
+      "body": "{label} Wymaga środowiska OpenXR, które pozwala zmienić pole widzenia."
+    },
+    "conflicts": {
+      "label": "Inne warstwy pola widzenia.",
+      "body": "{label} Performance Crop pozostaje wyłączone, dopóki OpenXR-Layer-crop-fov jest załadowany. Przy Quad-Views-Foveated pozostaje wyłączone w grach Direct3D 11, gdy ta warstwa jest w kolejności warstw powyżej VectorXR albo jej ustawienia zmieniają pole widzenia. Z OpenXR Toolkit pozostaw wyłączone jego nadpisywanie pola widzenia: dwie zmiany pola widzenia się sumują. Jeśli OpenXR Toolkit jest w kolejności warstw poniżej VectorXR, jego renderowanie foveated i skalowanie działają na nieprzyciętym obrazie, a rozmiar renderowania jest zmniejszany dwukrotnie: umieść go powyżej VectorXR albo wyłącz te funkcje."
+    }
+  },
+  "status": {
+    "heading": "Uruchomione gry",
+    "unavailable": "Stan środowiska jest chwilowo niedostępny.",
+    "noSession": "Brak uruchomionej aplikacji VR"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Aktywne · mniejsze obrazy",
+    "fullSize": "Włączone, ale gra zachowała obrazy pełnego rozmiaru",
+    "pending": "Czekam na obrazy gry",
+    "immutable": "Niedostępne: środowisko utrzymuje stałe pole widzenia",
+    "noQuery": "Nie zastosowano: gra nie zapytała o rozmiary widoku",
+    "quadviews": "Wyłączone: niedostępne z poczwórnymi widokami tej gry",
+    "layerConflict": "Wyłączone: załadowana jest inna warstwa pola widzenia",
+    "restart": "Uruchom grę ponownie, aby zastosować",
+    "notStereo": "Wyłączone: gra nie renderuje widoku stereo",
+    "off": "Wyłączone",
+    "needsLayer": "Wymaga zaktualizowanej warstwy VectorXR",
+    "unknown": "Stan niedostępny"
+  },
+  "defaultProfile": {
+    "heading": "Profil domyślny",
+    "appliesTo": "Dotyczy gier bez włączonego profilu niestandardowego",
+    "toggleOn": "Profil domyślny włączony",
+    "toggleOff": "Profil domyślny wyłączony",
+    "offNote": "Wyłączone dla gier bez profilu niestandardowego. Profile niestandardowe poniżej nadal włączają je dla swoich gier.",
+    "onWarning": {
+      "label": "Włączone dla każdej gry bez profilu niestandardowego,",
+      "body": "{label} także tych, których HUD leży blisko krawędzi. Bezpieczniej jest zostawić to wyłączone i dodać profil dla każdej sprawdzonej gry."
+    }
+  },
+  "customProfiles": {
+    "heading": "Profile niestandardowe",
+    "description": "Włączaj Performance Crop dla poszczególnych gier. Wygrywa pierwszy włączony pasujący profil.",
+    "add": "Dodaj profil",
+    "empty": "Brak profili niestandardowych. Dodaj profil, aby włączyć Performance Crop dla gry.",
+    "duplicateApplication": "{application} jest już przypisana do profilu {profile}. Wygrywa pierwszy aktywny profil."
+  },
+  "summary": {
+    "kept": "{width}% × {height}%",
+    "none": "Bez przycięcia"
+  },
+  "fields": {
+    "presets": {
+      "heading": "Ustawienia wstępne",
+      "intro": "Punkt wyjścia; dostosuj krawędzie poniżej.",
+      "buttonTitle": "Ustawia górną, dolną i zewnętrzną krawędź",
+      "mild": "Łagodne",
+      "cockpit": "Kokpit",
+      "simRacing": "Sim racing"
+    },
+    "edges": "Odcięte krawędzie",
+    "percentOfImage": "% obrazu oka do odcięcia",
+    "valueLabel": "{edge}, procent",
+    "top": {
+      "label": "Góra",
+      "help": "Odcinane od góry obrazów obu oczu."
+    },
+    "bottom": {
+      "label": "Dół",
+      "help": "Odcinane od dołu obrazów obu oczu."
+    },
+    "vertical": {
+      "label": "Góra i dół",
+      "help": "Odcina tyle samo od góry i od dołu obrazów obu oczu."
+    },
+    "linked": {
+      "label": "Połącz górę i dół",
+      "help": "Jeden suwak ustawia górę i dół razem. Po włączeniu dół przyjmuje wartość góry."
+    },
+    "outer": {
+      "label": "Krawędzie zewnętrzne",
+      "help": "Odcinane od lewej krawędzi lewego oka i prawej krawędzi prawego oka."
+    },
+    "advanced": "Zaawansowane",
+    "inner": {
+      "label": "Strona nosa",
+      "help": "Odcinane od wewnętrznej krawędzi każdego oka, przy nosie. Oba oczy widzą ten obszar, więc odcinaj go ostrożnie."
+    },
+    "result": {
+      "heading": "Wynik",
+      "kept": "Zachowany obraz: {width}% szerokości × {height}% wysokości",
+      "pixels": "Szacowane renderowane piksele: {percent}%",
+      "note": "Pełnego obrazu oka, gdy gra renderuje w rozmiarze, o który prosi VectorXR.",
+      "diagram": "Zachowany obszar obrazu każdego oka",
+      "leftEye": "Lewe oko",
+      "rightEye": "Prawe oko"
+    }
+  },
+  "fill": {
+    "heading": "Wypełnij odcięty obszar",
+    "intro": "Pokazuje obraz w odciętym obszarze zamiast czerni: hełm, ramę wizjera, wyścigowe halo, jednolity kolor albo własny obraz.",
+    "live": "Działa, gdy gra jest uruchomiona",
+    "toggleOn": "Wypełnienie włączone",
+    "toggleOff": "Wypełnienie wyłączone",
+    "offNote": "Wyłączone: odcięty obszar jest czarny.",
+    "style": {
+      "legend": "Obraz",
+      "helmet": {
+        "label": "Hełm",
+        "description": "Otwór hełmu: jasna krawędź wokół widoku, a dalej ciemniejsza skorupa."
+      },
+      "visor": {
+        "label": "Wizjer",
+        "description": "Ciemna rama wizjera z jedną jasną linią wokół widoku i żebrami poniżej."
+      },
+      "halo": {
+        "label": "Wyścigowe halo",
+        "description": "Ciemny kokpit z pałąkiem halo wygiętym nad górną częścią widoku."
+      },
+      "color": {
+        "label": "Jednolity kolor",
+        "description": "Sam kolor zabarwienia."
+      },
+      "image": {
+        "label": "Własny obraz",
+        "description": "Twój plik PNG rozłożony na cały widok obu oczu."
+      }
+    },
+    "tint": {
+      "label": "Zabarwienie",
+      "help": "Mnoży kolory obrazu. Biel zostawia je bez zmian.",
+      "colorAria": "Kolor zabarwienia",
+      "hexAria": "Zabarwienie jako kolor szesnastkowy, na przykład #FFFFFF"
+    },
+    "opacity": {
+      "label": "Krycie",
+      "help": "Jak mocno obraz jest widoczny na czerni odciętego obszaru."
+    },
+    "brightness": {
+      "label": "Jasność",
+      "help": "100 zostawia obraz bez zmian; 200 podwaja jasność."
+    },
+    "softness": {
+      "label": "Miękkość krawędzi",
+      "help": "Jak daleko od obrazu gry obraz wyłania się z czerni. Przy 0 zaczyna się tuż przy krawędzi."
+    },
+    "rounding": {
+      "label": "Zaokrąglenie rogów",
+      "help": "Jak bardzo zaokrąglone są rogi otworu. 0 to odcięty prostokąt, 100 to owal. Gra nadal renderuje prostokąt; wypełnienie zasłania jego rogi.",
+      "needsFill": "Zaokrąglenie rogów wymaga wypełnienia: przy czarnych krawędziach nie ma czego zaokrąglać."
+    },
+    "valueLabel": "{name}, procent",
+    "image": {
+      "title": "Plik obrazu",
+      "none": "Nie wybrano obrazu",
+      "choose": "Wybierz PNG…",
+      "clear": "Wyczyść",
+      "pickerFailed": "Nie udało się otworzyć okna wyboru pliku.",
+      "notPng": "Obraz musi być plikiem PNG."
+    },
+    "fit": {
+      "legend": "Dopasowanie",
+      "stretch": {
+        "label": "Rozciągnij",
+        "description": "Krawędzie obrazu pokrywają się z krawędziami widoku; proporcje mogą się zmienić."
+      },
+      "cover": {
+        "label": "Wypełnij",
+        "description": "Zachowuje proporcje obrazu i pokrywa cały widok; części obrazu są ucinane."
+      },
+      "contain": {
+        "label": "Zmieść",
+        "description": "Zachowuje proporcje obrazu i pokazuje go w całości, z czernią obok."
+      }
+    },
+    "preview": {
+      "heading": "Podgląd",
+      "diagram": "Wypełnienie wokół zachowanego obszaru obrazu każdego oka",
+      "note": "Ogólny model gogli. W VR obraz dopasowuje się do widoku Twoich gogli.",
+      "placeholder": "{file} jest widoczny w goglach; podgląd pokazuje wzór zastępczy.",
+      "noPicture": "Nie wybrano obrazu: odcięty obszar pozostaje czarny."
+    },
+    "notes": {
+      "live": "Zmiany działają, gdy gra jest uruchomiona; ponowne uruchomienie nie jest potrzebne.",
+      "cropOnly": "Widoczne tylko wtedy, gdy Performance Crop jest zastosowane w grze.",
+      "layer": "To własna warstwa VectorXR wokół obrazu gry, nałożona na niego z otworem w miejscu obrazu gry, i przy reprojekcji porusza się razem z obrazem gry, więc nie ma jej na zrzutach ekranu ani w oknie podglądu na monitorze, a Ostrość i kolor jej nie zmienia."
+    }
+  }
+}

@@ -16,7 +16,7 @@ defineEmits<{
   cancel: []
 }>()
 
-const previewModules: ModuleId[] = ['depthxr', 'pivotxr', 'quadviews', 'turbo', 'framegen']
+const previewModules: ModuleId[] = ['depthxr', 'pivotxr', 'quadviews', 'turbo', 'framegen', 'crop', 'image']
 </script>
 
 <template>

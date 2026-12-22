@@ -18,6 +18,7 @@ const props = defineProps<{
   themePreference: ThemePreference;
   languagePreference: LanguagePreference;
   trayEnabled: boolean;
+  launchWithWindows: boolean;
   settingsActionsDisabled: boolean;
 }>();
 
@@ -30,6 +31,7 @@ defineEmits<{
   "update:themePreference": [value: ThemePreference];
   "update:languagePreference": [value: LanguagePreference];
   "update:trayEnabled": [value: boolean];
+  "update:launchWithWindows": [value: boolean];
 }>();
 
 // Rescan inputs: running games look again for bound devices that were not
@@ -157,6 +159,23 @@ async function previewSoundVolume() {
                 @change="$emit('update:trayEnabled', ($event.target as HTMLInputElement).checked)"
               />
               {{ trayEnabled ? t("common.on") : t("common.off") }}
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-[1rem] border p-4 surface-panel-soft">
+            <div class="min-w-0 max-w-2xl">
+              <p class="text-sm font-semibold tracking-tight" style="color: var(--app-text)">{{ t("settings.core.general.launchWithWindows.title") }}</p>
+              <p class="mt-0.5 text-xs leading-5 text-muted">
+                {{ t("settings.core.general.launchWithWindows.description") }}
+              </p>
+            </div>
+            <label class="pill-toggle inline-flex items-center gap-3 rounded-full px-4 py-2 text-sm font-medium">
+              <input
+                :checked="launchWithWindows"
+                class="h-4 w-4 accent-depthxr-copper"
+                type="checkbox"
+                @change="$emit('update:launchWithWindows', ($event.target as HTMLInputElement).checked)"
+              />
+              {{ launchWithWindows ? t("common.on") : t("common.off") }}
             </label>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-3 rounded-[1rem] border p-4 surface-panel-soft">

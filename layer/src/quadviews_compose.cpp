@@ -81,13 +81,19 @@ float SegmentMask(float2 uv, float2 start, float2 end, float thicknessPixels) {
 
 float4 PSMain(VSOut input) : SV_Target {
     float2 uv = saturate(input.uv);
+    // The sampler clamps to the texture, but an OpenXR rectangle may share
+    // it with a neighbouring view or padding. Stop at texel centres.
+    uint pw, ph;
+    peripheralTexture.GetDimensions(pw, ph);
+    float2 peripheralHalf = 0.5 / float2(pw, ph);
     float2 peripheralUv = peripheralSrcRect.xy + uv * peripheralSrcRect.zw;
-    float4 peripheral = peripheralTexture.Sample(linearSampler, peripheralUv);
+    peripheralUv = clamp(peripheralUv, peripheralSrcRect.xy + peripheralHalf,
+                         peripheralSrcRect.xy + peripheralSrcRect.zw - peripheralHalf);
 
     float2 inside = step(focusRect.xy, uv) * step(uv, focusRect.zw);
     float inRect = inside.x * inside.y;
     float edgeAlpha = 0.0;
-    float4 composed = peripheral;
+    float4 composed;
 
     if (inRect >= 0.5) {
         float2 distToEdge = min(uv - focusRect.xy, focusRect.zw - uv);
@@ -97,8 +103,12 @@ float4 PSMain(VSOut input) : SV_Target {
 
         float2 focusUv = saturate((uv - focusRect.xy) / max(focusRect.zw - focusRect.xy, float2(0.0001, 0.0001)));
         float2 focusSampleUv = focusSrcRect.xy + focusUv * focusSrcRect.zw;
-        float2 focusSampleMin = focusSrcRect.xy;
-        float2 focusSampleMax = focusSrcRect.xy + focusSrcRect.zw;
+        uint fw, fh;
+        focusTexture.GetDimensions(fw, fh);
+        float2 focusHalf = 0.5 / float2(fw, fh);
+        float2 focusSampleMin = focusSrcRect.xy + focusHalf;
+        float2 focusSampleMax = focusSrcRect.xy + focusSrcRect.zw - focusHalf;
+        focusSampleUv = clamp(focusSampleUv, focusSampleMin, focusSampleMax);
         float4 focus = focusTexture.SampleLevel(linearSampler, focusSampleUv, 0);
         // Sharpening follows the same smooth transition as the focus image. This prevents
         // maximum local contrast from appearing at the first pixels of the feather.
@@ -124,7 +134,15 @@ float4 PSMain(VSOut input) : SV_Target {
             float3 ceiling = 1.0 + saturate(sign(hi - 1.0)) * (hi + localRange * 0.5 - 1.0);
             focus.rgb = clamp(focus.rgb + detail, 0.0, ceiling);
         }
-        composed = lerp(peripheral, focus, edgeAlpha);
+        // Skip the peripheral texture fetch across the opaque interior of the focus inset (P2).
+        if (edgeAlpha >= 1.0) {
+            composed = focus;
+        } else {
+            float4 peripheral = peripheralTexture.SampleLevel(linearSampler, peripheralUv, 0);
+            composed = lerp(peripheral, focus, edgeAlpha);
+        }
+    } else {
+        composed = peripheralTexture.SampleLevel(linearSampler, peripheralUv, 0);
     }
 
     if (diagnosticParams.x < 0.5) {

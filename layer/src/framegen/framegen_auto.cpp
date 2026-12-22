@@ -509,7 +509,23 @@ FrameGenAutoController::Decision FrameGenAutoController::OnFrame(const Frame& fr
         below_since_.reset();
     }
     // More than 30% of the last second's frames missed the cadence: step up.
-    const bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3;
+    // At 3x or higher with threaded pacing, a GPU-bound game holding ~25-29 fps
+    // at 90 Hz (3.1-3.6 refreshes average) can exhibit quantized (3,3,3,4)-slot
+    // beat frames exceeding 3 * 1.25 refreshes even though its sustained rate is
+    // well above the 1/(multiplier * kLateFactor) threshold (24 fps at 90 Hz)
+    // and closer to 3x (30 fps) than 4x (22.5 fps). Require the 1 s rolling rate
+    // to actually fall below refresh / (multiplier * kLateFactor) before escalating 3x -> 4x.
+    bool marginal_high_mult_beat = false;
+    if (rules_.cadence_filter && frame.threaded && !probing_ && multiplier_ >= 3 && frame.app_frames &&
+        cadence_period > 0) {
+        const double rate = RateSince(*frame.app_frames, now, changed_at_ + settle);
+        const double refresh = 1e9 / static_cast<double>(cadence_period);
+        const double min_hold_rate = refresh / (static_cast<double>(multiplier_) * kLateFactor);
+        if (rate >= min_hold_rate) {
+            marginal_high_mult_beat = true;
+        }
+    }
+    const bool late_share = judged && recent >= 8 && recent_late * 10 > recent * 3 && !marginal_high_mult_beat;
     if (late_share || below) {
         if (late_share) {
             late_percent_ = recent_late * 100 / recent;

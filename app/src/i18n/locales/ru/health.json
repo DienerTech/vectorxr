@@ -49,6 +49,13 @@
       "observed_many": "Обнаружено {count} приложений OpenXR.",
       "observed_other": "Обнаружено {count} приложения OpenXR.",
       "none": "Приложения OpenXR пока не обнаружены."
+    },
+    "layerConflicts": {
+      "label": "Конфликтующие слои OpenXR",
+      "detail_one": "Включён {count} потенциально конфликтующий слой OpenXR ({layers}). Проверьте страницу слоёв OpenXR.",
+      "detail_few": "Включено {count} потенциально конфликтующих слоя OpenXR ({layers}). Проверьте страницу слоёв OpenXR.",
+      "detail_many": "Включено {count} потенциально конфликтующих слоёв OpenXR ({layers}). Проверьте страницу слоёв OpenXR.",
+      "detail_other": "Включено {count} потенциально конфликтующего слоя OpenXR ({layers}). Проверьте страницу слоёв OpenXR."
     }
   },
   "overall": {

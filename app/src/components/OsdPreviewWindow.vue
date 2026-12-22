@@ -22,6 +22,8 @@ channel.onmessage = ({ data }) => {
   diagnostics.value = typeof data.diagnostics === 'string' ? data.diagnostics : ''
   locale.value = isAppLocale(data.locale) ? data.locale : undefined
   document.documentElement.dataset.theme = data.theme === 'dark' ? 'dark' : 'light'
+  if (data.style === 'forward') document.documentElement.dataset.style = 'forward'
+  else delete document.documentElement.dataset.style
   ready.value = true
 }
 channel.postMessage({ type: 'ready' })

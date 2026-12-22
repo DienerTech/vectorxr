@@ -17,6 +17,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent, Wry};
 
 pub const MAIN_WINDOW: &str = "main";
+pub const START_IN_TRAY_ARG: &str = "--start-in-tray";
+const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "VectorXR";
 const TRAY_ID: &str = "vectorxr";
 const ACTION_EVENT: &str = "tray-action";
 // The 32 px mark (Generate-TauriIcons.ps1). The default window icon is the
@@ -290,14 +293,11 @@ fn build(app: &AppHandle, status: &TrayStatus) -> tauri::Result<(TrayIcon<Wry>, 
     Ok((tray, menu))
 }
 
-// The icon is built once and hidden while Off: the builder's menu handler is
-// app-wide and is never removed, so a rebuild would run every click again.
-#[tauri::command]
-pub fn configure_tray(app: AppHandle, state: State<'_, TrayState>, mode: TrayMode) -> Result<(), String> {
+pub fn set_tray_mode(app: &AppHandle, state: &TrayState, mode: TrayMode) -> Result<(), String> {
     let mut inner = state.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     inner.mode = mode;
     if mode != TrayMode::Off && inner.tray.is_none() {
-        let (tray, menu) = build(&app, &inner.status).map_err(|error| error.to_string())?;
+        let (tray, menu) = build(app, &inner.status).map_err(|error| error.to_string())?;
         inner.tray = Some(tray);
         inner.menu = Some(menu);
     }
@@ -305,6 +305,155 @@ pub fn configure_tray(app: AppHandle, state: State<'_, TrayState>, mode: TrayMod
         tray.set_visible(mode != TrayMode::Off).map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+// The icon is built once and hidden while Off: the builder's menu handler is
+// app-wide and is never removed, so a rebuild would run every click again.
+#[tauri::command]
+pub fn configure_tray(app: AppHandle, state: State<'_, TrayState>, mode: TrayMode) -> Result<(), String> {
+    set_tray_mode(&app, &state, mode)?;
+    // Never leave the user with both the window hidden and no tray icon.
+    if mode == TrayMode::Off {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+            if window.is_visible().map(|v| !v).unwrap_or(false) {
+                show_main_window(&app);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn started_in_tray() -> bool {
+    std::env::args().any(|arg| arg == START_IN_TRAY_ARG)
+}
+
+#[cfg(windows)]
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[tauri::command]
+pub fn get_launch_with_windows() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+            REG_VALUE_TYPE,
+        };
+        let subkey = to_wide_null(RUN_KEY_PATH);
+        let value_name = to_wide_null(RUN_VALUE_NAME);
+        let mut key = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut key)
+        };
+        if opened == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if opened != ERROR_SUCCESS {
+            return Err(format!("Failed to open Windows Run key (code {})", opened.0));
+        }
+        let mut value_type = REG_VALUE_TYPE::default();
+        let mut size: u32 = 0;
+        let queried = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut value_type),
+                None,
+                Some(&mut size),
+            )
+        };
+        let _ = unsafe { RegCloseKey(key) };
+        if queried == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if queried != ERROR_SUCCESS {
+            return Err(format!("Failed to read Windows Run entry (code {})", queried.0));
+        }
+        Ok(value_type == REG_SZ && size > 2)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn set_launch_with_windows(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        let subkey = to_wide_null(RUN_KEY_PATH);
+        let value_name = to_wide_null(RUN_VALUE_NAME);
+        if !enabled {
+            let mut key = HKEY::default();
+            let opened = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    Some(0),
+                    KEY_SET_VALUE,
+                    &mut key,
+                )
+            };
+            if opened == ERROR_FILE_NOT_FOUND {
+                return Ok(false);
+            }
+            if opened != ERROR_SUCCESS {
+                return Err(format!("Failed to open Windows Run key (code {})", opened.0));
+            }
+            let deleted = unsafe { RegDeleteValueW(key, PCWSTR(value_name.as_ptr())) };
+            let _ = unsafe { RegCloseKey(key) };
+            if deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND {
+                return Err(format!("Failed to remove Windows Run entry (code {})", deleted.0));
+            }
+            return Ok(false);
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = format!("\"{}\" {}", exe.display(), START_IN_TRAY_ARG);
+        let wide = to_wide_null(&command);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * std::mem::size_of::<u16>())
+        };
+        let mut key = HKEY::default();
+        let created = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if created != ERROR_SUCCESS {
+            return Err(format!("Failed to open Windows Run key (code {})", created.0));
+        }
+        let written = unsafe {
+            RegSetValueExW(key, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+        };
+        let _ = unsafe { RegCloseKey(key) };
+        if written != ERROR_SUCCESS {
+            return Err(format!("Failed to write Windows Run entry (code {})", written.0));
+        }
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Launch with Windows is only supported on Windows.".to_string())
+    }
 }
 
 #[tauri::command]

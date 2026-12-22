@@ -38,6 +38,10 @@
       "trackSeenApps": {
         "title": "Rastrear aplicativos XR descobertos",
         "description": "Anota o nome do executável e o horário da primeira e da última vez em que os aplicativos OpenXR que você inicia foram vistos, para que você possa registrá-los facilmente na página Descoberta. Todos os dados são mantidos localmente neste PC."
+      },
+      "launchWithWindows": {
+        "title": "Iniciar com o Windows",
+        "description": "Inicia o VectorXR automaticamente ao entrar no Windows, minimizado na bandeja do sistema. Ativa o ícone da bandeja enquanto ligado. Salvo apenas neste PC."
       }
     },
     "logging": {
@@ -82,6 +86,7 @@
   },
   "fileTypes": {
     "jsonConfig": "Configuração JSON",
-    "wavAudio": "Áudio WAV"
+    "wavAudio": "Áudio WAV",
+    "pngImage": "Imagem PNG"
   }
 }

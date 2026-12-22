@@ -3,17 +3,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <Windows.h>
 
 namespace {
@@ -265,14 +270,18 @@ public:
     static bool Gaze() {
         QuadViewsResolvedSettings settings{}; settings.tracking_mode = QuadViewsTrackingMode::Eye;
         double yaw{}, pitch{};
-        return Layer().LocateEyeGazeFocusOffsets(session, Handle<XrSpace>(9), 123456, settings, &yaw, &pitch);
+        auto& layer = Layer();
+        std::unique_lock<std::mutex> lock(layer.mutex_);
+        return layer.LocateEyeGazeFocusOffsets(lock, session, Handle<XrSpace>(9), 123456, settings, &yaw, &pitch);
     }
     // The gaze for a frame at `time`.
     static bool GazeAt(XrTime time) {
         gaze_time = time;
         QuadViewsResolvedSettings settings{}; settings.tracking_mode = QuadViewsTrackingMode::Eye;
         double yaw{}, pitch{};
-        return Layer().LocateEyeGazeFocusOffsets(session, Handle<XrSpace>(9), time, settings, &yaw, &pitch);
+        auto& layer = Layer();
+        std::unique_lock<std::mutex> lock(layer.mutex_);
+        return layer.LocateEyeGazeFocusOffsets(lock, session, Handle<XrSpace>(9), time, settings, &yaw, &pitch);
     }
     static bool GoodAppSync() { return Layer().last_app_action_sync_time_.has_value(); }
     static bool GoodPrivateSync() { return Layer().last_eye_gaze_self_sync_time_.has_value(); }
@@ -289,6 +298,7 @@ public:
     // A live Tracking Mode change in an emulated quadviews session.
     static void Track(QuadViewsTrackingMode mode) {
         auto& l = Layer();
+        l.application_can_select_quad_views_ = true;
         l.quadviews_session_active_ = true; l.d3d11_graphics_extension_requested_ = true;
         const auto previous = l.resolved_settings_.quadviews.tracking_mode;
         l.resolved_settings_.quadviews.tracking_mode = mode;
@@ -311,6 +321,7 @@ public:
         l.resolved_settings_.quadviews.tracking_mode = QuadViewsTrackingMode::Eye;
         l.resolved_settings_generation_ = l.config_generation_;
         l.resolved_settings_session_ = l.active_session_;
+        l.application_can_select_quad_views_ = true;
         l.quadviews_session_active_ = true;
         l.varjo_compatible_quadviews_active_ = true;
         l.varjo_foveated_rendering_extension_requested_ = true;
@@ -388,20 +399,24 @@ public:
     }
     // xrGetVisibilityMaskKHR in an emulated quad views session, settings as
     // set here (no file is read); the layer's state is restored after.
-    static XrResult QuadVisibilityMask(uint32_t view, XrVisibilityMaskTypeKHR type, XrVisibilityMaskKHR* mask) {
+    static XrResult QuadVisibilityMask(uint32_t view, XrVisibilityMaskTypeKHR type, XrVisibilityMaskKHR* mask,
+                                       bool d3d11 = true) {
         auto& l = Layer();
         const bool loaded = l.has_loaded_config_;
         const auto settings = l.resolved_settings_;
         const auto generation = l.resolved_settings_generation_;
         const auto resolved_session = l.resolved_settings_session_;
+        const bool prev_d3d11 = l.d3d11_graphics_extension_requested_;
         l.has_loaded_config_ = true;
         l.resolved_settings_ = {};
         l.resolved_settings_.core.enabled = true;
         l.resolved_settings_.quadviews.enabled = true;
         l.resolved_settings_generation_ = l.config_generation_;
         l.resolved_settings_session_ = l.active_session_;
+        l.application_can_select_quad_views_ = true;
         l.quadviews_session_active_ = true;
         l.varjo_compatible_quadviews_active_ = false;
+        l.d3d11_graphics_extension_requested_ = d3d11;
         l.next_get_visibility_mask_khr_ = &VisibilityMask;
         const XrResult result = l.GetVisibilityMaskKHR(
             session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET, view, type, mask);
@@ -409,8 +424,273 @@ public:
         l.resolved_settings_ = settings;
         l.resolved_settings_generation_ = generation;
         l.resolved_settings_session_ = resolved_session;
+        l.d3d11_graphics_extension_requested_ = prev_d3d11;
         l.quadviews_session_active_.reset();
         return result;
+    }
+    static void TestWave3Regressions() {
+        auto& l = Layer();
+        // 2.29: Retry xrAttachSessionActionSets without private gaze set if private set causes failure.
+        Prepare();
+        Resources();
+        l.next_attach_session_action_sets_ = [](XrSession, const XrSessionActionSetsAttachInfo* info) -> XrResult {
+            ++attachments;
+            for (uint32_t i = 0; i < info->countActionSets; ++i) {
+                if (info->actionSets[i] == private_set) return XR_ERROR_RUNTIME_FAILURE;
+            }
+            runtime_sets.assign(info->actionSets, info->actionSets + info->countActionSets);
+            return XR_SUCCESS;
+        };
+        Expect(AttachApp() == XR_SUCCESS && attachments == 2 && runtime_sets == std::vector<XrActionSet>{app_set} &&
+                   !l.eye_gaze_action_set_attachment_.PrivateActionSetAttached() &&
+                   l.eye_gaze_action_set_attachment_.SessionAttachmentCompleted(),
+               "2.29: attach must retry without private gaze set when private set fails");
+
+        // 2.29: App-created action set suppresses delayed fallback attachment.
+        Prepare();
+        Resources();
+        XrActionSetCreateInfo set_info{XR_TYPE_ACTION_SET_CREATE_INFO};
+        XrActionSet created_set = XR_NULL_HANDLE;
+        Expect(l.CreateActionSet(instance, &set_info, &created_set) == XR_SUCCESS, "create app action set");
+        Frames(150);
+        Fallback();
+        Expect(attachments == 0 && !l.eye_gaze_fallback_possible_.load(),
+               "2.29: app-created action set must suppress delayed eye-gaze fallback");
+
+        // 1.11: Vulkan non-native session must NOT synthesize quad-views queries.
+        Prepare();
+        l.has_loaded_config_ = true;
+        l.resolved_settings_ = {};
+        l.resolved_settings_.core.enabled = true;
+        l.resolved_settings_.quadviews.enabled = true;
+        l.resolved_settings_generation_ = l.config_generation_;
+        l.resolved_settings_session_ = l.active_session_;
+        l.application_can_select_quad_views_ = true;
+        l.quadviews_session_active_ = true;
+        l.varjo_compatible_quadviews_active_ = false;
+        l.d3d11_graphics_extension_requested_ = false;
+        l.next_get_system_properties_ = [](XrInstance, XrSystemId, XrSystemProperties* props) -> XrResult {
+            if (props && props->next) {
+                reinterpret_cast<XrSystemFoveatedRenderingPropertiesVARJO*>(props->next)->supportsFoveatedRendering =
+                    XR_FALSE;
+            }
+            return XR_SUCCESS;
+        };
+        XrSystemFoveatedRenderingPropertiesVARJO fov_props{XR_TYPE_SYSTEM_FOVEATED_RENDERING_PROPERTIES_VARJO};
+        fov_props.supportsFoveatedRendering = XR_FALSE;
+        XrSystemProperties sys_props{XR_TYPE_SYSTEM_PROPERTIES, &fov_props};
+        Expect(l.GetSystemProperties(instance, 1, &sys_props) == XR_SUCCESS &&
+                   fov_props.supportsFoveatedRendering == XR_FALSE,
+               "1.11: Vulkan non-native session must not advertise emulated foveated rendering");
+        static XrViewConfigurationType last_enum_views_cfg = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        l.next_enumerate_view_configuration_views_ = [](XrInstance, XrSystemId, XrViewConfigurationType cfg, uint32_t,
+                                                        uint32_t* count, XrViewConfigurationView*) -> XrResult {
+            last_enum_views_cfg = cfg;
+            *count = 0;
+            return XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
+        };
+        uint32_t view_count = 0;
+        Expect(l.EnumerateViewConfigurationViews(instance, 1,
+                                                 XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET, 0,
+                                                 &view_count, nullptr) == XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED &&
+                   last_enum_views_cfg == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET,
+               "1.11: Vulkan non-native EnumerateViewConfigurationViews must pass through unchanged");
+        XrVisibilityMaskKHR mask{XR_TYPE_VISIBILITY_MASK_KHR};
+        static XrViewConfigurationType last_mask_cfg = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        l.next_get_visibility_mask_khr_ = [](XrSession, XrViewConfigurationType cfg, uint32_t, XrVisibilityMaskTypeKHR,
+                                             XrVisibilityMaskKHR*) -> XrResult {
+            last_mask_cfg = cfg;
+            return XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
+        };
+        Expect(l.GetVisibilityMaskKHR(session, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET, 2,
+                                      XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR, &mask) ==
+                       XR_ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED &&
+                   last_mask_cfg == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET,
+               "1.11: Vulkan non-native GetVisibilityMaskKHR must pass through unchanged");
+
+        // 2.27: OpenXR 1.1 native PRIMARY_STEREO_WITH_FOVEATED_INSET activates native Varjo-compatible mode.
+        Prepare();
+        l.openxr_1_1_api_ = true;
+        l.varjo_compatible_quadviews_active_ = false;
+        l.runtime_native_quad_probed_ = false;
+        l.next_enumerate_view_configurations_ = [](XrInstance, XrSystemId, uint32_t cap, uint32_t* out,
+                                                   XrViewConfigurationType* types) -> XrResult {
+            *out = 2;
+            if (types && cap >= 2) {
+                types[0] = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                types[1] = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO_WITH_FOVEATED_INSET;
+            }
+            return XR_SUCCESS;
+        };
+        std::array<XrViewConfigurationType, 2> configs{};
+        uint32_t config_count = 0;
+        Expect(l.EnumerateViewConfigurations(instance, 1, 2, &config_count, configs.data()) == XR_SUCCESS &&
+                   l.varjo_compatible_quadviews_active_,
+               "2.27: OpenXR 1.1 native foveated-inset runtime must enable varjo_compatible_quadviews_active_");
+
+        // 2.28: AbandonInstance clears next_get_instance_proc_addr_ so GetInstanceProcAddr never dereferences it.
+        Prepare();
+        l.next_get_instance_proc_addr_ = [](XrInstance, const char*, PFN_xrVoidFunction*) -> XrResult {
+            Expect(false, "2.28: stale next_get_instance_proc_addr_ must never be invoked after AbandonInstance");
+            return XR_SUCCESS;
+        };
+        l.AbandonInstance();
+        PFN_xrVoidFunction fn = reinterpret_cast<PFN_xrVoidFunction>(1);
+        Expect(l.GetInstanceProcAddr(instance, "xrGetSystem", &fn) == XR_ERROR_HANDLE_INVALID && fn == nullptr,
+               "2.28: GetInstanceProcAddr after AbandonInstance must fail with XR_ERROR_HANDLE_INVALID");
+
+        // 2.30: EndInstance tears down child-session local state even if DestroySession was skipped.
+        Prepare();
+        l.next_destroy_instance_ = [](XrInstance) -> XrResult { return XR_SUCCESS; };
+        QuadSwapchain(777, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT);
+        l.capture_holds_releases_ = true;
+        l.held_layer_releases_.push_back({Handle<XrSwapchain>(777), false, false});
+        l.next_release_swapchain_image_ = [](XrSwapchain, const XrSwapchainImageReleaseInfo*) -> XrResult {
+            return XR_SUCCESS;
+        };
+        Expect(l.EndInstance(instance, true) == XR_SUCCESS && l.tracked_swapchains_.empty() &&
+                   l.held_layer_releases_.empty() && !l.capture_holds_releases_,
+               "2.30: EndInstance must clear child-session swapchain and held-release state");
+
+        // 2.13: Duplicate/unwaited xrReleaseSwapchainImage while a prior release is deferred
+        // must return XR_ERROR_CALL_ORDER_INVALID without forwarding or mutating state.
+        Prepare();
+        QuadSwapchain(888, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT);
+        const XrSwapchain sc213 = Handle<XrSwapchain>(888);
+        auto& info213 = l.tracked_swapchains_.at(sc213);
+        info213.image_states.Acquire(0); // acquired, NOT waited
+        info213.deferred_release_count = 1;
+        static bool s_213_forwarded = false;
+        s_213_forwarded = false;
+        l.next_release_swapchain_image_ = [](XrSwapchain, const XrSwapchainImageReleaseInfo*) -> XrResult {
+            s_213_forwarded = true;
+            return XR_SUCCESS;
+        };
+        XrSwapchainImageReleaseInfo rel_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        Expect(l.ReleaseSwapchainImage(sc213, &rel_info) == XR_ERROR_CALL_ORDER_INVALID && !s_213_forwarded &&
+                   info213.deferred_release_count == 1,
+               "2.13: unwaited/duplicate release must be rejected without overtaking deferred release");
+    }
+
+    static void TestExp1AuditRegressions() {
+        auto& l = Layer();
+
+        // E1-2: Unrelated xrDestroySpace must NOT bump swapchain_compositor_generation_
+        // (only session_lifecycle_generation_), and an actual compositor generation
+        // change during acquire/wait must preserve awaiting_index or release the
+        // waited image instead of stranding it.
+        Prepare();
+        SharpenRuntime();
+        SharpenTargetBuilt();
+        l.next_destroy_space_ = [](XrSpace) -> XrResult { return XR_SUCCESS; };
+        const std::uint64_t comp_gen_before = l.swapchain_compositor_generation_;
+        const std::uint64_t sess_gen_before = l.session_lifecycle_generation_;
+        Expect(l.DestroySpace(Handle<XrSpace>(701)) == XR_SUCCESS, "E1-2: unrelated DestroySpace");
+        Expect(l.session_lifecycle_generation_ == sess_gen_before + 1 &&
+                   l.swapchain_compositor_generation_ == comp_gen_before,
+               "E1-2: unrelated xrDestroySpace must not bump swapchain_compositor_generation_");
+
+        // E1-2 (acquire abort preserves awaiting_index):
+        {
+            auto& target = l.d3d11_focus_sharpen_.targets[0];
+            target.awaiting_index.reset();
+            l.next_acquire_swapchain_image_ = [](XrSwapchain, const XrSwapchainImageAcquireInfo*,
+                                                 uint32_t* out) -> XrResult {
+                *out = 1;
+                ++Layer().swapchain_compositor_generation_;
+                return XR_SUCCESS;
+            };
+            uint32_t idx = 99;
+            const char* reason = nullptr;
+            std::unique_lock<std::mutex> lk(l.mutex_);
+            Expect(!l.AcquireFocusSharpenImage(target, &idx, &reason, &lk) && target.awaiting_index == 1u,
+                   "E1-2: abort after acquire must preserve awaiting_index for retry");
+        }
+
+        // E1-2 (wait abort releases waited image):
+        {
+            SharpenRuntime();
+            SharpenTargetBuilt();
+            auto& target = l.d3d11_focus_sharpen_.targets[0];
+            target.awaiting_index.reset();
+            static int e12_releases = 0;
+            e12_releases = 0;
+            l.next_wait_swapchain_image_ = [](XrSwapchain, const XrSwapchainImageWaitInfo*) -> XrResult {
+                ++Layer().swapchain_compositor_generation_;
+                return XR_SUCCESS;
+            };
+            l.next_release_swapchain_image_ = [](XrSwapchain, const XrSwapchainImageReleaseInfo*) -> XrResult {
+                ++e12_releases;
+                return XR_SUCCESS;
+            };
+            uint32_t idx = 99;
+            const char* reason = nullptr;
+            std::unique_lock<std::mutex> lk(l.mutex_);
+            Expect(!l.AcquireFocusSharpenImage(target, &idx, &reason, &lk) && e12_releases == 1 &&
+                       !target.awaiting_index.has_value(),
+                   "E1-2: abort after successful wait must release the waited output image");
+        }
+
+        // E1-7: Startup private eye-gaze self-sync must be serialized against
+        // the app's first xrSyncActions so a private-only sync can never land
+        // after the app's first sync and deactivate app action sets.
+        Prepare();
+        Resources();
+        Expect(AttachApp() == XR_SUCCESS, "E1-7: attach app+private action sets");
+        FocusEvent(XR_SESSION_STATE_FOCUSED);
+        struct SyncOrderState {
+            std::mutex m;
+            std::condition_variable cv;
+            bool self_sync_entered{false};
+            bool allow_self_sync_exit{false};
+            bool app_sync_entered_before_self_exited{false};
+            std::vector<bool> call_included_app_set;
+        };
+        static SyncOrderState* g_sync = nullptr;
+        SyncOrderState sync_state;
+        g_sync = &sync_state;
+        l.next_sync_actions_ = [](XrSession, const XrActionsSyncInfo* info) -> XrResult {
+            bool has_app = false;
+            for (uint32_t i = 0; i < info->countActiveActionSets; ++i) {
+                if (info->activeActionSets[i].actionSet == app_set) has_app = true;
+            }
+            if (!has_app) {
+                std::unique_lock<std::mutex> lk(g_sync->m);
+                g_sync->call_included_app_set.push_back(false);
+                g_sync->self_sync_entered = true;
+                g_sync->cv.notify_all();
+                g_sync->cv.wait_for(lk, std::chrono::seconds(2), [] { return g_sync->allow_self_sync_exit; });
+            } else {
+                std::scoped_lock lk(g_sync->m);
+                if (g_sync->self_sync_entered && !g_sync->allow_self_sync_exit) {
+                    g_sync->app_sync_entered_before_self_exited = true;
+                }
+                g_sync->call_included_app_set.push_back(true);
+                g_sync->cv.notify_all();
+            }
+            return XR_SUCCESS;
+        };
+        std::thread gaze_thread([] { (void)Gaze(); });
+        {
+            std::unique_lock<std::mutex> lk(sync_state.m);
+            Expect(sync_state.cv.wait_for(lk, std::chrono::seconds(2), [&] { return sync_state.self_sync_entered; }),
+                   "E1-7: startup private self-sync did not enter");
+        }
+        std::thread app_thread([] { Expect(SyncApp() == XR_SUCCESS, "E1-7: app first SyncActions failed"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        {
+            std::scoped_lock lk(sync_state.m);
+            Expect(!sync_state.app_sync_entered_before_self_exited && sync_state.call_included_app_set.size() == 1,
+                   "E1-7: app first SyncActions must serialize behind in-flight private self-sync");
+            sync_state.allow_self_sync_exit = true;
+            sync_state.cv.notify_all();
+        }
+        gaze_thread.join();
+        app_thread.join();
+        Expect(sync_state.call_included_app_set == std::vector<bool>{false, true},
+               "E1-7: private self-sync must complete strictly before first app SyncActions (never overtake it)");
+        g_sync = nullptr;
+        Prepare();
     }
     // The swapchains the compositor prewarm takes as its four inputs.
     static std::set<uintptr_t> PrewarmInputs() {
@@ -596,17 +876,29 @@ int main() {
         Expect(syncs == 2 && state_queries == 0, "fresh unfocused app attempt must throttle private retry/query");
         FocusEvent(XR_SESSION_STATE_VISIBLE); Peer::AgeAttempts(); Peer::Gaze();
         Expect(syncs == 2 && state_queries == 1, "known lost focus must suspend private sync but still read gaze state");
+        // 1.9: Once the application has synced actions, focus return must NOT
+        // run standalone private self-sync (which would deactivate app action sets).
         FocusEvent(XR_SESSION_STATE_FOCUSED); sync_result = XR_SUCCESS; Peer::Gaze();
-        Expect(syncs == 3 && state_queries == 2 && Peer::GoodPrivateSync(), "focus return must allow current focused input");
-        Peer::Gaze(); Expect(syncs == 3 && source_queries <= 1, "fresh sync and source probes must be bounded");
+        Expect(syncs == 2 && state_queries == 1 && !Peer::GoodPrivateSync(),
+               "1.9: focus return after app sync must not self-sync alone");
+        Expect(SyncApp() == XR_SUCCESS && Peer::GoodAppSync() && syncs == 3,
+               "app sync after focus return must restore focused gaze");
+        Peer::Gaze(); Expect(syncs == 3 && state_queries == 2 && source_queries <= 1,
+                             "fresh app sync and source probes must be bounded");
+        // 1.9: A >100 ms hitch after focused app sync must not self-sync either.
+        Peer::AgeAttempts();
+        runtime_gaze_active = true;
+        Expect(Peer::Gaze() && syncs == 3 && gaze_locates == 1,
+               "1.9: hitch after app sync must reuse synced gaze without standalone self-sync");
+        runtime_gaze_active = false;
         FocusEvent(XR_SESSION_STATE_VISIBLE, Handle<XrSession>(99)); Peer::Gaze();
         Expect(state_queries == 4, "another session's events must not change focus");
         runtime_gaze_active = true;
-        Expect(Peer::Gaze() && gaze_locates == 1, "focused active action must yield tracked gaze");
+        Expect(Peer::Gaze() && gaze_locates == 2, "focused active action must yield tracked gaze");
         // SteamVR hands input focus to a floating window while the game stays visible.
         FocusEvent(XR_SESSION_STATE_VISIBLE);
         const int unfocused_syncs = syncs;
-        Expect(Peer::Gaze() && gaze_locates == 2 && syncs == unfocused_syncs,
+        Expect(Peer::Gaze() && gaze_locates == 3 && syncs == unfocused_syncs,
                "a visible session must keep gaze the runtime still reports live, without syncing");
         for (int i = 0; i < 44; ++i) Peer::Gaze();
         Expect(!Peer::Gaze(), "an unchanging gaze pose while unfocused must be treated as stale");
@@ -616,7 +908,10 @@ int main() {
                "gaze the runtime reports inactive while unfocused must fall back");
         runtime_gaze_active = true;
         FocusEvent(XR_SESSION_STATE_FOCUSED);
-        Expect(Peer::Gaze() && gaze_locates == inactive_locates + 1, "focus return must reacquire valid gaze");
+        Expect(!Peer::Gaze() && syncs == unfocused_syncs,
+               "1.9: focus return after app sync must wait for app sync rather than self-syncing");
+        Expect(SyncApp() == XR_SUCCESS && Peer::Gaze() && gaze_locates == inactive_locates + 1,
+               "focus return followed by app sync must reacquire valid gaze");
         runtime_gaze_active = false; // Model a higher-priority application binding suppressing ours.
         const int before_suppression_suggestions = suggestions;
         Expect(!Peer::Gaze() && suggestions == before_suppression_suggestions && attachments == 1,
@@ -963,6 +1258,8 @@ int main() {
         Expect(head && head->eyes[0].overlay.shown && !head->eyes[0].overlay.eye_tracking &&
                    !head->eyes[0].overlay.gaze,
                "a head-tracked frame must show the overlay without eye tracking or its gaze");
+        Peer::TestWave3Regressions();
+        Peer::TestExp1AuditRegressions();
         Peer::Prepare();
         std::cout << "Eye-gaze handshake tests passed.\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

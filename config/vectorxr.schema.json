@@ -219,8 +219,22 @@
       "type": "object",
       "additionalProperties": false,
       "allOf": [
-        { "not": { "required": ["toggleBinding", "toggleBindings"] } },
-        { "not": { "required": ["cycleBinding", "cycleBindings"] } }
+        {
+          "not": {
+            "required": [
+              "toggleBinding",
+              "toggleBindings"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "cycleBinding",
+              "cycleBindings"
+            ]
+          }
+        }
       ],
       "properties": {
         "enabled": {
@@ -794,7 +808,14 @@
       "type": "object",
       "additionalProperties": false,
       "allOf": [
-        { "not": { "required": ["toggleAnchor", "toggleAnchorBindings"] } }
+        {
+          "not": {
+            "required": [
+              "toggleAnchor",
+              "toggleAnchorBindings"
+            ]
+          }
+        }
       ],
       "oneOf": [
         {
@@ -1506,8 +1527,22 @@
       "type": "object",
       "additionalProperties": false,
       "allOf": [
-        { "not": { "required": ["toggleBinding", "toggleBindings"] } },
-        { "not": { "required": ["metricsBinding", "metricsBindings"] } }
+        {
+          "not": {
+            "required": [
+              "toggleBinding",
+              "toggleBindings"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "metricsBinding",
+              "metricsBindings"
+            ]
+          }
+        }
       ],
       "properties": {
         "experimental": {
@@ -1719,7 +1754,11 @@
         },
         "interpolateFlow": {
           "type": "string",
-          "enum": ["auto", "hardware", "shader"],
+          "enum": [
+            "auto",
+            "hardware",
+            "shader"
+          ],
           "default": "auto",
           "description": "When hardware motion estimation is selected, Interpolate automatically falls back to shader flow when hardware is late, then periodically retries. hardware or shader pins the source."
         },
@@ -1761,7 +1800,10 @@
         },
         "autoLowestRate": {
           "type": "string",
-          "enum": ["off", "2x"],
+          "enum": [
+            "off",
+            "2x"
+          ],
           "default": "off",
           "description": "The lowest rate Fixed Auto uses. With 2x, Auto keeps generating at 2x even while the game could hold the refresh rate by itself, and steps to 3x or 4x as the game needs. Read only while frameMultiplier is auto."
         },
@@ -1816,7 +1858,14 @@
       "type": "object",
       "additionalProperties": false,
       "allOf": [
-        { "not": { "required": ["toggleBinding", "toggleBindings"] } }
+        {
+          "not": {
+            "required": [
+              "toggleBinding",
+              "toggleBindings"
+            ]
+          }
+        }
       ],
       "description": "Experimental Frame Generation. Optional; configs without it use the defaults.",
       "properties": {
@@ -2018,6 +2067,12 @@
         },
         "mirror": {
           "$ref": "#/$defs/mirrorModule"
+        },
+        "crop": {
+          "$ref": "#/$defs/cropModule"
+        },
+        "image": {
+          "$ref": "#/$defs/imageModule"
         }
       }
     },
@@ -2083,6 +2138,300 @@
         },
         "pitchDown": {
           "$ref": "#/$defs/pivotPositionDirection"
+        }
+      }
+    },
+    "cropFillSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Performance Crop's fill: a picture shown in the area the crop cut away, instead of black. It is a composition layer of VectorXR's own under the game's image, shown only while Performance Crop is applied. Optional; without it the fill is off. Unlike the crop's edges, changes apply while the game runs. The layer rejects the file for a number outside its range, an unknown style or fit, or a tint that is not # and six hex digits.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Shows the picture in the cropped area. Off leaves it black."
+        },
+        "style": {
+          "type": "string",
+          "enum": [
+            "helmet",
+            "visor",
+            "halo",
+            "color",
+            "image"
+          ],
+          "default": "helmet",
+          "description": "The picture: a helmet's opening, a visor's frame, a racing car's halo bar, the tint alone, or the PNG at imagePath."
+        },
+        "tint": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$",
+          "default": "#FFFFFF",
+          "description": "Colour as #RRGGBB that multiplies the picture's colours. White leaves them unchanged."
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 100,
+          "description": "Percent of the picture shown over the black of the cropped area."
+        },
+        "brightness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 200,
+          "default": 100,
+          "description": "Percent brightness of the picture. 100 leaves it unchanged."
+        },
+        "softness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 30,
+          "description": "How far from the game's image the picture fades in from black. 0 starts it at the edge."
+        },
+        "rounding": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0,
+          "description": "How round the corners of the fill's opening are. 0 is the cropped rectangle, 100 an oval. The game still renders the rectangle; the fill covers its corners."
+        },
+        "imagePath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path of a PNG file, used by the image style. Empty for none."
+        },
+        "imageFit": {
+          "type": "string",
+          "enum": [
+            "stretch",
+            "cover",
+            "contain"
+          ],
+          "default": "stretch",
+          "description": "How the PNG is laid over both eyes' whole field of view: stretch puts its edges on the view's, cover keeps its proportions and covers the view (parts cut off), contain keeps its proportions and shows all of it (black beside it)."
+        }
+      }
+    },
+    "cropSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Performance Crop: percentages of each eye image (tangent-space image fraction) cut away. The layer clamps each edge to 0-40. Applies when the VR application next starts: the game allocates its images at startup.",
+      "properties": {
+        "top": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40,
+          "default": 0,
+          "description": "Percent cut from the top of both eyes' images."
+        },
+        "bottom": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40,
+          "default": 0,
+          "description": "Percent cut from the bottom of both eyes' images."
+        },
+        "outer": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40,
+          "default": 0,
+          "description": "Percent cut from the left eye's left edge and the right eye's right edge."
+        },
+        "inner": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 40,
+          "default": 0,
+          "description": "Percent cut from the nose side of each eye (advanced)."
+        },
+        "linked": {
+          "type": "boolean",
+          "default": false,
+          "description": "App convenience: top and bottom move together. The layer ignores it."
+        },
+        "fill": {
+          "$ref": "#/$defs/cropFillSettings"
+        }
+      }
+    },
+    "cropProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "enabled",
+        "applicationIds",
+        "settings"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Applies when the VR application next starts. The first enabled profile listing the application wins."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "custom",
+            "disable"
+          ],
+          "deprecated": true,
+          "description": "Legacy profile mode accepted by the layer for parity with other modules. The desktop app does not write it."
+        },
+        "applicationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "uniqueItems": true
+        },
+        "settings": {
+          "$ref": "#/$defs/cropSettings"
+        }
+      }
+    },
+    "cropModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Performance Crop: renders a narrower field of view so the game allocates smaller images. Optional; configs without it use the defaults (off). Stays off for an application while VectorXR Quadviews is on for it, when the runtime does not allow a changed field of view, and while another field-of-view layer (OpenXR-Layer-crop-fov, OpenXR Toolkit's FOV override) is loaded.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Default Profile: applies the defaults to every application without its own enabled profile. Applies when the VR application next starts."
+        },
+        "defaults": {
+          "$ref": "#/$defs/cropSettings"
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cropProfile"
+          }
+        }
+      }
+    },
+    "imageSettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sharpening & Color: post-processing the layer applies to the game's image. Every value is 0-100; the layer rejects the file when one is outside that range. All-neutral settings leave the image untouched. Changes apply while the game runs.",
+      "properties": {
+        "sharpness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0,
+          "description": "Contrast-adaptive sharpening strength. 0 is off, 100 the strongest."
+        },
+        "brightness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Adds or subtracts up to a quarter of the range. 50 is unchanged."
+        },
+        "contrast": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Contrast around mid grey: 0 is half, 50 unchanged, 100 double."
+        },
+        "saturation": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Colour saturation: 0 is greyscale, 50 unchanged, 100 double."
+        },
+        "gainRed": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Red channel gain: 0 is 0.5x, 50 unchanged, 100 is 1.5x."
+        },
+        "gainGreen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Green channel gain: 0 is 0.5x, 50 unchanged, 100 is 1.5x."
+        },
+        "gainBlue": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 50,
+          "description": "Blue channel gain: 0 is 0.5x, 50 unchanged, 100 is 1.5x."
+        }
+      }
+    },
+    "imageProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "enabled",
+        "applicationIds",
+        "settings"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "The first enabled profile listing the application wins."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "custom",
+            "disable"
+          ],
+          "deprecated": true,
+          "description": "Legacy profile mode accepted by the layer for parity with other modules. The desktop app does not write it."
+        },
+        "applicationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "uniqueItems": true
+        },
+        "settings": {
+          "$ref": "#/$defs/imageSettings"
+        }
+      }
+    },
+    "imageModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sharpening & Color: sharpens the game's image and adjusts its brightness, contrast, saturation and colour balance. Optional; configs without it use the defaults (off). Works with Direct3D 11 and Direct3D 12 applications. While Frame Generation runs it applies the colour settings itself and sharpening is not applied.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Default Profile: applies the defaults to every application without its own enabled profile."
+        },
+        "defaults": {
+          "$ref": "#/$defs/imageSettings"
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/imageProfile"
+          }
         }
       }
     }

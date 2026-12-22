@@ -7,7 +7,7 @@
     "tools": "Affichage et outils"
   },
   "badges": {
-    "new": "Nouveau",
+    "new": "Nouveau dans 0.22",
     "beta": "Bêta",
     "experimental": "Expérimental"
   },
@@ -35,6 +35,8 @@
     "refresh": "Rafraîchissements du casque",
     "focus": "Net là où vous regardez",
     "periphery": "Moins de détails sur les bords",
+    "kept": "Rendu",
+    "cropped": "Rogné",
     "before": "Avant",
     "after": "Après",
     "headTurn": "Votre tête tourne",
@@ -44,13 +46,13 @@
     "depthPlane": "Plan de profondeur",
     "wait": "Attente du runtime",
     "render": "Le jeu fait son rendu",
-    "osdPanel": "Panneau OSD",
-    "mirrorWindow": "Fenêtre miroir VectorXR",
-    "smoothedCopy": "Une copie, lissée",
     "binding": "Votre affectation",
+    "pngFiles": "Un PNG par œil",
+    "osdPanel": "Panneau OSD",
     "runtimeMirror": "Miroir du logiciel du casque",
     "sameImage": "La même image",
-    "pngFiles": "Un PNG par œil"
+    "mirrorWindow": "Fenêtre miroir VectorXR",
+    "smoothedCopy": "Une copie, lissée"
   },
   "items": {
     "start": {
@@ -99,7 +101,7 @@
           "points": {
             "a": "**Une amélioration pour un jeu :** désactivez le profil de ce jeu sur la page de l'amélioration.",
             "b": "**Une amélioration partout :** désactivez son profil par défaut et ses profils personnalisés.",
-            "c": "**Tout, pour le moment :** désactivez **VectorXR activé** dans les Paramètres, ou dans le menu de l'icône de la zone de notification. La plupart des choses s'arrêtent aussitôt. Quadviews et la cadence de Frame Generation restent jusqu'au redémarrage du jeu.",
+            "c": "**Tout, pour le moment :** désactivez **VectorXR activé** dans les Paramètres, ou dans le menu de l'icône de la zone de notification. La plupart des choses s'arrêtent aussitôt. Quadviews, Performance Crop et la cadence de Frame Generation restent jusqu'au redémarrage du jeu.",
             "d": "**Le retirer de la chaîne :** désactivez la couche VectorXR sur la page **Couches OpenXR**. Les jeux ne la chargent plus du tout.",
             "e": "**Le supprimer :** désinstallez VectorXR depuis Windows. Cela supprime l'application et désinscrit la couche."
           }
@@ -130,7 +132,7 @@
           "body": "Quadviews rend chaque œil en deux images : une nette là où vous regardez et une de plus basse résolution pour le reste de la vue. Avec le suivi oculaire, la zone nette suit vos yeux ; sans lui, elle suit votre tête. Le GPU dessine beaucoup moins de pixels, vous pouvez donc augmenter la qualité ou la fréquence d'images du jeu."
         },
         "when": {
-          "body": "Le jeu lui-même doit prendre en charge les quad views d'OpenXR. **DCS** est le principal titre testé (Options > VR > Use Quad View). Activer Quadviews ne fait pas rendre quatre vues à un jeu stéréo ordinaire. C'est expérimental et réservé aux jeux Direct3D 11."
+          "body": "Le jeu lui-même doit prendre en charge les quad views d'OpenXR. **DCS** est le principal titre testé (Options > VR > Use Quad View). Activer Quadviews ne fait pas rendre quatre vues à un jeu stéréo ordinaire. C'est expérimental et réservé aux jeux Direct3D 11 ou 12."
         },
         "setup": {
           "steps": {
@@ -211,8 +213,75 @@
           "points": {
             "a": "**Bords ondulants ou traînées :** essayez Interpolate, ou Matériel NVIDIA comme source de mouvement.",
             "b": "**FG VEILLE :** le jeu tient déjà la fréquence, ou le runtime retient les images à mi-fréquence.",
-            "c": "**FG N/D :** les images de ce jeu ne peuvent pas être utilisées. L'OSD et la page indiquent pourquoi."
+            "c": "**FG N/D :** les images de ce jeu ne peuvent pas être utilisées. L'OSD et la page indiquent pourquoi.",
+            "d": "**Bande noire au bord lors des rotations rapides de la tête :** activez **Remplir les bords lors des rotations rapides** sous **Avancé** dans le profil. Cette option est expérimentale ; désactivez-la si l'image semble anormale.",
+            "e": "**La vue dépasse quand la tête s'arrête :** essayez **Réduire la surprédiction** sous **Avancé** dans le profil, en commençant à 50. Cette option est expérimentale et n'a aucun effet sur les runtimes qui limitent eux-mêmes la prédiction, comme celui de Pimax."
           }
+        }
+      }
+    },
+    "crop": {
+      "title": "Performance Crop",
+      "summary": "Rogner les bords de la vue que vous regardez rarement, pour que le jeu rende moins de pixels.",
+      "sections": {
+        "what": {
+          "body": "Performance Crop rétrécit la vue de chaque œil en haut, en bas et sur les bords extérieurs, et demande au jeu de rendre une image plus petite en conséquence. Retirer 8 % en haut, 15 % en bas et 10 % sur les bords extérieurs laisse environ 69 % des pixels."
+        },
+        "when": {
+          "body": "Il aide dans les jeux limités par le GPU qui dimensionnent leurs images selon la recommandation d'OpenXR. Un jeu qui choisit sa propre taille d'image gagne peu. Le runtime doit autoriser un champ de vision modifié. Avec Quadviews de VectorXR, il rogne les vues périphériques dans les jeux Direct3D 11 ou 12 et reste désactivé avec les vues quadruples propres à un casque."
+        },
+        "setup": {
+          "steps": {
+            "1": "Enregistrez le jeu, puis ajoutez-lui un profil Performance Crop.",
+            "2": "Commencez par le préréglage **Léger**, ou **Cockpit** ou **Sim racing**.",
+            "3": "Cliquez sur **Enregistrer les modifications** et redémarrez le jeu.",
+            "4": "Augmentez le rognage petit à petit tant que vous ne remarquez pas les bords."
+          }
+        },
+        "check": {
+          "body": "L'état des jeux en cours sur la page indique si le rognage est appliqué, et l'affichage à l'écran montre **Crop** dans sa ligne de modules. Le journal indique les tailles d'image proposées au jeu."
+        },
+        "fill": {
+          "heading": "Remplir la zone rognée",
+          "body": "Au lieu du noir, VectorXR peut afficher une image dans la zone rognée : **Casque**, **Visière**, **Halo de course**, **Couleur unie** ou **Votre propre image** (un fichier PNG). Activez-le dans le profil, choisissez une image, puis réglez sa teinte, son opacité, sa luminosité, l'adoucissement du bord et l'arrondi des coins avec l'aperçu de la page. Il s'applique pendant que le jeu tourne et est désactivé par défaut. Désactivez-le si la zone rognée reste noire ou si l'image semble anormale."
+        },
+        "off": {
+          "body": "Désactivez le profil du jeu, enregistrez et redémarrez le jeu. Le rognage reste jusqu'au redémarrage, même si vous désactivez VectorXR activé."
+        },
+        "problems": {
+          "points": {
+            "a": "**Bordures noires :** c'est la zone rognée. Rognez moins, ou activez **Remplir la zone rognée** pour y afficher une image.",
+            "b": "**Éléments du HUD coupés :** réduisez le bord qui les coupe.",
+            "c": "**Reste désactivé :** l'état indique la raison, par exemple un runtime qui ne l'autorise pas, les vues quadruples propres à un casque ou une autre couche de champ de vision."
+          }
+        }
+      }
+    },
+    "image": {
+      "title": "Netteté et couleur",
+      "summary": "Rendre l'image du jeu plus nette et régler sa luminosité, son contraste, sa saturation et son équilibre des couleurs.",
+      "sections": {
+        "what": {
+          "body": "Netteté et couleur traite l'image de chaque œil avant qu'elle n'atteigne le casque. **Netteté** fait ressortir les détails flous sans ajouter beaucoup de bruit ni de halos. **Luminosité**, **Contraste**, **Saturation** et l'équilibre **Rouge**, **Vert** et **Bleu** modifient les couleurs. L'affichage à l'écran et les autres superpositions ne sont pas touchés."
+        },
+        "when": {
+          "body": "Utilisez-le pour un jeu à l'image douce, ou qui paraît trop sombre ou délavé dans le casque. Il fonctionne dans les jeux Direct3D 11 et Direct3D 12. Les jeux Vulkan ne sont pas encore pris en charge."
+        },
+        "setup": {
+          "steps": {
+            "1": "Enregistrez le jeu, puis ajoutez-lui un profil Netteté et couleur.",
+            "2": "Commencez avec la **Netteté** entre 30 et 50. Laissez les curseurs de couleur à 50, ce qui ne change rien.",
+            "3": "Cliquez sur **Enregistrer les modifications**. Les changements s'appliquent pendant que le jeu tourne, vous pouvez donc ajuster et enregistrer à nouveau."
+          }
+        },
+        "check": {
+          "body": "La page indique les jeux en cours comme **Actif** quand l'image est traitée, et l'affichage à l'écran montre **Image** dans sa ligne de modules."
+        },
+        "off": {
+          "body": "Désactivez le profil du jeu et enregistrez, ou remettez chaque curseur à sa valeur neutre. Les deux s'appliquent aussitôt."
+        },
+        "problems": {
+          "body": "Chaque passe coûte une fraction de milliseconde par œil sur un GPU récent. Surveillez les lignes de performances de l'affichage à l'écran en l'activant. Si le traitement échoue, l'image d'origine du jeu est affichée et la page le signale."
         }
       }
     },
@@ -373,16 +442,17 @@
       "motion": "Mouvement entre deux images du jeu",
       "interpolate": "Le plus propre, environ 1 image plus tard",
       "extrapolate": "Sans délai, plus d’artefacts sur les bords",
+      "rarelyLook": "Vous regardez rarement les bords",
       "neck": "Votre cou ne va pas plus loin",
       "deadzone": "Dans la zone morte : 1:1",
       "biggerWorld": "Yeux plus proches : un monde plus grand",
       "compactWorld": "Yeux plus écartés : un monde plus compact",
-      "frames_one": "{count} image",
-      "frames_other": "{count} images",
-      "windowCapture": "Capture de fenêtre",
       "mirror": "Miroir du bureau",
       "fullRes": "Pleine résolution",
-      "folder": "Images\\VectorXR"
+      "folder": "Images\\VectorXR",
+      "frames_one": "{count} image",
+      "frames_other": "{count} images",
+      "windowCapture": "Capture de fenêtre"
     }
   },
   "walkthroughs": {
@@ -425,6 +495,24 @@
         "3": "Il crée une nouvelle image pour chaque rafraîchissement intermédiaire, pour un mouvement fluide.",
         "4": "Interpolate a le moins d’artefacts, mais affiche chaque image du jeu environ une image plus tard. Extrapolate n’ajoute pas de délai mais montre plus d’artefacts sur les bords.",
         "5": "Désactivez le lissage du runtime, ajoutez un profil pour le jeu, enregistrez et redémarrez-le. FG ACTIF apparaît alors à côté de la fréquence d’images dans l’OSD."
+      }
+    },
+    "crop": {
+      "title": "Regarder : comment fonctionne Performance Crop",
+      "steps": {
+        "1": "Vous regardez rarement les bords extrêmes de la vue de chaque œil, mais le jeu les rend quand même.",
+        "2": "Performance Crop rogne les bords haut, bas et extérieurs de la vue de chaque œil.",
+        "3": "Le jeu est invité à rendre une image plus petite en conséquence, donc le GPU dessine moins de pixels : ici environ 69 %.",
+        "4": "Ajoutez un profil Performance Crop, commencez par le préréglage Léger, enregistrez et redémarrez le jeu. Augmentez tant que vous ne remarquez pas les bords."
+      }
+    },
+    "image": {
+      "title": "Regarder : comment fonctionne Netteté et couleur",
+      "steps": {
+        "1": "L’image de chaque œil passe par VectorXR sur le chemin du casque.",
+        "2": "La netteté fait ressortir les détails flous sans ajouter beaucoup de bruit ni de halos.",
+        "3": "Luminosité, contraste, saturation et équilibre des couleurs modifient les couleurs. L’OSD et les autres superpositions ne sont pas touchés.",
+        "4": "Ajoutez un profil Netteté et couleur, commencez avec la Netteté entre 30 et 50, et enregistrez. Les changements s’appliquent pendant que le jeu tourne."
       }
     },
     "pivot": {

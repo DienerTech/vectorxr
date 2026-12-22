@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "Przełącznik wizualizacji diagnostycznej",
-      "description": "Pokazuj lub ukrywaj widok kalibracji Quadviews w trakcie gry. Na początku każdej sesji jest ukryty i jest dostępny tylko wtedy, gdy VectorXR syntetyzuje Quadviews za pomocą swojego kompozytora D3D11.",
+      "description": "Pokazuj lub ukrywaj widok kalibracji Quadviews w trakcie gry. Na początku każdej sesji jest ukryty i jest dostępny tylko wtedy, gdy VectorXR syntetyzuje Quadviews za pomocą swojego kompozytora D3D11/D3D12.",
       "noneText": "Nie przypisano skrótu w goglach. Wizualizacją można nadal sterować ze strony Quadviews."
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "Wizualizacja diagnostyczna",
       "emulation": "W goglach bez fizycznej obsługi widoków quad przez wyświetlacze dwupanelowe (np. Quest Pro, Pimax Crystal) Quadviews VectorXR używa standardowego trybu emulacji i stosowane są wszystkie ustawienia. Te uwagi o zgodności dotyczą tylko środowisk uruchomieniowych Varjo.",
       "diagnosticUnsupportedLead": "Wizualizacja diagnostyczna nie jest obecnie obsługiwana w goglach Varjo.",
-      "diagnosticUnsupported": "{lead} Środowisko uruchomieniowe Varjo zarządza natywną kompozycją widoków quad, więc syntetyzujący kompozytor D3D11 VectorXR tam nie działa."
+      "diagnosticUnsupported": "{lead} Środowisko uruchomieniowe Varjo zarządza natywną kompozycją widoków quad, więc syntetyzujący kompozytor D3D11/D3D12 VectorXR tam nie działa."
     }
   },
   "fields": {

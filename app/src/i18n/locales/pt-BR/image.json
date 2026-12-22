@@ -1,0 +1,113 @@
+{
+  "title": "Nitidez e cor",
+  "intro": "Deixa a imagem do jogo mais nítida e ajusta o brilho, o contraste, a saturação e o balanço de cores antes de ela chegar ao headset. Defina para todos os jogos ou por jogo.",
+  "liveNote": "As alterações valem em um jogo em execução assim que você salva; não é preciso reiniciar.",
+  "notes": {
+    "title": "Bom saber",
+    "summary": "Jogos compatíveis, custo e Frame Generation",
+    "support": {
+      "label": "Jogos compatíveis.",
+      "body": "{label} Funciona em jogos D3D11 e D3D12. Jogos Vulkan ainda não são compatíveis."
+    },
+    "cost": {
+      "label": "Custo pequeno.",
+      "body": "{label} Usa um pouco de tempo de GPU e de memória de vídeo por olho enquanto alguma configuração não estiver neutra. Com tudo neutro, nada é executado."
+    },
+    "framegen": {
+      "label": "Com o Frame Generation.",
+      "body": "{label} A imagem recebe a nitidez e o ajuste de cor antes de chegar ao Frame Generation, então os quadros reais e os gerados combinam e a imagem continua a mesma quando o Frame Generation pausa ou fica em espera. Onde o Frame Generation compõe ele mesmo as vistas do Quadviews, ele aplica a mesma nitidez e a mesma cor às imagens que compõe."
+    },
+    "osd": {
+      "label": "Exibição na tela.",
+      "body": "{label} A exibição na tela não é afetada."
+    },
+    "screenshots": {
+      "label": "Capturas de tela.",
+      "body": "{label} As capturas de tela salvam a imagem processada."
+    }
+  },
+  "status": {
+    "heading": "Jogos em execução",
+    "unavailable": "O status do runtime está temporariamente indisponível.",
+    "noSession": "Nenhum aplicativo de RV em execução"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Ativo",
+    "pending": "Aguardando o primeiro quadro",
+    "framegen": "Aplicado pelo Frame Generation",
+    "framegenNoSharpening": "Cor aplicada pelo Frame Generation · sem nitidez",
+    "unsupported": "Não compatível com a API gráfica deste jogo",
+    "failed": "Falhou · a imagem original do jogo é exibida",
+    "off": "Desligado",
+    "needsLayer": "Requer a camada do VectorXR atualizada",
+    "unknown": "Status indisponível"
+  },
+  "defaultProfile": {
+    "heading": "Perfil padrão",
+    "appliesTo": "Aplica-se a jogos sem um perfil personalizado ativado",
+    "toggleOn": "Perfil padrão ligado",
+    "toggleOff": "Perfil padrão desligado",
+    "offNote": "Desligado para jogos sem perfil personalizado. Os perfis personalizados abaixo ainda o ligam para seus jogos."
+  },
+  "customProfiles": {
+    "heading": "Perfis personalizados",
+    "description": "Defina a nitidez e a cor por jogo. Vale o primeiro perfil ativado correspondente.",
+    "add": "Adicionar perfil",
+    "empty": "Ainda não há perfis personalizados. Adicione um perfil para definir a nitidez e a cor de um jogo.",
+    "duplicateApplication": "{application} já é alvo do Perfil {profile}. Vale o primeiro perfil ativo."
+  },
+  "summary": {
+    "none": "Sem efeito",
+    "sharpening": "Nitidez {value}",
+    "color": "Cor ajustada",
+    "both": "Nitidez {value} · cor ajustada"
+  },
+  "fields": {
+    "neutralNote": "Tudo está neutro: a imagem não é alterada e nada é executado.",
+    "scaleNote": "Cada configuração vai de 0 a 100.",
+    "resetAll": "Redefinir tudo",
+    "resetAllTitle": "Volta todas as configurações para o neutro",
+    "resetSetting": "Redefinir {setting}",
+    "valueLabel": "{setting}, de 0 a 100",
+    "sharpening": {
+      "heading": "Nitidez"
+    },
+    "sharpness": {
+      "label": "Nitidez",
+      "help": "Nitidez adaptável ao contraste. 0 é desligada, 100 é a mais forte.",
+      "off": "Desligada"
+    },
+    "frameGenNote": "Funciona também com o Frame Generation, inclusive onde ele mesmo compõe as vistas do Quadviews.",
+    "sharpeningUnavailable": "A nitidez não está sendo aplicada em {application} agora: {reason}",
+    "sharpeningUnavailableNoReason": "A nitidez não está sendo aplicada em {application} agora.",
+    "color": {
+      "heading": "Cor"
+    },
+    "brightness": {
+      "label": "Brilho",
+      "help": "50 é sem alteração. Um valor menor escurece a imagem, um maior a clareia."
+    },
+    "contrast": {
+      "label": "Contraste",
+      "help": "50 é sem alteração. 0 reduz o contraste pela metade, 100 o dobra."
+    },
+    "saturation": {
+      "label": "Saturação",
+      "help": "50 é sem alteração. 0 é escala de cinza, 100 dobra a cor."
+    },
+    "balance": {
+      "heading": "Balanço de cores",
+      "help": "A intensidade de cada canal de cor. 50 é sem alteração; 0 é a metade, 100 é uma vez e meia."
+    },
+    "gainRed": {
+      "label": "Vermelho"
+    },
+    "gainGreen": {
+      "label": "Verde"
+    },
+    "gainBlue": {
+      "label": "Azul"
+    }
+  }
+}

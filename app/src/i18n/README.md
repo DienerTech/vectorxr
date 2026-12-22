@@ -6,7 +6,7 @@ The app's text lives in `locales/<language>/<area>.json`, one file per area of t
 
 - Change only the values, never the keys. Keep every `{placeholder}` exactly as written; move it wherever your grammar needs it.
 - Keys ending in `_one`, `_few`, `_many` or `_other` are plural forms. Give the forms your language uses ([CLDR plural rules](https://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html)); `_other` is always required.
-- Keep the names in [`glossary.json`](glossary.json) in English (VectorXR, OpenXR, Turbo, Pivot, Quadviews, Frame Generation and the others marked `strict`).
+- Keep the names in [`glossary.json`](glossary.json) in English (VectorXR, OpenXR, Turbo, Pivot, Quadviews, Frame Generation, Performance Crop and the others marked `strict`).
 - Never translate file names, settings keys, units (ms, Hz, fps) or key names (Ctrl, F10).
 - When a reviewed language no longer needs the machine-translation note, set `"machineTranslated": false` in its `_meta.json`.
 

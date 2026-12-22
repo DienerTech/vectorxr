@@ -28,6 +28,12 @@
     "aspect": "{field} doit être {values}",
     "monitor": "{field} doit être un texte de {max} caractères au plus"
   },
+  "cropFill": {
+    "style": "{field} doit être helmet, visor, halo, color ou image",
+    "fit": "{field} doit être stretch, cover ou contain",
+    "tint": "{field} doit être une couleur comme #RRGGBB",
+    "imagePath": "{field} doit être le chemin complet d’un fichier PNG, par exemple D:\\Pictures\\visor.png"
+  },
   "binding": {
     "chordEmpty": "{field} doit inclure au moins une touche",
     "chordUnsupportedKey": "{field} contient une touche non prise en charge : {key}",
@@ -71,11 +77,14 @@
   "version": "version doit être égal à {version}",
   "warnings": {
     "turboFrameGenOverlap": "Turbo et Frame Generation sont tous deux activés pour {targets}. Frame Generation prend en charge le cadencement des images ; Turbo reste désactivé dans les sessions où Frame Generation s'exécute.",
+    "cropQuadviewsOverlap": "Performance Crop et Quadviews sont tous deux activés pour {targets}. Dans les jeux Direct3D 11 ou 12, Performance Crop rogne les vues périphériques. Il reste désactivé avec les vues quadruples propres à un casque (Varjo) et dans les autres jeux où Quadviews est activé.",
     "mirrorFillNoMonitorDefault": "Fenêtre miroir stabilisée : « Remplir un écran » est activé dans le profil par défaut sans écran choisi. Le miroir s'ouvre comme une fenêtre normale tant qu'aucun écran n'est choisi.",
     "mirrorFillNoMonitorProfile": "Fenêtre miroir stabilisée : « Remplir un écran » est activé dans le profil {profile} sans écran choisi. Le miroir s'ouvre comme une fenêtre normale tant qu'aucun écran n'est choisi.",
     "moreApplications_one": "{count} autre",
     "moreApplications_other": "{count} autres",
-    "applicationsWithoutProfile": "applications sans profil personnalisé"
+    "applicationsWithoutProfile": "applications sans profil personnalisé",
+    "cropDefaultProfile": "le profil par défaut",
+    "cropFillImageMissing": "Le remplissage de Performance Crop est réglé sur votre propre image dans {targets}, mais aucun PNG n’est choisi. La zone rognée reste noire tant que vous n’en choisissez pas un."
   },
   "store": {
     "loadBlocked": "Les paramètres n'ont pas pu être chargés ; l'enregistrement est donc désactivé pour préserver le fichier sur le disque : {error}. Corrigez le fichier et rouvrez VectorXR, importez une configuration ou rétablissez les valeurs par défaut.",

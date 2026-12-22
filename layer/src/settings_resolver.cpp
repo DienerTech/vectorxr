@@ -390,6 +390,60 @@ FrameGenResolvedSettings ResolveFrameGenSettings(const ConfigDocument& config, s
     return resolved;
 }
 
+const CropProfile* FindMatchingCropProfile(const ConfigDocument& config, std::string_view exe_name) {
+    const RegisteredApplication* application = FindMatchingApplication(config, exe_name);
+    if (!application) {
+        return nullptr;
+    }
+    for (const CropProfile& profile : config.crop.profiles) {
+        if (profile.enabled &&
+            std::find(profile.application_ids.begin(), profile.application_ids.end(), application->id) !=
+                profile.application_ids.end()) {
+            return &profile;
+        }
+    }
+    return nullptr;
+}
+
+CropResolvedSettings ResolveCropSettings(const ConfigDocument& config, std::string_view exe_name) {
+    CropResolvedSettings resolved;
+    resolved.enabled = config.crop.enabled;
+    static_cast<CropSettings&>(resolved) = config.crop.defaults;
+    if (const CropProfile* profile = FindMatchingCropProfile(config, exe_name)) {
+        resolved.enabled = true;
+        resolved.profile_name = profile->name;
+        static_cast<CropSettings&>(resolved) = profile->settings;
+    }
+    return resolved;
+}
+
+const ImageProfile* FindMatchingImageProfile(const ConfigDocument& config, std::string_view exe_name) {
+    const RegisteredApplication* application = FindMatchingApplication(config, exe_name);
+    if (!application) {
+        return nullptr;
+    }
+    for (const ImageProfile& profile : config.image.profiles) {
+        if (profile.enabled &&
+            std::find(profile.application_ids.begin(), profile.application_ids.end(), application->id) !=
+                profile.application_ids.end()) {
+            return &profile;
+        }
+    }
+    return nullptr;
+}
+
+ImageResolvedSettings ResolveImageSettings(const ConfigDocument& config, std::string_view exe_name) {
+    ImageResolvedSettings resolved;
+    resolved.enabled = config.image.enabled;
+    static_cast<ImageSettings&>(resolved) = config.image.defaults;
+    if (const ImageProfile* profile = FindMatchingImageProfile(config, exe_name)) {
+        resolved.enabled = true;
+        resolved.profile_name = profile->name;
+        static_cast<ImageSettings&>(resolved) = profile->settings;
+    }
+    return resolved;
+}
+
 const MirrorProfile* FindMatchingMirrorProfile(const ConfigDocument& config, std::string_view exe_name) {
     const RegisteredApplication* application = FindMatchingApplication(config, exe_name);
     if (!application) {
@@ -427,6 +481,8 @@ ResolvedRuntimeConfig ResolveRuntimeConfig(const ConfigDocument& config, std::st
     resolved.quadviews = ResolveQuadViewsSettings(config, exe_name);
     resolved.turbo = ResolveTurboSettings(config, exe_name);
     resolved.framegen = ResolveFrameGenSettings(config, exe_name);
+    resolved.crop = ResolveCropSettings(config, exe_name);
+    resolved.image = ResolveImageSettings(config, exe_name);
     resolved.mirror = ResolveMirrorSettings(config, exe_name);
     return resolved;
 }

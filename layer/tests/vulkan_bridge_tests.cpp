@@ -3030,7 +3030,7 @@ void TestUnmatched(Game& game) {
     const XrSwapchain swapchain = Handle(0x80);
     std::string reason;
     Check(bridge.AddSwapchain(swapchain, ColorInfo(16, 16), FakeEnumerate, reason), "bridged: " + reason);
-    Check(Release(bridge, swapchain), "an unmatched release");
+    Check(!Release(bridge, swapchain), "an unmatched release copies nothing");
     const std::string summary = bridge.Summary();
     Check(SummaryValue(summary, "unmatchedReleases") == 1 && SummaryValue(summary, "copies") == 0 &&
               SummaryValue(summary, "submits") == 0,

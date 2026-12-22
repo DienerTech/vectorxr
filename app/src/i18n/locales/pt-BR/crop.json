@@ -1,0 +1,216 @@
+{
+  "title": "Performance Crop",
+  "intro": "Corta as bordas da visão de cada olho para onde você raramente olha, para que o jogo renderize imagens menores com menos pixels. Configure por jogo e compare a taxa de quadros.",
+  "restartNote": "Entra em vigor na próxima vez que o jogo for iniciado.",
+  "restartToApply": {
+    "label": "Reinicie o jogo para aplicar:",
+    "body": "{label} o jogo define o tamanho das imagens ao iniciar, então ligar ou desligar o Performance Crop e qualquer alteração nesta página entram em vigor na próxima inicialização."
+  },
+  "notes": {
+    "title": "Antes de usar",
+    "summary": "Bordas pretas, HUD cortado e quando ajuda",
+    "borders": {
+      "label": "Bordas pretas.",
+      "body": "{label} As bordas cortadas aparecem pretas no headset e você vê menos nas laterais, em cima e embaixo. Faça uma pausa se ficar desconfortável."
+    },
+    "hud": {
+      "label": "HUD cortado.",
+      "body": "{label} Elementos do HUD e instrumentos perto das bordas da visão podem ser cortados."
+    },
+    "fps": {
+      "label": "Ganho de FPS não garantido.",
+      "body": "{label} Só ajuda quando o jogo renderiza no tamanho menor que o VectorXR pede e a GPU é o que limita a taxa de quadros."
+    },
+    "quadviews": {
+      "label": "Com Quadviews.",
+      "body": "{label} Em jogos Direct3D 11 ou 12, nos quais o VectorXR cria as visões quádruplas, o Performance Crop corta as visões periféricas e as visões de foco ficam dentro da área cortada. Fica desligado com as visões quádruplas próprias de um headset (Varjo) e em outros jogos com o Quadviews ligado."
+    },
+    "runtime": {
+      "label": "Suporte do runtime.",
+      "body": "{label} Requer um runtime OpenXR que permita alterar o campo de visão."
+    },
+    "conflicts": {
+      "label": "Outras camadas de campo de visão.",
+      "body": "{label} O Performance Crop fica desligado enquanto o OpenXR-Layer-crop-fov estiver carregado. Com o Quad-Views-Foveated, ele fica desligado em jogos Direct3D 11, quando essa camada está acima do VectorXR na ordem das camadas ou as configurações dela mudam o campo de visão. Com o OpenXR Toolkit, mantenha a substituição de campo de visão dele desligada: duas mudanças de campo de visão se somam. Se o OpenXR Toolkit estiver abaixo do VectorXR na ordem das camadas, a renderização foveada e o upscaling dele atuam na imagem sem recorte e o tamanho de renderização é reduzido duas vezes: coloque-o acima do VectorXR ou desligue esses recursos."
+    }
+  },
+  "status": {
+    "heading": "Jogos em execução",
+    "unavailable": "O status do runtime está temporariamente indisponível.",
+    "noSession": "Nenhum aplicativo de RV em execução"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Ativo · imagens menores",
+    "fullSize": "Ligado, mas o jogo manteve imagens em tamanho total",
+    "pending": "Aguardando as imagens do jogo",
+    "immutable": "Indisponível: o runtime mantém o campo de visão fixo",
+    "noQuery": "Não aplicado: o jogo nunca pediu os tamanhos de visualização",
+    "quadviews": "Desligado: indisponível com as visões quádruplas deste jogo",
+    "layerConflict": "Desligado: outra camada de campo de visão está carregada",
+    "restart": "Reinicie o jogo para aplicar",
+    "notStereo": "Desligado: o jogo não renderiza uma visão estéreo",
+    "off": "Desligado",
+    "needsLayer": "Requer a camada do VectorXR atualizada",
+    "unknown": "Status indisponível"
+  },
+  "defaultProfile": {
+    "heading": "Perfil padrão",
+    "appliesTo": "Aplica-se a jogos sem um perfil personalizado ativado",
+    "toggleOn": "Perfil padrão ligado",
+    "toggleOff": "Perfil padrão desligado",
+    "offNote": "Desligado para jogos sem perfil personalizado. Os perfis personalizados abaixo ainda o ligam para seus jogos.",
+    "onWarning": {
+      "label": "Ligado para todos os jogos sem perfil personalizado,",
+      "body": "{label} incluindo aqueles cujo HUD fica perto das bordas. O mais seguro é deixar isto desligado e adicionar um perfil para cada jogo que você verificou."
+    }
+  },
+  "customProfiles": {
+    "heading": "Perfis personalizados",
+    "description": "Ligue o Performance Crop por jogo. Vale o primeiro perfil ativado correspondente.",
+    "add": "Adicionar perfil",
+    "empty": "Ainda não há perfis personalizados. Adicione um perfil para ligar o Performance Crop em um jogo.",
+    "duplicateApplication": "{application} já é alvo do Perfil {profile}. Vale o primeiro perfil ativo."
+  },
+  "summary": {
+    "kept": "{width}% × {height}%",
+    "none": "Sem corte"
+  },
+  "fields": {
+    "presets": {
+      "heading": "Predefinições",
+      "intro": "Um ponto de partida; ajuste as bordas abaixo.",
+      "buttonTitle": "Define as bordas superior, inferior e externa",
+      "mild": "Leve",
+      "cockpit": "Cockpit",
+      "simRacing": "Sim racing"
+    },
+    "edges": "Bordas cortadas",
+    "percentOfImage": "% da imagem do olho cortada",
+    "valueLabel": "{edge}, porcentagem",
+    "top": {
+      "label": "Topo",
+      "help": "Cortado do topo das imagens dos dois olhos."
+    },
+    "bottom": {
+      "label": "Base",
+      "help": "Cortado da base das imagens dos dois olhos."
+    },
+    "vertical": {
+      "label": "Topo e base",
+      "help": "Corta a mesma quantidade do topo e da base das imagens dos dois olhos."
+    },
+    "linked": {
+      "label": "Vincular topo e base",
+      "help": "Um controle define topo e base juntos. Ao ligar, a base recebe o valor do topo."
+    },
+    "outer": {
+      "label": "Bordas externas",
+      "help": "Cortado da borda esquerda do olho esquerdo e da borda direita do olho direito."
+    },
+    "advanced": "Avançado",
+    "inner": {
+      "label": "Lado do nariz",
+      "help": "Cortado da borda interna de cada olho, ao lado do nariz. Os dois olhos veem esta área, então corte com cuidado."
+    },
+    "result": {
+      "heading": "Resultado",
+      "kept": "Imagem mantida: {width}% de largura × {height}% de altura",
+      "pixels": "Pixels renderizados estimados: {percent}%",
+      "note": "Da imagem completa do olho, quando o jogo renderiza no tamanho que o VectorXR pede.",
+      "diagram": "A área mantida da imagem de cada olho",
+      "leftEye": "Olho esquerdo",
+      "rightEye": "Olho direito"
+    }
+  },
+  "fill": {
+    "heading": "Preencher a área cortada",
+    "intro": "Mostra uma imagem na área cortada em vez de preto: um capacete, a moldura de uma viseira, um halo de corrida, uma cor lisa ou uma imagem sua.",
+    "live": "Vale enquanto o jogo está rodando",
+    "toggleOn": "Preenchimento ligado",
+    "toggleOff": "Preenchimento desligado",
+    "offNote": "Desligado: a área cortada fica preta.",
+    "style": {
+      "legend": "Imagem",
+      "helmet": {
+        "label": "Capacete",
+        "description": "A abertura de um capacete: uma borda iluminada ao redor da visão e, depois, um casco mais escuro."
+      },
+      "visor": {
+        "label": "Viseira",
+        "description": "Uma moldura de viseira escura com uma linha clara ao redor da visão e nervuras abaixo."
+      },
+      "halo": {
+        "label": "Halo de corrida",
+        "description": "Um cockpit escuro com a barra do halo em arco sobre o topo da visão."
+      },
+      "color": {
+        "label": "Cor lisa",
+        "description": "Apenas a cor da tonalidade."
+      },
+      "image": {
+        "label": "Sua própria imagem",
+        "description": "Um arquivo PNG seu, estendido sobre toda a visão dos dois olhos."
+      }
+    },
+    "tint": {
+      "label": "Tonalidade",
+      "help": "Multiplica as cores da imagem. O branco as deixa como estão.",
+      "colorAria": "Cor da tonalidade",
+      "hexAria": "Tonalidade como cor hexadecimal, por exemplo #FFFFFF"
+    },
+    "opacity": {
+      "label": "Opacidade",
+      "help": "Quanto da imagem aparece sobre o preto da área cortada."
+    },
+    "brightness": {
+      "label": "Brilho",
+      "help": "100 deixa a imagem como está; 200 dobra o brilho."
+    },
+    "softness": {
+      "label": "Suavidade da borda",
+      "help": "A que distância da imagem do jogo a imagem surge a partir do preto. Em 0, ela começa logo na borda."
+    },
+    "rounding": {
+      "label": "Arredondamento dos cantos",
+      "help": "O quanto os cantos da abertura são arredondados. 0 é o retângulo cortado, 100 um oval. O jogo continua renderizando o retângulo; o preenchimento cobre os cantos.",
+      "needsFill": "O arredondamento dos cantos precisa do preenchimento: com bordas pretas não há o que arredondar."
+    },
+    "valueLabel": "{name}, porcentagem",
+    "image": {
+      "title": "Arquivo de imagem",
+      "none": "Nenhuma imagem escolhida",
+      "choose": "Escolher PNG…",
+      "clear": "Limpar",
+      "pickerFailed": "Não foi possível abrir o seletor de arquivos.",
+      "notPng": "A imagem precisa ser um arquivo PNG."
+    },
+    "fit": {
+      "legend": "Ajuste",
+      "stretch": {
+        "label": "Esticar",
+        "description": "As bordas da imagem ficam nas bordas da visão; as proporções podem mudar."
+      },
+      "cover": {
+        "label": "Cobrir",
+        "description": "Mantém as proporções da imagem e cobre toda a visão; partes dela são cortadas."
+      },
+      "contain": {
+        "label": "Conter",
+        "description": "Mantém as proporções da imagem e a mostra inteira, com preto ao lado."
+      }
+    },
+    "preview": {
+      "heading": "Prévia",
+      "diagram": "O preenchimento ao redor da área mantida da imagem de cada olho",
+      "note": "Um headset genérico. Em VR, a imagem acompanha a visão do seu headset.",
+      "placeholder": "{file} aparece no headset; a prévia mostra um padrão de exemplo.",
+      "noPicture": "Nenhuma imagem escolhida: a área cortada continua preta."
+    },
+    "notes": {
+      "live": "As mudanças valem enquanto o jogo está rodando; não é preciso reiniciar.",
+      "cropOnly": "Aparece somente enquanto o Performance Crop está aplicado ao jogo.",
+      "layer": "É uma camada própria do VectorXR ao redor da imagem do jogo, mesclada sobre ela com uma abertura onde fica a imagem do jogo, e se move com a imagem do jogo na reprojeção, então não aparece em capturas de tela nem na janela de espelho, e Nitidez e cor não a altera."
+    }
+  }
+}

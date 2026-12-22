@@ -144,6 +144,18 @@ void TestLatePrivateResourcesCannotCauseSecondAttachment() {
            "Late-created private set attempted a forbidden second session attachment");
 }
 
+void TestApplicationCreatedActionSetsSuppressFallback() {
+    Attachment attachment;
+    attachment.SetPrivateActionSet(kPrivateActionSet);
+    attachment.SetApplicationHasActionSets(true);
+    for (int frame = 0; frame < 250; ++frame) {
+        attachment.NoteFrameBoundary();
+    }
+    Expect(!attachment.PrepareFallbackAttachment().has_value() &&
+               !attachment.FallbackAttempted(),
+           "App-created action sets must suppress delayed eye-gaze fallback attachment");
+}
+
 } // namespace
 
 int main() {
@@ -153,6 +165,7 @@ int main() {
     TestMissingPrivateResourcesNeverAttach();
     TestRejectedFallbackDoesNotRetry();
     TestLatePrivateResourcesCannotCauseSecondAttachment();
+    TestApplicationCreatedActionSetsSuppressFallback();
     std::cout << "depthxr_action_set_attachment_tests passed\n";
     return 0;
 }

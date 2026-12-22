@@ -7,7 +7,7 @@
     "tools": "Exibição e ferramentas"
   },
   "badges": {
-    "new": "Novo",
+    "new": "Novo na 0.22",
     "beta": "Beta",
     "experimental": "Experimental"
   },
@@ -35,6 +35,8 @@
     "refresh": "Atualizações do headset",
     "focus": "Nítido onde você olha",
     "periphery": "Menos detalhe nas bordas",
+    "kept": "Renderizado",
+    "cropped": "Cortado",
     "before": "Antes",
     "after": "Depois",
     "headTurn": "Sua cabeça gira",
@@ -44,13 +46,13 @@
     "depthPlane": "Plano de profundidade",
     "wait": "Esperando o runtime",
     "render": "O jogo renderiza",
-    "osdPanel": "Painel do OSD",
-    "mirrorWindow": "Janela de espelho do VectorXR",
-    "smoothedCopy": "Uma cópia, suavizada",
     "binding": "Sua atribuição",
+    "pngFiles": "PNG para cada olho",
+    "osdPanel": "Painel do OSD",
     "runtimeMirror": "Espelho do software do headset",
     "sameImage": "A mesma imagem",
-    "pngFiles": "PNG para cada olho"
+    "mirrorWindow": "Janela de espelho do VectorXR",
+    "smoothedCopy": "Uma cópia, suavizada"
   },
   "items": {
     "start": {
@@ -99,7 +101,7 @@
           "points": {
             "a": "**Um aprimoramento em um jogo:** desative o perfil daquele jogo na página do aprimoramento.",
             "b": "**Um aprimoramento em todo lugar:** desative o perfil padrão e os perfis personalizados dele.",
-            "c": "**Tudo, por enquanto:** desative **VectorXR ativado** em Configurações ou no menu do ícone da bandeja. Quase tudo para na hora. O Quadviews e o ritmo do Frame Generation continuam até o jogo reiniciar.",
+            "c": "**Tudo, por enquanto:** desative **VectorXR ativado** em Configurações ou no menu do ícone da bandeja. Quase tudo para na hora. O Quadviews, o Performance Crop e o ritmo do Frame Generation continuam até o jogo reiniciar.",
             "d": "**Tirar da cadeia:** desative a camada do VectorXR na página **Camadas OpenXR**. Os jogos deixam de carregá-la.",
             "e": "**Remover:** desinstale o VectorXR pelo Windows. Isso remove o app e cancela o registro da camada."
           }
@@ -130,7 +132,7 @@
           "body": "O Quadviews renderiza cada olho como duas imagens: uma nítida onde você está olhando e outra de resolução menor para o resto da vista. Com rastreamento ocular, a área nítida segue seus olhos; sem ele, segue sua cabeça. A GPU desenha muito menos pixels, então você pode aumentar a qualidade ou a taxa de quadros do jogo."
         },
         "when": {
-          "body": "O próprio jogo precisa ser compatível com quad views do OpenXR. **DCS** é o principal título testado (Options > VR > Use Quad View). Ativar o Quadviews não faz um jogo estéreo comum renderizar quatro vistas. É experimental e para jogos Direct3D 11."
+          "body": "O próprio jogo precisa ser compatível com quad views do OpenXR. **DCS** é o principal título testado (Options > VR > Use Quad View). Ativar o Quadviews não faz um jogo estéreo comum renderizar quatro vistas. É experimental e para jogos Direct3D 11 ou 12."
         },
         "setup": {
           "steps": {
@@ -211,8 +213,75 @@
           "points": {
             "a": "**Bordas ondulando ou borrões:** teste Interpolate, ou Hardware da NVIDIA como fonte de movimento.",
             "b": "**FG PRONTO:** o jogo já mantém a taxa de atualização, ou o runtime está segurando os quadros em metade da taxa.",
-            "c": "**FG N/D:** as imagens deste jogo não podem ser usadas. O OSD e a página dizem o motivo."
+            "c": "**FG N/D:** as imagens deste jogo não podem ser usadas. O OSD e a página dizem o motivo.",
+            "d": "**Faixa preta na borda em giros rápidos da cabeça:** ative **Preencher bordas em giros rápidos** em **Avançado**, no perfil. É experimental; desative se a imagem parecer errada.",
+            "e": "**A visão passa do ponto quando a cabeça para:** teste **Reduzir a previsão excessiva** em **Avançado**, no perfil, começando em 50. É experimental e não tem efeito em runtimes que limitam a previsão por conta própria, como o da Pimax."
           }
+        }
+      }
+    },
+    "crop": {
+      "title": "Performance Crop",
+      "summary": "Corte as bordas da vista para as quais você quase não olha, para o jogo renderizar menos pixels.",
+      "sections": {
+        "what": {
+          "body": "O Performance Crop estreita a vista de cada olho em cima, embaixo e nas bordas externas, e pede ao jogo que renderize uma imagem menor na mesma proporção. Cortar 8% em cima, 15% embaixo e 10% nas bordas externas deixa cerca de 69% dos pixels."
+        },
+        "when": {
+          "body": "Ajuda em jogos limitados pela GPU que dimensionam as imagens pela recomendação do OpenXR. Um jogo que escolhe o próprio tamanho de imagem economiza pouco. O runtime precisa permitir um campo de visão alterado. Com o Quadviews do VectorXR, ele corta as visões periféricas em jogos Direct3D 11 ou 12 e fica desativado com as visões quádruplas próprias de um headset."
+        },
+        "setup": {
+          "steps": {
+            "1": "Registre o jogo e adicione um perfil do Performance Crop para ele.",
+            "2": "Comece com a predefinição **Leve**, ou **Cockpit** ou **Sim racing**.",
+            "3": "Clique em **Salvar alterações** e reinicie o jogo.",
+            "4": "Aumente o corte aos poucos enquanto você não notar as bordas."
+          }
+        },
+        "check": {
+          "body": "O status dos jogos em execução na página diz se o corte está aplicado, e a exibição na tela mostra **Crop** na linha de módulos. O log lista os tamanhos de imagem oferecidos ao jogo."
+        },
+        "fill": {
+          "heading": "Preencher a área cortada",
+          "body": "Em vez de preto, o VectorXR pode mostrar uma imagem na área cortada: **Capacete**, **Viseira**, **Halo de corrida**, **Cor lisa** ou **Sua própria imagem** (um arquivo PNG). Ative no perfil, escolha uma imagem e ajuste a tonalidade, a opacidade, o brilho, a suavidade da borda e o arredondamento dos cantos com a prévia na página. Vale com o jogo rodando e vem desativado por padrão. Desative se a área cortada continuar preta ou a imagem parecer errada."
+        },
+        "off": {
+          "body": "Desative o perfil do jogo, salve e reinicie o jogo. O corte continua até reiniciar, mesmo que você desative VectorXR ativado."
+        },
+        "problems": {
+          "points": {
+            "a": "**Bordas pretas:** é a área cortada. Corte menos ou ative **Preencher a área cortada** para mostrar uma imagem ali.",
+            "b": "**Elementos do HUD cortados:** reduza a borda que os corta.",
+            "c": "**Continua desativado:** o status diz o motivo, como um runtime que não permite, as visões quádruplas próprias de um headset ou outra camada de campo de visão."
+          }
+        }
+      }
+    },
+    "image": {
+      "title": "Nitidez e cor",
+      "summary": "Deixe a imagem do jogo mais nítida e ajuste brilho, contraste, saturação e equilíbrio de cores.",
+      "sections": {
+        "what": {
+          "body": "Nitidez e cor processa a imagem de cada olho antes de chegar ao headset. **Nitidez** realça detalhes suaves sem adicionar muito ruído nem halos. **Brilho**, **Contraste**, **Saturação** e o equilíbrio de **Vermelho**, **Verde** e **Azul** mudam as cores. A exibição na tela e outras sobreposições não são afetadas."
+        },
+        "when": {
+          "body": "Use em um jogo com imagem suave, ou que parece escuro ou desbotado demais no headset. Funciona em jogos Direct3D 11 e Direct3D 12. Jogos Vulkan ainda não são compatíveis."
+        },
+        "setup": {
+          "steps": {
+            "1": "Registre o jogo e adicione um perfil de Nitidez e cor para ele.",
+            "2": "Comece com **Nitidez** entre 30 e 50. Deixe os controles de cor em 50, que não muda nada.",
+            "3": "Clique em **Salvar alterações**. As mudanças valem com o jogo rodando, então você pode ajustar e salvar de novo."
+          }
+        },
+        "check": {
+          "body": "A página mostra os jogos em execução como **Ativo** quando a imagem está sendo processada, e a exibição na tela mostra **Imagem** na linha de módulos."
+        },
+        "off": {
+          "body": "Desative o perfil do jogo e salve, ou volte cada controle ao valor neutro. Os dois valem na hora."
+        },
+        "problems": {
+          "body": "Cada passagem custa uma fração de milissegundo por olho em uma GPU recente. Acompanhe as linhas de desempenho da exibição na tela ao ativar. Se o processamento falhar, a imagem original do jogo é exibida e a página avisa."
         }
       }
     },
@@ -373,16 +442,17 @@
       "motion": "Movimento entre dois quadros do jogo",
       "interpolate": "Mais limpo, cerca de 1 quadro depois",
       "extrapolate": "Sem atraso, mais artefatos nas bordas",
+      "rarelyLook": "Você quase não olha as bordas",
       "neck": "Esse é o limite do seu pescoço",
       "deadzone": "Dentro da zona morta: 1:1",
       "biggerWorld": "Olhos mais próximos: um mundo maior",
       "compactWorld": "Olhos mais afastados: um mundo mais compacto",
-      "frames_one": "{count} quadro",
-      "frames_other": "{count} quadros",
-      "windowCapture": "Captura de janela",
       "mirror": "Espelho da área de trabalho",
       "fullRes": "Resolução total",
-      "folder": "Imagens\\VectorXR"
+      "folder": "Imagens\\VectorXR",
+      "frames_one": "{count} quadro",
+      "frames_other": "{count} quadros",
+      "windowCapture": "Captura de janela"
     }
   },
   "walkthroughs": {
@@ -425,6 +495,24 @@
         "3": "Ele cria um quadro novo para cada atualização no meio, então o movimento fica suave.",
         "4": "Interpolate tem menos artefatos, mas mostra cada quadro do jogo cerca de um quadro depois. Extrapolate não adiciona atraso, mas mostra mais artefatos nas bordas.",
         "5": "Desative a suavização do runtime, adicione um perfil para o jogo, salve e reinicie. Então FG ATIVO aparece ao lado da taxa de quadros no OSD."
+      }
+    },
+    "crop": {
+      "title": "Assista: como o Performance Crop funciona",
+      "steps": {
+        "1": "Você quase não olha as bordas extremas da vista de cada olho, mas o jogo renderiza mesmo assim.",
+        "2": "O Performance Crop corta as bordas de cima, de baixo e de fora da vista de cada olho.",
+        "3": "O jogo recebe o pedido de uma imagem menor na mesma proporção, então a GPU desenha menos pixels: aqui cerca de 69%.",
+        "4": "Adicione um perfil do Performance Crop, comece com a predefinição Leve, salve e reinicie o jogo. Aumente enquanto não notar as bordas."
+      }
+    },
+    "image": {
+      "title": "Assista: como Nitidez e cor funciona",
+      "steps": {
+        "1": "A imagem de cada olho passa pelo VectorXR a caminho do headset.",
+        "2": "Nitidez realça detalhes suaves sem adicionar muito ruído nem halos.",
+        "3": "Brilho, contraste, saturação e equilíbrio de cores mudam as cores. O OSD e outras sobreposições não são afetados.",
+        "4": "Adicione um perfil de Nitidez e cor, comece com Nitidez entre 30 e 50, e salve. As mudanças valem com o jogo rodando."
       }
     },
     "pivot": {

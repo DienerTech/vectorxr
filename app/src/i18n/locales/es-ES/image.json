@@ -1,0 +1,113 @@
+{
+  "title": "Nitidez y color",
+  "intro": "Enfoca la imagen del juego y ajusta su brillo, contraste, saturación y balance de color antes de que llegue al visor. Configúralo para todos los juegos o por juego.",
+  "liveNote": "Los cambios se aplican en un juego en ejecución en cuanto guardas; no hace falta reiniciar.",
+  "notes": {
+    "title": "Conviene saber",
+    "summary": "Juegos compatibles, coste y Frame Generation",
+    "support": {
+      "label": "Juegos compatibles.",
+      "body": "{label} Funciona en juegos con D3D11 y D3D12. Los juegos con Vulkan aún no son compatibles."
+    },
+    "cost": {
+      "label": "Coste reducido.",
+      "body": "{label} Usa un poco de tiempo de GPU y de memoria de vídeo por ojo mientras algún ajuste no sea neutro. Con todos los ajustes neutros no se ejecuta nada."
+    },
+    "framegen": {
+      "label": "Con Frame Generation.",
+      "body": "{label} La imagen se enfoca y se ajusta su color antes de que Frame Generation la reciba, de modo que los fotogramas reales y los generados coinciden y la imagen no cambia cuando Frame Generation se pausa o queda en espera. Donde Frame Generation compone por sí mismo las vistas de Quadviews, aplica el mismo enfoque y el mismo color a las imágenes que compone."
+    },
+    "osd": {
+      "label": "Información en pantalla.",
+      "body": "{label} La información en pantalla no se ve afectada."
+    },
+    "screenshots": {
+      "label": "Capturas de pantalla.",
+      "body": "{label} Las capturas de pantalla guardan la imagen procesada."
+    }
+  },
+  "status": {
+    "heading": "Juegos en ejecución",
+    "unavailable": "El estado del runtime no está disponible temporalmente.",
+    "noSession": "No hay ninguna aplicación de RV en ejecución"
+  },
+  "session": {
+    "withReason": "{status} · {reason}",
+    "active": "Activo",
+    "pending": "Esperando el primer fotograma",
+    "framegen": "Aplicado por Frame Generation",
+    "framegenNoSharpening": "Color aplicado por Frame Generation · sin enfoque",
+    "unsupported": "No compatible con la API gráfica de este juego",
+    "failed": "Error · se muestra la imagen original del juego",
+    "off": "Desactivado",
+    "needsLayer": "Necesita la capa de VectorXR actualizada",
+    "unknown": "Estado no disponible"
+  },
+  "defaultProfile": {
+    "heading": "Perfil predeterminado",
+    "appliesTo": "Se aplica a los juegos sin un perfil personalizado activado",
+    "toggleOn": "Perfil predeterminado activado",
+    "toggleOff": "Perfil predeterminado desactivado",
+    "offNote": "Desactivado para los juegos sin perfil personalizado. Los perfiles personalizados de abajo lo siguen activando para sus juegos."
+  },
+  "customProfiles": {
+    "heading": "Perfiles personalizados",
+    "description": "Ajusta la nitidez y el color por juego. Gana el primer perfil activado que coincida.",
+    "add": "Añadir perfil",
+    "empty": "Aún no hay perfiles personalizados. Añade un perfil para ajustar la nitidez y el color de un juego.",
+    "duplicateApplication": "{application} ya está asignada al perfil {profile}. Gana el primer perfil activo."
+  },
+  "summary": {
+    "none": "Sin efecto",
+    "sharpening": "Nitidez {value}",
+    "color": "Color ajustado",
+    "both": "Nitidez {value} · color ajustado"
+  },
+  "fields": {
+    "neutralNote": "Todo está en neutro: la imagen no se modifica y no se ejecuta nada.",
+    "scaleNote": "Cada ajuste va de 0 a 100.",
+    "resetAll": "Restablecer todo",
+    "resetAllTitle": "Devuelve todos los ajustes a neutro",
+    "resetSetting": "Restablecer {setting}",
+    "valueLabel": "{setting}, de 0 a 100",
+    "sharpening": {
+      "heading": "Enfoque"
+    },
+    "sharpness": {
+      "label": "Nitidez",
+      "help": "Enfoque adaptable al contraste. 0 es desactivado, 100 es el más fuerte.",
+      "off": "Desactivado"
+    },
+    "frameGenNote": "También funciona con Frame Generation, también donde compone por sí mismo las vistas de Quadviews.",
+    "sharpeningUnavailable": "Ahora mismo no se aplica el enfoque en {application}: {reason}",
+    "sharpeningUnavailableNoReason": "Ahora mismo no se aplica el enfoque en {application}.",
+    "color": {
+      "heading": "Color"
+    },
+    "brightness": {
+      "label": "Brillo",
+      "help": "50 es sin cambios. Un valor menor oscurece la imagen, uno mayor la aclara."
+    },
+    "contrast": {
+      "label": "Contraste",
+      "help": "50 es sin cambios. 0 reduce el contraste a la mitad, 100 lo duplica."
+    },
+    "saturation": {
+      "label": "Saturación",
+      "help": "50 es sin cambios. 0 es escala de grises, 100 duplica el color."
+    },
+    "balance": {
+      "heading": "Balance de color",
+      "help": "La intensidad de cada canal de color. 50 es sin cambios; 0 es la mitad, 100 es una vez y media."
+    },
+    "gainRed": {
+      "label": "Rojo"
+    },
+    "gainGreen": {
+      "label": "Verde"
+    },
+    "gainBlue": {
+      "label": "Azul"
+    }
+  }
+}

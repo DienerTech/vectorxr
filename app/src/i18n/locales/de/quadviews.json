@@ -40,7 +40,7 @@
     },
     "binding": {
       "label": "Umschaltung der Diagnosevisualisierung",
-      "description": "Blendet die Quadviews-Kalibrierungsansicht im Spiel ein oder aus. Sie startet in jeder Sitzung ausgeblendet und ist nur verfügbar, wenn VectorXR Quadviews über seinen D3D11-Compositor synthetisiert.",
+      "description": "Blendet die Quadviews-Kalibrierungsansicht im Spiel ein oder aus. Sie startet in jeder Sitzung ausgeblendet und ist nur verfügbar, wenn VectorXR Quadviews über seinen D3D11/D3D12-Compositor synthetisiert.",
       "noneText": "Kein Tastenkürzel im Headset zugewiesen. Sie können die Visualisierung weiterhin über die Quadviews-Seite steuern."
     },
     "defaultProfile": {
@@ -81,7 +81,7 @@
       "diagnosticVisualization": "Diagnosevisualisierung",
       "emulation": "Auf Headsets ohne physische Quad-View-Unterstützung durch Doppelpanel-Displays (z. B. Quest Pro, Pimax Crystal) verwendet VectorXR Quadviews den Standard-Emulationsmodus, und alle Einstellungen gelten. Diese Kompatibilitätshinweise gelten nur für Varjo-Laufzeiten.",
       "diagnosticUnsupportedLead": "Die Diagnosevisualisierung wird auf Varjo-Headsets derzeit nicht unterstützt.",
-      "diagnosticUnsupported": "{lead} Die Varjo-Laufzeit übernimmt die native Quad-View-Komposition, daher läuft der synthetisierte D3D11-Compositor von VectorXR dort nicht."
+      "diagnosticUnsupported": "{lead} Die Varjo-Laufzeit übernimmt die native Quad-View-Komposition, daher läuft der synthetisierte D3D11/D3D12-Compositor von VectorXR dort nicht."
     }
   },
   "fields": {

@@ -1,4 +1,5 @@
 import type { LogSnapshot, OpenXrLayerEntry, OpenXrLayerSnapshot, SeenApplication } from './commands'
+import { detectOpenXrLayerConflicts, type OpenXrLayerConflict } from './layerConflicts.ts'
 import type { VectorXRConfig } from './model'
 import { t } from '../i18n/index.ts'
 
@@ -55,6 +56,10 @@ export function buildHealthSummary(input: BuildHealthSummaryInput): HealthSummar
   const vectorXrLayer = findVectorXrLayer(input.openXrLayerSnapshot)
   // A registration whose manifest is gone cannot load, so it is no duplicate.
   const enabledVectorXrLayers = vectorXrLayers(input.openXrLayerSnapshot).filter((layer) => layer.enabled && layer.manifestExists)
+  const layerConflicts: OpenXrLayerConflict[] = input.openXrLayersLoading
+    ? []
+    : detectOpenXrLayerConflicts(input.openXrLayerSnapshot, input.config)
+  const conflictLayerNames = [...new Set(layerConflicts.map((c) => c.layerName))]
   const lastSeenApp = mostRecentSeenApp(input.seenApps)
   const checks: HealthCheckItem[] = [
     {
@@ -93,6 +98,17 @@ export function buildHealthSummary(input: BuildHealthSummaryInput): HealthSummar
           detail: t('health.checks.layerDuplicates.detail', {
             count: enabledVectorXrLayers.length,
             paths: enabledVectorXrLayers.map((layer) => layer.manifestPath).join('; '),
+          }),
+        }]
+      : []),
+    ...(conflictLayerNames.length > 0
+      ? [{
+          id: 'layer-conflicts',
+          label: t('health.checks.layerConflicts.label'),
+          state: 'warn' as const,
+          detail: t('health.checks.layerConflicts.detail', {
+            count: conflictLayerNames.length,
+            layers: conflictLayerNames.join(', '),
           }),
         }]
       : []),

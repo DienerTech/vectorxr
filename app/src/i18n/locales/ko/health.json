@@ -40,6 +40,10 @@
       "label": "애플리케이션 검색",
       "observed_other": "OpenXR 앱 {count}개가 감지되었습니다.",
       "none": "아직 감지된 OpenXR 애플리케이션이 없습니다."
+    },
+    "layerConflicts": {
+      "label": "충돌하는 OpenXR 레이어",
+      "detail_other": "충돌할 수 있는 OpenXR 레이어 {count}개가 활성화되어 있습니다 ({layers}). OpenXR 레이어 페이지를 확인하세요."
     }
   },
   "overall": {

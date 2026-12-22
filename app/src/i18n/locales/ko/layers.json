@@ -22,7 +22,15 @@
     "quadviewsOffLabel": "Quadviews 꺼짐:",
     "toolkitQuad": "OpenXR Toolkit이 VectorXR보다 위에 있습니다({slices}). OpenXR Toolkit은 쿼드 뷰를 지원하지 않으므로 VectorXR은 OpenXR Toolkit이 실행되는 모든 게임에서 Quadviews를 꺼 둡니다. Quadviews를 사용하려면 OpenXR Toolkit을 사용 안 함으로 설정하거나 해당 게임에서 끄십시오.",
     "frameGenOffLabel": "Frame Generation 꺼짐:",
-    "toolkitFrameGen": "OpenXR Toolkit이 VectorXR 아래에 있습니다({slices}). 이 위치에서는 Frame Generation의 추가 프레임을 처리할 수 없으므로, VectorXR은 OpenXR Toolkit이 실행되는 모든 게임에서 Frame Generation을 끕니다. Frame Generation을 사용하려면 OpenXR Toolkit을 VectorXR 위로 옮기거나 해당 게임에서 끄세요."
+    "toolkitFrameGen": "OpenXR Toolkit이 VectorXR 아래에 있습니다({slices}). 이 위치에서는 Frame Generation의 추가 프레임을 처리할 수 없으므로, VectorXR은 OpenXR Toolkit이 실행되는 모든 게임에서 Frame Generation을 끕니다. Frame Generation을 사용하려면 OpenXR Toolkit을 VectorXR 위로 옮기거나 해당 게임에서 끄세요.",
+    "ofxrLabel": "레이어 충돌:",
+    "ofxrBridge": "OFXR-Bridge({layers})가 VectorXR와 함께 활성화되어 있습니다. 경쟁하는 OpenXR 브리지 또는 프레임 생성 레이어를 함께 실행하면 충돌(XR_ERROR_CALL_ORDER_INVALID)이 발생할 수 있습니다. VR을 시작하기 전에 하나를 비활성화하세요.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "VectorXR Frame Generation 또는 Quadviews를 사용하는 동안 Cheeky Foveated DLSS가 활성화되어 있습니다. 한 번에 하나만 사용하세요.",
+    "quadviewsDuplicateLabel": "Quadviews 충돌:",
+    "quadviewsDuplicate": "VectorXR Quadviews를 사용하는 동안 Quad-Views-Foveated가 활성화되어 있습니다. 한 번에 하나만 사용하세요.",
+    "fovCropLabel": "Performance Crop 꺼짐:",
+    "fovCrop": "VectorXR Performance Crop을 사용하는 동안 OpenXR-Layer-crop-fov가 활성화되어 있습니다. 해당 레이어가 로드되면 VectorXR는 Performance Crop을 끕니다."
   },
   "status": {
     "unlocked": "이 앱 세션에서 시스템 전체 OpenXR 레이어 쓰기가 잠금 해제되었습니다.",
@@ -71,7 +79,9 @@
     "manifestMissing": "등록된 매니페스트 경로가 없습니다.",
     "libraryMissing": "레이어 DLL을 확인할 수 없거나 존재하지 않습니다.",
     "needsReview": "이 레이어에 검토가 필요할 수 있는 상태가 있습니다.",
-    "details": "세부 정보"
+    "details": "세부 정보",
+    "conflict": "충돌",
+    "conflictTooltip": "이 레이어는 VectorXR 또는 활성 기능과 충돌할 수 있습니다. 위 경고를 확인하세요."
   },
   "signature": {
     "signed": "서명됨",

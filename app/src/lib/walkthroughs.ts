@@ -27,6 +27,8 @@ const timing: Partial<Record<GuideId, { bpm: number; bars: number[] }>> = {
   quadviews: { bpm: 92, bars: [2, 3, 3, 3, 3] },
   turbo: { bpm: 104, bars: [3, 3, 3, 3, 3] },
   framegen: { bpm: 100, bars: [3, 3, 3, 4, 3] },
+  crop: { bpm: 96, bars: [2, 3, 3, 3] },
+  image: { bpm: 98, bars: [2, 3, 3, 3] },
   pivot: { bpm: 100, bars: [3, 3, 3, 3, 3] },
   depth: { bpm: 92, bars: [3, 3, 3, 3] },
   osd: { bpm: 104, bars: [2, 3, 3, 3, 3] },

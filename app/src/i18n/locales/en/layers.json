@@ -23,7 +23,15 @@
     "quadviewsOffLabel": "Quadviews off:",
     "toolkitQuad": "OpenXR Toolkit is above VectorXR ({slices}). It does not support quad views, so VectorXR keeps Quadviews off for every game OpenXR Toolkit runs in. Disable OpenXR Toolkit, or turn it off for those games, to use Quadviews.",
     "frameGenOffLabel": "Frame Generation off:",
-    "toolkitFrameGen": "OpenXR Toolkit is below VectorXR ({slices}). It can't handle Frame Generation's extra frames there, so VectorXR keeps Frame Generation off in every game OpenXR Toolkit runs in. Move OpenXR Toolkit above VectorXR, or turn it off for those games, to use Frame Generation."
+    "toolkitFrameGen": "OpenXR Toolkit is below VectorXR ({slices}). It can't handle Frame Generation's extra frames there, so VectorXR keeps Frame Generation off in every game OpenXR Toolkit runs in. Move OpenXR Toolkit above VectorXR, or turn it off for those games, to use Frame Generation.",
+    "ofxrLabel": "Layer conflict:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) is enabled alongside VectorXR. Running two competing frame-generation or OpenXR bridge layers together can cause crashes (XR_ERROR_CALL_ORDER_INVALID). Disable one before launching VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS is enabled while VectorXR Frame Generation or Quadviews is in use. Enable only one frame-generation or quad-views provider at a time.",
+    "quadviewsDuplicateLabel": "Quadviews conflict:",
+    "quadviewsDuplicate": "Quad-Views-Foveated is enabled while VectorXR Quadviews is in use. Use only one quad-views provider at a time.",
+    "fovCropLabel": "Performance Crop off:",
+    "fovCrop": "OpenXR-Layer-crop-fov is enabled while VectorXR Performance Crop is in use. VectorXR leaves Performance Crop off when it is loaded."
   },
   "status": {
     "unlocked": "Machine-wide OpenXR layer writes are unlocked for this app session.",
@@ -72,7 +80,9 @@
     "manifestMissing": "The registered manifest path does not exist.",
     "libraryMissing": "The layer DLL could not be resolved or does not exist.",
     "needsReview": "This layer has a condition that may need review.",
-    "details": "Details"
+    "details": "Details",
+    "conflict": "Conflict",
+    "conflictTooltip": "This layer may conflict with VectorXR or its active features. See the warnings above."
   },
   "signature": {
     "signed": "Signed",

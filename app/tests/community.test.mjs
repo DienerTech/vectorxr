@@ -97,6 +97,20 @@ test('a refresh clears a previous invite during loading and after failure or rev
 
 const patreonUrl = 'https://www.patreon.com/dienertech'
 
+test('an offline request is handled while the desktop app reads a local override', async () => {
+  let finishRead
+  const store = createCommunityStore(
+    async () => { throw new Error('offline') },
+    8000,
+    () => new Promise(resolve => { finishRead = resolve }),
+  )
+  const loading = store.load()
+  await new Promise(resolve => setImmediate(resolve))
+  finishRead(JSON.stringify({ discordInvite: invite }))
+  await loading
+  assert.equal(store.state.discordInvite, invite)
+})
+
 test('the Patreon promotion shows only when enabled with an HTTPS Patreon page', () => {
   assert.deepEqual(parsePatreonPromo({ patreon: { enabled: true, url: patreonUrl } }), { url: patreonUrl, message: null })
   assert.equal(parsePatreonPromo({ patreon: { enabled: true, url: 'https://patreon.com/c/dienertech' } }).url, 'https://patreon.com/c/dienertech')

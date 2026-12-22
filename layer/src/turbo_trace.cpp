@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -343,10 +344,36 @@ void TurboTimingTrace::Run(Logger& logger) {
                 if (!frozen) return false;
             }
             for (unsigned index = snapshots - 1; index > 0; --index) {
-                std::filesystem::rename(snapshot_path(log_path_, index - 1), snapshot_path(log_path_, index), error);
-                error.clear();
+                const auto from = snapshot_path(log_path_, index - 1);
+                const auto to = snapshot_path(log_path_, index);
+                if (!std::filesystem::exists(from, error)) {
+                    error.clear();
+                    continue;
+                }
+                std::filesystem::rename(from, to, error);
+                if (error) {
+                    // On Windows, an external reader (editor, AV scanner, log
+                    // viewer) without FILE_SHARE_DELETE blocks rename, whereas
+                    // copying preserves the prior incident snapshot intact.
+                    error.clear();
+                    std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, error);
+                    error.clear();
+                }
             }
-            std::filesystem::rename(temporary, snapshot_path(log_path_, 0), error);
+            const auto latest = snapshot_path(log_path_, 0);
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                error.clear();
+                std::filesystem::rename(temporary, latest, error);
+                if (!error) return true;
+                std::this_thread::sleep_for(10ms);
+            }
+            // If an external reader still holds `latest` open with shared write
+            // access (e.g. MSVC std::ifstream without FILE_SHARE_DELETE), copy
+            // into place and clean up the temporary file.
+            error.clear();
+            std::filesystem::copy_file(temporary, latest, std::filesystem::copy_options::overwrite_existing, error);
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary, cleanup_error);
             return !error;
         };
         bool was_call_stalled = false;

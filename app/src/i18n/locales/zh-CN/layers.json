@@ -22,7 +22,15 @@
     "quadviewsOffLabel": "Quadviews 已关闭：",
     "toolkitQuad": "OpenXR Toolkit 位于 VectorXR 之上（{slices}）。它不支持四视图，因此对于运行 OpenXR Toolkit 的所有游戏，VectorXR 都会保持 Quadviews 关闭。要使用 Quadviews，请禁用 OpenXR Toolkit，或为这些游戏关闭它。",
     "frameGenOffLabel": "Frame Generation 已关闭：",
-    "toolkitFrameGen": "OpenXR Toolkit 位于 VectorXR 之下（{slices}）。在此位置它无法处理 Frame Generation 的额外帧，因此在运行 OpenXR Toolkit 的所有游戏中，VectorXR 都会保持 Frame Generation 关闭。要使用 Frame Generation，请将 OpenXR Toolkit 移到 VectorXR 之上，或在这些游戏中将其关闭。"
+    "toolkitFrameGen": "OpenXR Toolkit 位于 VectorXR 之下（{slices}）。在此位置它无法处理 Frame Generation 的额外帧，因此在运行 OpenXR Toolkit 的所有游戏中，VectorXR 都会保持 Frame Generation 关闭。要使用 Frame Generation，请将 OpenXR Toolkit 移到 VectorXR 之上，或在这些游戏中将其关闭。",
+    "ofxrLabel": "层冲突：",
+    "ofxrBridge": "OFXR-Bridge（{layers}）与 VectorXR 同时启用。同时运行两个相互竞争的 OpenXR 桥接或插帧层可能导致崩溃（XR_ERROR_CALL_ORDER_INVALID）。请在启动 VR 前禁用其中一个。",
+    "cheekyLabel": "Cheeky Foveated DLSS：",
+    "cheeky": "使用 VectorXR Frame Generation 或 Quadviews 时启用了 Cheeky Foveated DLSS。每次请仅启用一个提供程序。",
+    "quadviewsDuplicateLabel": "Quadviews 冲突：",
+    "quadviewsDuplicate": "使用 VectorXR Quadviews 时启用了 Quad-Views-Foveated。每次请仅启用一个提供程序。",
+    "fovCropLabel": "Performance Crop 已关闭：",
+    "fovCrop": "使用 VectorXR Performance Crop 时启用了 OpenXR-Layer-crop-fov。加载该层时，VectorXR 会保持 Performance Crop 关闭。"
   },
   "status": {
     "unlocked": "已为本次应用会话解锁计算机全局 OpenXR 层的写入。",
@@ -71,7 +79,9 @@
     "manifestMissing": "注册的清单路径不存在。",
     "libraryMissing": "无法解析层 DLL，或该 DLL 不存在。",
     "needsReview": "此层存在可能需要查看的情况。",
-    "details": "详细信息"
+    "details": "详细信息",
+    "conflict": "冲突",
+    "conflictTooltip": "此层可能与 VectorXR 或其已启用的功能发生冲突。请查看上方警告。"
   },
   "signature": {
     "signed": "已签名",

@@ -31,7 +31,11 @@
     "layers": {
       "label": "Warstwy OpenXR",
       "subtitle": "Sprawdzanie kolejności niejawnych warstw i zarządzanie nią",
-      "status": "System"
+      "status": "System",
+      "conflictCount_one": "{count} konflikt",
+      "conflictCount_few": "{count} konflikty",
+      "conflictCount_many": "{count} konfliktów",
+      "conflictCount_other": "{count} konfliktu"
     },
     "guides": {
       "label": "Poradniki",
@@ -56,6 +60,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "Płynniejszy ruch dzięki generowanym klatkom"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "Mniej renderowanych pikseli dzięki przycięciu krawędzi widoku"
+    },
+    "image": {
+      "label": "Ostrość i kolor",
+      "subtitle": "Wyostrz obraz i dopasuj jego kolory"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -82,7 +94,8 @@
     "debugExported": "Wyeksportowano informacje diagnostyczne",
     "debugExportCanceled": "Eksport diagnostyki anulowany",
     "debugExportFailed": "Nie udało się wyeksportować informacji diagnostycznych",
-    "importInvalidJson": "Import nie powiódł się: plik nie jest prawidłowym plikiem JSON"
+    "importInvalidJson": "Import nie powiódł się: plik nie jest prawidłowym plikiem JSON",
+    "launchWithWindowsFailed": "Nie udało się zaktualizować uruchamiania z Windows"
   },
   "resetConfirm": "Przywrócić domyślne ustawienia VectorXR?\n\nSpowoduje to usunięcie wszystkich zapisanych ustawień, wpisów rejestru aplikacji, profili i danych wykrywania aplikacji OpenXR. Tej operacji nie można cofnąć.",
   "updates": {
@@ -252,5 +265,10 @@
   },
   "setupGuide": {
     "title": "Przewodnik konfiguracji"
+  },
+  "layerConflictBanner": {
+    "title": "Wykryto warstwy OpenXR mogące powodować konflikt:",
+    "openLayers": "Otwórz warstwy OpenXR",
+    "dismiss": "Ukryj"
   }
 }

@@ -28,7 +28,8 @@
     "layers": {
       "label": "OpenXR レイヤー",
       "subtitle": "暗黙的レイヤーの順序を確認・管理",
-      "status": "システム"
+      "status": "システム",
+      "conflictCount_other": "{count} 件の競合"
     },
     "guides": {
       "label": "ガイド",
@@ -53,6 +54,14 @@
     "framegen": {
       "label": "Frame Generation",
       "subtitle": "生成フレームでより滑らかな動き"
+    },
+    "crop": {
+      "label": "Performance Crop",
+      "subtitle": "視界の端を切り取ってレンダリングするピクセルを減らす"
+    },
+    "image": {
+      "label": "シャープネスとカラー",
+      "subtitle": "画像をシャープにして色を調整"
     },
     "pivotxr": {
       "label": "Pivot",
@@ -79,7 +88,8 @@
     "debugExported": "デバッグ情報をエクスポートしました",
     "debugExportCanceled": "デバッグ情報のエクスポートをキャンセルしました",
     "debugExportFailed": "デバッグ情報をエクスポートできませんでした",
-    "importInvalidJson": "インポートに失敗しました: ファイルが有効な JSON ではありません"
+    "importInvalidJson": "インポートに失敗しました: ファイルが有効な JSON ではありません",
+    "launchWithWindowsFailed": "Windows 起動時設定を更新できませんでした"
   },
   "resetConfirm": "VectorXR を既定値にリセットしますか?\n\n保存されたすべての設定、アプリケーション レジストリのエントリ、プロファイル、OpenXR アプリケーションの検出データが消去されます。この操作は元に戻せません。",
   "updates": {
@@ -240,5 +250,10 @@
   },
   "setupGuide": {
     "title": "セットアップ ガイド"
+  },
+  "layerConflictBanner": {
+    "title": "競合する可能性のある OpenXR レイヤーが検出されました:",
+    "openLayers": "OpenXR レイヤーを開く",
+    "dismiss": "閉じる"
   }
 }

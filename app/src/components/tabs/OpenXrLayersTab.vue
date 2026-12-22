@@ -17,6 +17,7 @@ import {
   type OpenXrLayerSnapshot,
 } from '../../lib/commands'
 import { errorText } from '../../lib/errors'
+import { conflictsForLayer, isCheekyLayer, isFovCropLayer, isOfxrLayer, type OpenXrLayerConflict } from '../../lib/layerConflicts'
 
 const props = defineProps<{
   snapshot: OpenXrLayerSnapshot | null
@@ -25,6 +26,8 @@ const props = defineProps<{
   turboInUse: boolean
   quadviewsInUse: boolean
   frameGenInUse: boolean
+  cropInUse?: boolean
+  conflicts?: OpenXrLayerConflict[]
 }>()
 
 const emit = defineEmits<{
@@ -100,6 +103,37 @@ const toolkitFrameGenSlices = computed(() => {
     return vector && toolkit && toolkit.order > vector.order
   }).map((slice) => sliceLabel(slice))
 })
+
+const ofxrLayerNames = computed(() => {
+  const names = new Set<string>()
+  for (const slice of props.snapshot?.slices ?? []) {
+    for (const layer of slice.layers) {
+      if (layer.enabled && isOfxrLayer(layer)) names.add(layer.layerName)
+    }
+  }
+  return [...names]
+})
+
+const cheekyWarning = computed(() => {
+  if (!props.frameGenInUse && !props.quadviewsInUse) return false
+  return (props.snapshot?.slices ?? []).some((slice) => slice.layers.some((layer) => layer.enabled && isCheekyLayer(layer)))
+})
+
+const quadviewsDuplicateWarning = computed(() => {
+  if (!props.quadviewsInUse) return false
+  return (props.snapshot?.slices ?? []).some((slice) => slice.layers.some((layer) => layer.enabled && isQuadViewsLayer(layer)))
+})
+
+const fovCropWarning = computed(() => {
+  if (!props.cropInUse) return false
+  return (props.snapshot?.slices ?? []).some((slice) => slice.layers.some((layer) => layer.enabled && isFovCropLayer(layer)))
+})
+
+function layerConflictSeverity(layer: OpenXrLayerEntry): 'high' | 'warn' | null {
+  const hits = conflictsForLayer(layer, props.conflicts ?? [])
+  if (hits.length === 0) return null
+  return hits.some((c) => c.severity === 'high') ? 'high' : 'warn'
+}
 
 // The backend names each slice in English; show the name for its id when the
 // catalog has one.
@@ -475,6 +509,42 @@ function signatureGuidance(layer: OpenXrLayerEntry): string {
       </p>
 
       <div
+        v-if="ofxrLayerNames.length > 0"
+        class="mt-3 rounded-[0.9rem] border px-3 py-2 text-sm leading-6 chip-danger"
+        style="border-color: var(--app-border)"
+      >
+        <span class="font-medium">{{ t('layers.warnings.ofxrLabel') }}</span>
+        {{ t('layers.warnings.ofxrBridge', { layers: ofxrLayerNames.join(', ') }) }}
+      </div>
+
+      <div
+        v-if="cheekyWarning"
+        class="mt-3 rounded-[0.9rem] border px-3 py-2 text-sm leading-6 chip-warning"
+        style="border-color: var(--app-border)"
+      >
+        <span class="font-medium">{{ t('layers.warnings.cheekyLabel') }}</span>
+        {{ t('layers.warnings.cheeky') }}
+      </div>
+
+      <div
+        v-if="quadviewsDuplicateWarning"
+        class="mt-3 rounded-[0.9rem] border px-3 py-2 text-sm leading-6 chip-warning"
+        style="border-color: var(--app-border)"
+      >
+        <span class="font-medium">{{ t('layers.warnings.quadviewsDuplicateLabel') }}</span>
+        {{ t('layers.warnings.quadviewsDuplicate') }}
+      </div>
+
+      <div
+        v-if="fovCropWarning"
+        class="mt-3 rounded-[0.9rem] border px-3 py-2 text-sm leading-6 chip-warning"
+        style="border-color: var(--app-border)"
+      >
+        <span class="font-medium">{{ t('layers.warnings.fovCropLabel') }}</span>
+        {{ t('layers.warnings.fovCrop') }}
+      </div>
+
+      <div
         v-if="vectorQuadWarning.length > 0"
         class="mt-3 rounded-[0.9rem] border px-3 py-2 text-sm leading-6 chip-warning"
         style="border-color: var(--app-border)"
@@ -668,6 +738,14 @@ function signatureGuidance(layer: OpenXrLayerEntry): string {
                         :title="quadViewsTooltip()"
                       >
                         Quadviews
+                      </span>
+                      <span
+                        v-if="layerConflictSeverity(layer)"
+                        class="mr-2 cursor-default rounded-full px-2.5 py-1 text-xs font-semibold uppercase tracking-[0.14em]"
+                        :class="layerConflictSeverity(layer) === 'high' ? 'chip-danger' : 'chip-warning'"
+                        :title="t('layers.layer.conflictTooltip')"
+                      >
+                        {{ t('layers.layer.conflict') }}
                       </span>
                       <span
                         v-if="!layer.manifestExists || !layer.libraryExists || layer.error"

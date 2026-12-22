@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import GuideLink from '../GuideLink.vue'
 
+import GuideLink from '../GuideLink.vue'
 import { t } from '../../i18n/index.ts'
 import { loadRuntimeStatus, type RuntimeStatusSession } from '../../lib/commands'
 import I18nText from '../I18nText.vue'
@@ -21,7 +21,7 @@ import {
   type RegisteredApplication,
   type VectorXRConfig,
 } from '../../lib/model'
-import { configWarnings } from '../../lib/validation'
+import { turboFrameGenWarnings } from '../../lib/validation'
 
 const props = defineProps<{
   config: VectorXRConfig
@@ -41,7 +41,7 @@ const bindingSubPageOpen = ref(false)
 let savedScrollTop = 0
 
 const toggleBindingWarnings = computed(() => savedBindingConflictWarnings(props.config, framegen.value.toggleBindings))
-const turboWarnings = computed(() => configWarnings(props.config))
+const turboWarnings = computed(() => turboFrameGenWarnings(props.config))
 
 const restartNote = computed(() => t('framegen.restartNote'))
 

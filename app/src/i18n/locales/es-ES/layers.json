@@ -23,7 +23,15 @@
     "quadviewsOffLabel": "Quadviews desactivado:",
     "toolkitQuad": "OpenXR Toolkit está por encima de VectorXR ({slices}). No admite cuatro vistas, así que VectorXR mantiene Quadviews desactivado en todos los juegos en los que se ejecuta OpenXR Toolkit. Desactiva OpenXR Toolkit, o desactívalo para esos juegos, para usar Quadviews.",
     "frameGenOffLabel": "Frame Generation desactivado:",
-    "toolkitFrameGen": "OpenXR Toolkit está debajo de VectorXR ({slices}). Ahí no puede gestionar los fotogramas adicionales de Frame Generation, así que VectorXR mantiene Frame Generation desactivado en todos los juegos en los que se ejecuta OpenXR Toolkit. Mueve OpenXR Toolkit por encima de VectorXR, o desactívalo para esos juegos, para usar Frame Generation."
+    "toolkitFrameGen": "OpenXR Toolkit está debajo de VectorXR ({slices}). Ahí no puede gestionar los fotogramas adicionales de Frame Generation, así que VectorXR mantiene Frame Generation desactivado en todos los juegos en los que se ejecuta OpenXR Toolkit. Mueve OpenXR Toolkit por encima de VectorXR, o desactívalo para esos juegos, para usar Frame Generation.",
+    "ofxrLabel": "Conflicto de capas:",
+    "ofxrBridge": "OFXR-Bridge ({layers}) está activado junto con VectorXR. Ejecutar dos capas puente de OpenXR o de generación de fotogramas a la vez puede provocar bloqueos (XR_ERROR_CALL_ORDER_INVALID). Desactiva una antes de iniciar VR.",
+    "cheekyLabel": "Cheeky Foveated DLSS:",
+    "cheeky": "Cheeky Foveated DLSS está activado mientras usas Frame Generation o Quadviews de VectorXR. Usa solo un proveedor a la vez.",
+    "quadviewsDuplicateLabel": "Conflicto de Quadviews:",
+    "quadviewsDuplicate": "Quad-Views-Foveated está activado mientras usas Quadviews de VectorXR. Usa solo un proveedor a la vez.",
+    "fovCropLabel": "Performance Crop desactivado:",
+    "fovCrop": "OpenXR-Layer-crop-fov está activado mientras usas Performance Crop de VectorXR. VectorXR mantiene Performance Crop desactivado cuando está cargada."
   },
   "status": {
     "unlocked": "La escritura de capas OpenXR para todo el equipo está desbloqueada durante esta sesión de la aplicación.",
@@ -72,7 +80,9 @@
     "manifestMissing": "La ruta del manifiesto registrada no existe.",
     "libraryMissing": "No se pudo resolver la DLL de la capa o no existe.",
     "needsReview": "Esta capa tiene una condición que podría requerir revisión.",
-    "details": "Detalles"
+    "details": "Detalles",
+    "conflict": "Conflicto",
+    "conflictTooltip": "Esta capa puede entrar en conflicto con VectorXR o sus funciones activas. Consulta los avisos anteriores."
   },
   "signature": {
     "signed": "Firmada",
